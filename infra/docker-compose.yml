@@ -1,0 +1,43 @@
+name: wms-copilot
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: wms-copilot-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-wms_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-wms_dev_password_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-wms_copilot}
+    ports:
+      - "${POSTGRES_PORT:-5435}:5432"
+    volumes:
+      - wms_pgdata:/var/lib/postgresql/data
+      - ./init_sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-wms_admin} -d ${POSTGRES_DB:-wms_copilot}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  # 采用 Langfuse v2 轻量单容器版（共享 Postgres 独立库，极低内存占用，适合本机开发与单机 VPS 展示）
+  langfuse:
+    image: langfuse/langfuse:2
+    container_name: wms-copilot-langfuse
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${LANGFUSE_PORT:-3100}:3000"
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-wms_admin}:${POSTGRES_PASSWORD:-wms_dev_password_change_me}@postgres:5432/langfuse
+      NEXTAUTH_URL: http://localhost:${LANGFUSE_PORT:-3100}
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:-wms-copilot-local-nextauth-secret-change-in-prod}
+      SALT: ${LANGFUSE_SALT:-wms-copilot-local-salt-change-in-prod}
+      ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY:-0000000000000000000000000000000000000000000000000000000000000000}
+      TELEMETRY_ENABLED: "false"
+      LANGFUSE_ENABLE_EXPERIMENTAL_FEATURES: "false"
+
+volumes:
+  wms_pgdata:
