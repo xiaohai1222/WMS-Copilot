@@ -11,9 +11,11 @@ const PID_FILE = path.join(RUNTIME_DIR, 'pids.json');
 const COMPOSE_FILE = path.join(ROOT, 'infra', 'docker-compose.yml');
 
 const NODE_EXE = fs.existsSync('D:\\nodejs\\node.exe') ? 'D:\\nodejs\\node.exe' : process.execPath;
-const DOCKER_EXE = fs.existsSync('C:\\Program Files\\Docker\\Docker\\resources\\bin\\docker.exe')
-  ? 'C:\\Program Files\\Docker\\Docker\\resources\\bin\\docker.exe'
-  : 'docker';
+const DOCKER_CANDIDATES = [
+  'D:\\DevTools\\Docker\\resources\\bin\\docker.exe',
+  'C:\\Program Files\\Docker\\Docker\\resources\\bin\\docker.exe',
+];
+const DOCKER_EXE = DOCKER_CANDIDATES.find((p) => fs.existsSync(p)) || 'docker';
 
 const SERVICE_DEFS = [
   {
