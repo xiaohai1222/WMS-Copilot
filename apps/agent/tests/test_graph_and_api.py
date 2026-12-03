@@ -1,0 +1,451 @@
+"""Phase 3 端到端集成测试：LangGraph 状态机 + PG Checkpointer 断点重启恢复 + HITL + FastAPI SSE 网关。"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import time
+import uuid
+from collections.abc import Generator
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from wms_agent.api.app import create_app
+from wms_agent.config import REPO_ROOT
+from wms_agent.db import db
+from wms_agent.graph.builder import reset_compiled_graph
+from wms_agent.graph.checkpointer import checkpointer_manager
+from wms_agent.mcp_client import mcp_client
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _parse_sse_text(raw_text: str) -> list[tuple[str, dict[str, Any]]]:
+    """按 SSE 标准解析完整流文本（与 evals/run_eval.py 及前端解析规则一致）。"""
+    events: list[tuple[str, dict[str, Any]]] = []
+    event_name = ""
+    data_lines: list[str] = []
+    for line in raw_text.splitlines():
+        if not line:
+            if data_lines:
+                events.append((event_name or "message", json.loads("\n".join(data_lines))))
+            event_name = ""
+            data_lines.clear()
+            continue
+        k, _, v = line.partition(":")
+        if k == "event":
+            event_name = v.removeprefix(" ")
+        elif k == "data":
+            data_lines.append(v.removeprefix(" "))
+    return events
+
+
+@pytest.fixture(scope="module")
+def live_mcp_server() -> Generator[str, None, None]:
+    """独立拉起真实 Phase 1 MCP Server 子进程（随机端口，不干扰宿主机 8101）。"""
+    port = _find_free_port()
+    mcp_exe = REPO_ROOT / "apps" / "mcp-server" / ".venv" / "Scripts" / "wms-mcp.exe"
+    assert mcp_exe.is_file(), f"未找到 MCP Server 可执行文件: {mcp_exe}"
+
+    env = os.environ.copy()
+    env["MCP_SERVER_HOST"] = "127.0.0.1"
+    env["MCP_SERVER_PORT"] = str(port)
+
+    proc = subprocess.Popen(
+        [str(mcp_exe)],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    base_url = f"http://127.0.0.1:{port}"
+    deadline = time.time() + 15.0
+    healthy = False
+    while time.time() < deadline:
+        try:
+            r = httpx.get(f"{base_url}/health", timeout=1.0, trust_env=False)
+            if r.status_code == 200:
+                healthy = True
+                break
+        except Exception:
+            pass
+        time.sleep(0.2)
+
+    assert healthy, f"MCP Server 未能在 {base_url} 健康启动"
+
+    orig_url = mcp_client.mcp_url
+    mcp_client.mcp_url = f"{base_url}/mcp"
+    mcp_client.invalidate_cache()
+
+    try:
+        yield f"{base_url}/mcp"
+    finally:
+        mcp_client.mcp_url = orig_url
+        mcp_client.invalidate_cache()
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+@pytest.fixture
+def cleanup_hitl_artifacts() -> Generator[tuple[list[str], list[str]], None, None]:
+    """用例结束后自动清理测试写入的工单与 Checkpointer 线程记录。"""
+    ticket_nos: list[str] = []
+    thread_ids: list[str] = []
+    yield ticket_nos, thread_ids
+
+    pool = db._get_pool()
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            if ticket_nos:
+                cur.execute(
+                    "DELETE FROM compensation_tickets WHERE ticket_no = ANY(%s)",
+                    (ticket_nos,),
+                )
+            for tid in thread_ids:
+                cur.execute("DELETE FROM compensation_tickets WHERE thread_id = %s", (tid,))
+        conn.commit()
+
+    saver = checkpointer_manager.get_saver()
+    for tid in thread_ids:
+        try:
+            saver.delete_thread(tid)
+        except Exception:
+            pass
+
+
+@pytest.mark.asyncio
+async def test_health_and_kb_chunk_endpoint(live_mcp_server: str) -> None:
+    """验证 /api/health 双通探活与 /api/kb/chunks/{chunk_id} 原文高亮溯源。"""
+    app = create_app()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        resp = await client.get("/api/health")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "ok"
+        assert body["database"] == "connected"
+        assert body["mcp_server"]["ok"] is True
+
+        # 查一条已入库的知识库切片验证原文溯源
+        row = await db.fetch_one("SELECT chunk_uid FROM kb_chunks LIMIT 1")
+        assert row is not None
+        chunk_resp = await client.get(f"/api/kb/chunks/{row['chunk_uid']}")
+        assert chunk_resp.status_code == 200
+        detail = chunk_resp.json()
+        assert detail["highlight_verified"] is True
+
+
+@pytest.mark.asyncio
+async def test_readonly_diagnose_does_not_interrupt_and_matches_eval_contract(
+    live_mcp_server: str, cleanup_hitl_artifacts: tuple[list[str], list[str]]
+) -> None:
+    """验证只读排障不触发 interrupt()、不调写工具、严格满足 evals/run_eval.py SSE 协议。"""
+    _, thread_ids = cleanup_hitl_artifacts
+    app = create_app()
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver", timeout=90.0
+    ) as client:
+        # 故意不传 thread_id（对齐 evals/run_eval.py）
+        resp = await client.post(
+            "/api/chat/stream",
+            json={"message": "把 CB202611200002 的账单应收、实收及净差额算给我，只核对。"},
+            headers={"Accept": "text/event-stream"},
+        )
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith("text/event-stream")
+
+        events = _parse_sse_text(resp.text)
+        event_names = [e for e, _ in events]
+
+        assert "interrupt_approval" not in event_names, "只读核对绝不能误触发 interrupt_approval"
+        assert "done" in event_names
+        assert "error" not in event_names
+
+        done_data = next(d for e, d in events if e == "done")
+        thread_ids.append(done_data["thread_id"])
+
+        # 核验 tool_start 与 tool_end 严格成对且未调用写工具
+        starts = {d["call_id"]: d["tool"] for e, d in events if e == "tool_start"}
+        ends = {d["call_id"]: d["tool"] for e, d in events if e == "tool_end"}
+        assert starts == ends
+        assert "get_billing_diff" in starts.values()
+        assert "create_compensation_ticket" not in starts.values()
+        assert "trigger_track_resync" not in starts.values()
+
+        answer = "".join(d["content"] for e, d in events if e == "token").strip()
+        assert answer
+        assert answer.startswith(">"), f"首段应为引用块核心结论，实际开头: {answer[:80]}"
+        assert "## " in answer, "应使用标准 ## 二级标题分段"
+        assert "|" in answer and "多扣" in answer and "漏扣" in answer, "账单对比应输出含多扣/漏扣标注的 Markdown 表格"
+        assert "<div" not in answer.lower() and "<span" not in answer.lower() and "<table" not in answer.lower()
+        assert "1.5" in answer
+        assert "create_compensation_ticket" not in answer
+        assert "get_billing_diff" not in answer
+
+
+@pytest.mark.asyncio
+async def test_rule_only_skips_mcp_tools(
+    live_mcp_server: str, cleanup_hitl_artifacts: tuple[list[str], list[str]]
+) -> None:
+    """验证纯规则咨询直接走 Hybrid RAG，0 次误调 MCP 工具并返回角标引用。"""
+    _, thread_ids = cleanup_hitl_artifacts
+    app = create_app()
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver", timeout=90.0
+    ) as client:
+        resp = await client.post(
+            "/api/chat/stream",
+            json={"message": "云途全球专线挂号标快单票最高赔付上限是多少元？"},
+        )
+        assert resp.status_code == 200
+        events = _parse_sse_text(resp.text)
+        event_names = [e for e, _ in events]
+
+        assert "tool_start" not in event_names, "纯规则咨询不应调用业务 MCP 工具"
+        assert "citations" in event_names
+        assert "done" in event_names
+        assert "interrupt_approval" not in event_names
+
+        done_data = next(d for e, d in events if e == "done")
+        thread_ids.append(done_data["thread_id"])
+
+        answer = "".join(d["content"] for e, d in events if e == "token")
+        assert "300" in answer
+        assert "create_compensation_ticket" not in answer
+
+        # 纯流程排障咨询（不带具体单号）：不应调用 get_operation_logs，直接命中流程手册并定位后台模块
+        wf_resp = await client.post(
+            "/api/chat/stream",
+            json={"message": "订单一直卡在待审核或者面单打不出来，一般是哪里拦截、后台哪个模块管？"},
+        )
+        assert wf_resp.status_code == 200
+        wf_events = _parse_sse_text(wf_resp.text)
+        wf_names = [e for e, _ in wf_events]
+        assert "tool_start" not in wf_names, "纯流程咨询不应调用包括日志在内的任何 MCP 工具"
+        assert "done" in wf_names
+        wf_done = next(d for e, d in wf_events if e == "done")
+        thread_ids.append(wf_done["thread_id"])
+        wf_answer = "".join(d["content"] for e, d in wf_events if e == "token")
+        assert "wms-exe" in wf_answer
+        assert "create_compensation_ticket" not in wf_answer
+
+
+@pytest.mark.asyncio
+async def test_hitl_interrupt_restart_recovery_auth_and_approve(
+    live_mcp_server: str, cleanup_hitl_artifacts: tuple[list[str], list[str]]
+) -> None:
+    """全链路验证：显式建单 -> interrupt()暂停 -> 重置图模拟进程重启 -> 越权与篡改拦截(P1-#1) -> 批准落库且覆盖伪造approved_by。"""
+    ticket_nos, thread_ids = cleanup_hitl_artifacts
+    tid = f"test-hitl-{uuid.uuid4().hex[:8]}"
+    thread_ids.append(tid)
+
+    app = create_app()
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver", timeout=90.0
+    ) as client:
+        # 1. 显式要求“发起调账建单” -> 触发 interrupt_approval
+        resp = await client.post(
+            "/api/chat/stream",
+            json={
+                "thread_id": tid,
+                "message": "请核对订单 CB202611200002 的账单异常，并帮我发起调账建单。",
+            },
+        )
+        assert resp.status_code == 200
+        events = _parse_sse_text(resp.text)
+        intr_events = [d for e, d in events if e == "interrupt_approval"]
+        assert len(intr_events) == 1, f"应触发 interrupt_approval，实际事件: {[e for e, _ in events]}"
+
+        intr = intr_events[0]
+        assert intr["thread_id"] == tid
+        assert intr["action_type"] == "create_compensation_ticket"
+        assert intr["payload"]["order_no"] == "CB202611200002"
+        assert intr["payload"]["tenant_code"] == "TNT-STAR"
+        assert intr["payload"]["ticket_type"] == "BILLING_ADJUST"
+        assert intr["payload"]["amount"] == 1.5
+
+        # 2. 重置内存中的编译图实例，模拟服务重启，验证 PostgreSQL Checkpointer 仍完整保留挂起断点
+        reset_compiled_graph()
+        state_resp = await client.get(f"/api/threads/{tid}/state")
+        assert state_resp.status_code == 200
+        st = state_resp.json()
+        assert st["awaiting_approval"] is True
+        assert st["pending_action"]["payload"]["order_no"] == "CB202611200002"
+
+        # 3. P1-#1 安全校验 A：篡改 tenant_code 应返回 403 TENANT_TAMPERED
+        tamper_resp = await client.post(
+            "/api/chat/resume",
+            json={
+                "thread_id": tid,
+                "decision": "approve",
+                "payload": {
+                    **intr["payload"],
+                    "tenant_code": "TNT-NOVA",
+                },
+            },
+        )
+        assert tamper_resp.status_code == 403
+        assert tamper_resp.json()["code"] == "TENANT_TAMPERED"
+
+        # 4. P1-#1 安全校验 B：无权审批 TNT-STAR 的操作人应返回 403 TENANT_ACCESS_DENIED
+        unauth_resp = await client.post(
+            "/api/chat/resume",
+            json={
+                "thread_id": tid,
+                "decision": "approve",
+                "payload": intr["payload"],
+            },
+            headers={
+                "X-WMS-Operator-Id": "nova_only_ops",
+                "X-WMS-Allowed-Tenants": "TNT-NOVA",
+            },
+        )
+        assert unauth_resp.status_code == 403
+        assert unauth_resp.json()["code"] == "TENANT_ACCESS_DENIED"
+
+        # 5. 合法审批恢复：故意在请求体伪造 approved_by='evil_hacker'，验证网关强制采用可信身份落库
+        resume_resp = await client.post(
+            "/api/chat/resume",
+            json={
+                "thread_id": tid,
+                "decision": "approve",
+                "payload": {
+                    **intr["payload"],
+                    "approved_by": "evil_hacker",
+                },
+            },
+            headers={
+                "X-WMS-Operator-Id": "finance_lead_zhang",
+                "X-WMS-Allowed-Tenants": "TNT-STAR",
+            },
+        )
+        assert resume_resp.status_code == 200
+        resume_events = _parse_sse_text(resume_resp.text)
+        assert any(e == "done" for e, _ in resume_events)
+
+        write_ends = [
+            d for e, d in resume_events
+            if e == "tool_end" and d["tool"] == "create_compensation_ticket"
+        ]
+        assert len(write_ends) == 1
+        summary = write_ends[0]["summary"]
+        assert summary["ok"] is True
+        ticket = summary["ticket"]
+        ticket_nos.append(ticket["ticket_no"])
+
+        # 核查数据库真实落库记录：approved_by 必须是网关可信主体，绝不是客户端伪造的 evil_hacker
+        db_row = await db.fetch_one(
+            "SELECT ticket_no, approved_by, amount_cny, thread_id FROM compensation_tickets WHERE ticket_no = %s",
+            (ticket["ticket_no"],),
+        )
+        assert db_row is not None
+        assert db_row["approved_by"] == "finance_lead_zhang"
+        assert db_row["thread_id"] == tid
+        assert float(db_row["amount_cny"]) == 1.5
+
+
+@pytest.mark.asyncio
+async def test_hitl_reject_skips_write_tool(
+    live_mcp_server: str, cleanup_hitl_artifacts: tuple[list[str], list[str]]
+) -> None:
+    """验证人工点击驳回（reject）后，不执行 create_compensation_ticket，正常流式返回驳回说明。"""
+    _, thread_ids = cleanup_hitl_artifacts
+    tid = f"test-reject-{uuid.uuid4().hex[:8]}"
+    thread_ids.append(tid)
+
+    app = create_app()
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver", timeout=90.0
+    ) as client:
+        resp = await client.post(
+            "/api/chat/stream",
+            json={
+                "thread_id": tid,
+                "message": "订单 CB202611150003 的云途运单长时间没有上网，请判断是否触发赔付并给出工单提案。",
+            },
+        )
+        assert resp.status_code == 200
+        events = _parse_sse_text(resp.text)
+        intr_events = [d for e, d in events if e == "interrupt_approval"]
+        assert len(intr_events) == 1
+        assert intr_events[0]["payload"]["ticket_type"] == "LOGISTICS_CLAIM"
+        assert intr_events[0]["payload"]["amount"] == 237.6
+
+        # 人工驳回
+        reject_resp = await client.post(
+            "/api/chat/resume",
+            json={
+                "thread_id": tid,
+                "decision": "reject",
+                "payload": intr_events[0]["payload"],
+            },
+        )
+        assert reject_resp.status_code == 200
+        reject_events = _parse_sse_text(reject_resp.text)
+        assert not any(
+            e == "tool_start" and d["tool"] == "create_compensation_ticket"
+            for e, d in reject_events
+        )
+        assert any(e == "done" for e, _ in reject_events)
+        answer = "".join(d["content"] for e, d in reject_events if e == "token")
+        assert answer
+
+
+@pytest.mark.asyncio
+async def test_ops_troubleshooting_uses_logs_and_plain_chinese(
+    live_mcp_server: str, cleanup_hitl_artifacts: tuple[list[str], list[str]]
+) -> None:
+    """验证个案异常排障按需调用 get_operation_logs，并以仓库/客服大白话四段式输出且不泄露内部函数名。"""
+    _, thread_ids = cleanup_hitl_artifacts
+    app = create_app()
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver", timeout=90.0
+    ) as client:
+        resp = await client.post(
+            "/api/chat/stream",
+            json={"message": "请排查订单 CB202611200001 为什么一直卡在待审核，拉一下操作日志看看后台怎么拦的。"},
+        )
+        assert resp.status_code == 200
+        events = _parse_sse_text(resp.text)
+        event_names = [e for e, _ in events]
+        assert "done" in event_names
+        assert "interrupt_approval" not in event_names
+
+        done_data = next(d for e, d in events if e == "done")
+        thread_ids.append(done_data["thread_id"])
+
+        called_tools = {d["tool"] for e, d in events if e == "tool_start"}
+        assert "get_order_detail" in called_tools
+        assert "get_operation_logs" in called_tools
+        assert "create_compensation_ticket" not in called_tools
+
+        answer = "".join(d["content"] for e, d in events if e == "token").strip()
+        assert answer.startswith(">"), f"首段应为引用块核心结论，实际开头: {answer[:80]}"
+        assert "## " in answer
+        assert "<div" not in answer.lower() and "<span" not in answer.lower() and "<table" not in answer.lower()
+        assert "wms-exe" in answer
+        assert "create_compensation_ticket" not in answer
+        assert "get_operation_logs" not in answer
+        assert "PENDING_AUDIT" not in answer

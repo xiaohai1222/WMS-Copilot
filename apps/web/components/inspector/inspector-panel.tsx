@@ -37,11 +37,11 @@ function FieldList({
   fields: [string, string][];
 }) {
   return (
-    <dl className="space-y-2">
+    <dl className="grid grid-cols-[88px_minmax(0,1fr)] gap-x-3 gap-y-2 text-sm">
       {fields.map(([key, label]) => (
-        <div key={key}>
-          <dt className="text-[11px] text-muted-foreground">{label}</dt>
-          <dd className="break-all text-sm">{displayValue(data[key])}</dd>
+        <div key={key} className="contents">
+          <dt className="text-muted">{label}</dt>
+          <dd className="m-0 break-all text-ink">{displayValue(data[key])}</dd>
         </div>
       ))}
     </dl>
@@ -55,7 +55,7 @@ function HighlightedSnippet({ text, highlight }: { text: string; highlight?: str
   return (
     <>
       {text.slice(0, index)}
-      <mark className="rounded bg-amber-200 px-0.5 text-foreground">{highlight}</mark>
+      <mark className="rounded bg-fill px-0.5 text-ink">{highlight}</mark>
       {text.slice(index + highlight.length)}
     </>
   );
@@ -91,7 +91,7 @@ export function InspectorPanel({
     >
       <TabPanel value="citation">
         <ScrollArea className="h-full">
-          <div className="space-y-3 p-3">
+          <div className="space-y-4 px-5 py-4">
             {!active ? (
               <p className="text-sm leading-6 text-muted-foreground">
                 回答里的数字角标会打开对应条款，并高亮命中片段。
@@ -104,7 +104,7 @@ export function InspectorPanel({
                   <p className="text-xs text-muted-foreground">{active.section}</p>
                   <p className="mt-1 font-mono text-[11px] text-muted-foreground">{active.chunk_id}</p>
                 </div>
-                <p className="rounded-lg bg-background p-3 text-sm leading-6">
+                <p className="rounded-lg bg-fill p-3 text-sm leading-relaxed">
                   <HighlightedSnippet text={active.snippet} highlight={active.highlight} />
                 </p>
                 {items.length > 1 ? (
@@ -129,7 +129,7 @@ export function InspectorPanel({
       </TabPanel>
       <TabPanel value="snapshot">
         <ScrollArea className="h-full">
-          <div className="space-y-4 p-3 text-sm">
+          <div className="space-y-6 px-5 py-4 text-sm leading-6">
             <section>
               <h3 className="mb-2 font-medium">订单</h3>
               {snapshot.order ? (
@@ -192,7 +192,7 @@ export function InspectorPanel({
               ) : (
                 <ul className="space-y-2">
                   {snapshot.tickets.map((ticket) => (
-                    <li key={ticket.ticket_no} className="rounded-lg border border-border p-2">
+                    <li key={ticket.ticket_no} className="rounded-[10px] border border-line bg-canvas p-3">
                       <div className="flex flex-wrap items-center gap-1">
                         <span className="font-mono text-xs">{ticket.ticket_no}</span>
                         <Badge tone={ticket.status === "CLOSED" ? "neutral" : "ok"}>

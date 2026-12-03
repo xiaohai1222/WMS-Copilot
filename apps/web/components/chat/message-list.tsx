@@ -1,37 +1,36 @@
 "use client";
 
-import { ExecutionTimeline } from "@/components/chat/execution-timeline";
+import { ActivityCapsule } from "@/components/chat/activity-capsule";
 import { HitlApprovalCard } from "@/components/chat/hitl-approval-card";
 import { MarkdownMessage } from "@/components/chat/markdown-message";
-import { ToolCallCard } from "@/components/chat/tool-call-card";
 import { Button } from "@/components/ui/button";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import type { ApprovalDecision, ChatMessage, CitationItem, TicketPayload } from "@/lib/types";
 
 export function MessageList({
   messages,
+  activeCite,
   onCite,
+  onCiteHover,
+  onCiteLeave,
   onRetry,
   onApproval,
 }: {
   messages: ChatMessage[];
+  activeCite?: number | null;
   onCite: (items: CitationItem[], index: number) => void;
+  onCiteHover?: (items: CitationItem[], index: number) => void;
+  onCiteLeave?: (items: CitationItem[]) => void;
   onRetry: () => void;
   onApproval: (messageId: string, decision: ApprovalDecision, payload: TicketPayload) => void;
 }) {
   return (
-    <ScrollArea className="min-h-0 flex-1">
-      <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 px-4 py-4">
-        {messages.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-border bg-card px-4 py-8 text-sm leading-6 text-muted-foreground">
-            从左侧选择一个故障场景，或输入订单号。Mock 会按 SSE 协议依次推出节点、工具卡片、引用和审批暂停。
-          </div>
-        ) : null}
+    <div className="thin-scroll min-h-0 flex-1 overflow-y-auto border-b border-line scroll-pb-4">
+      <div className="mx-auto flex w-full max-w-[768px] flex-col gap-8 px-6 pt-6 pb-12">
         {messages.map((message) => {
           if (message.role === "user") {
             return (
               <div key={message.id} className="flex justify-end">
-                <div className="max-w-[85%] rounded-2xl bg-primary px-3 py-2 text-sm leading-6 text-primary-foreground">
+                <div className="max-w-[85%] rounded-2xl bg-fill px-4 py-2 text-[14.5px] leading-relaxed whitespace-pre-wrap text-ink">
                   {message.content}
                 </div>
               </div>
@@ -40,22 +39,20 @@ export function MessageList({
 
           return (
             <article key={message.id} className="space-y-3">
-              <ExecutionTimeline steps={message.timeline} />
-              {message.tools.map((tool) => (
-                <ToolCallCard key={tool.callId} tool={tool} />
-              ))}
+              <ActivityCapsule message={message} />
               {message.content ? (
-                <div className="rounded-xl bg-card px-3 py-3">
-                  <MarkdownMessage
-                    content={message.content}
-                    onCite={(index) => onCite(message.citations, index)}
-                  />
-                  {message.streaming ? (
-                    <span className="mt-1 inline-block h-4 w-1.5 animate-pulse bg-primary" />
-                  ) : null}
-                </div>
-              ) : message.streaming ? (
-                <p className="text-sm text-muted-foreground">正在连接事件流…</p>
+                <MarkdownMessage
+                  content={message.content}
+                  activeCite={activeCite}
+                  onCite={(index) => onCite(message.citations, index)}
+                  onCiteHover={(index) => onCiteHover?.(message.citations, index)}
+                  onCiteLeave={() => onCiteLeave?.(message.citations)}
+                />
+              ) : message.streaming && message.timeline.length === 0 ? (
+                <p className="text-[15px] leading-7 text-muted">正在连接事件流…</p>
+              ) : null}
+              {message.streaming && message.content ? (
+                <span className="inline-block h-4 w-1.5 animate-pulse bg-ink" />
               ) : null}
               {message.approval ? (
                 <HitlApprovalCard
@@ -64,7 +61,7 @@ export function MessageList({
                 />
               ) : null}
               {message.error ? (
-                <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800">
+                <div className="rounded-2xl bg-red-50 px-4 py-3 text-sm leading-6 text-red-800">
                   <p>
                     {message.error.code}：{message.error.message}
                   </p>
@@ -74,15 +71,17 @@ export function MessageList({
                 </div>
               ) : null}
               {message.done ? (
-                <p className="text-[11px] text-muted-foreground">
-                  Trace {message.done.trace_id} · 输入 {message.done.usage.prompt_tokens} / 输出{" "}
-                  {message.done.usage.completion_tokens} tokens
-                </p>
+                <details className="meta">
+                  <summary>运行信息</summary>
+                  <div>
+                    {message.done.trace_id} · {message.done.usage.prompt_tokens} / {message.done.usage.completion_tokens} tokens
+                  </div>
+                </details>
               ) : null}
             </article>
           );
         })}
       </div>
-    </ScrollArea>
+    </div>
   );
 }

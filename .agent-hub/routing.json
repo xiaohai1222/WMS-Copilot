@@ -1,0 +1,25 @@
+{
+  "$schema_note": "公共角色路由与优雅降级策略（随 Git 同步）；单机个性化覆盖见 local.override.json",
+  "project": "WMS-Copilot",
+  "default_timeout_seconds": 600,
+  "roles": {
+    "backend": {
+      "title": "后端与 AI 编排（FastAPI / LangGraph / RAG / MCP）",
+      "prefer": ["antigravity", "claude", "codex", "self"],
+      "scope": ["apps/agent/**", "apps/mcp-server/**", "data/kb_docs/**", "infra/**"],
+      "readonly_only": false
+    },
+    "frontend": {
+      "title": "前端工作台（Next.js Agentic UI）",
+      "prefer": ["cursor", "claude", "antigravity", "self"],
+      "scope": ["apps/web/**"],
+      "readonly_only": false
+    },
+    "reviewer": {
+      "title": "独立质检与自动化评测（Code Review / Eval）",
+      "prefer": ["codex", "claude", "antigravity", "self"],
+      "scope": ["evals/**", "data/eval_dataset.jsonl", "docs/review_*.md"],
+      "readonly_only": false
+    }
+  }
+}

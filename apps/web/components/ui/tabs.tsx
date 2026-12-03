@@ -21,20 +21,20 @@ export function TabGroup({
       onValueChange={(next) => {
         if (typeof next === "string") onValueChange(next);
       }}
-      className="flex min-h-0 flex-1 flex-col"
+      className="flex h-full min-h-0 flex-col"
     >
-      <Tabs.List className="flex gap-1 border-b border-border px-3">
+      <Tabs.List className="mx-4 flex gap-0.5 rounded-[9px] bg-fill p-[3px]">
         {tabs.map((tab) => (
           <Tabs.Tab
             key={tab.value}
             value={tab.value}
-            className="border-b-2 border-transparent px-2 py-2 text-sm text-muted-foreground data-[active]:border-primary data-[active]:text-foreground"
+            className="flex-1 rounded-[7px] px-2.5 py-1 text-[12.5px] text-muted data-[active]:bg-canvas data-[active]:font-medium data-[active]:text-ink data-[active]:shadow-[0_1px_2px_rgb(0_0_0/0.08)]"
           >
             {tab.label}
           </Tabs.Tab>
         ))}
       </Tabs.List>
-      <div className="min-h-0 flex-1">{children}</div>
+      <div className="min-h-0 flex-1 overflow-hidden">{children}</div>
     </Tabs.Root>
   );
 }

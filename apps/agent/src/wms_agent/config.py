@@ -64,8 +64,20 @@ class Settings(BaseSettings):
 
     # ---------- MCP & API ----------
     mcp_server_url: str = Field(default="http://127.0.0.1:8101/mcp", alias="MCP_SERVER_URL")
+    mcp_internal_auth_token: str = Field(default="", alias="MCP_INTERNAL_AUTH_TOKEN")
     agent_api_host: str = Field(default="127.0.0.1", alias="AGENT_API_HOST")
     agent_api_port: int = Field(default=8100, alias="AGENT_API_PORT")
+    cors_allow_origins: str = Field(
+        default="http://127.0.0.1:3001,http://localhost:3001",
+        alias="CORS_ALLOW_ORIGINS",
+    )
+    trusted_default_operator: str = Field(
+        default="ops_reviewer",
+        alias="TRUSTED_DEFAULT_OPERATOR",
+    )
+    langfuse_host: str = Field(default="http://127.0.0.1:3100", alias="LANGFUSE_HOST")
+    langfuse_public_key: str = Field(default="", alias="LANGFUSE_PUBLIC_KEY")
+    langfuse_secret_key: str = Field(default="", alias="LANGFUSE_SECRET_KEY")
 
     # ---------- RAG 检索与分块超参 ----------
     kb_docs_dir: Path = Field(default=REPO_ROOT / "data" / "kb_docs")

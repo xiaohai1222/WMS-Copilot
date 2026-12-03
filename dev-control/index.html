@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WMS-Copilot 控制台</title>
+<link rel="icon" type="image/x-icon" href="/favicon.ico?v=1">
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; background: #f4f7f6; color: #162925; font: 14px/1.5 "Microsoft YaHei", system-ui, sans-serif; }
+.wrap { max-width: 980px; margin: 14px auto; padding: 0 16px; }
+header { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+h1 { margin: 0; font-size: 20px; display: flex; align-items: center; gap: 8px; }
+.logo-dot { width: 12px; height: 12px; border-radius: 4px; background: #0f766e; display: inline-block; }
+p { margin: 2px 0; color: #5b726d; font-size: 13px; }
+button { font: inherit; background: #fff; border: 1px solid #d1ddd9; color: #1d3530; border-radius: 8px; padding: 5px 11px; cursor: pointer; transition: background .15s; }
+button:hover:not(:disabled) { background: #f0f5f3; }
+button.primary { background: #0f766e; border-color: #0f766e; color: #fff; font-weight: 600; }
+button.primary:hover:not(:disabled) { background: #115e59; }
+button.danger { color: #b91c1c; border-color: #f3d0d0; }
+button.danger:hover:not(:disabled) { background: #fef2f2; }
+button:disabled { opacity: .48; cursor: wait; }
+.actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.panel { background: #fff; border: 1px solid #dce6e3; border-radius: 12px; margin-bottom: 10px; overflow: hidden; }
+.toolbar { padding: 8px 14px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; background: #fafcfb; }
+.service { padding: 10px 14px; display: flex; justify-content: space-between; align-items: center; border-top: 1px solid #edf2f0; gap: 10px; flex-wrap: wrap; }
+.service-left { min-width: 0; flex: 1; }
+.service-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.service-name { font-size: 15px; font-weight: 600; }
+.badge { font-size: 12px; background: #eef2f1; color: #526762; padding: 2px 8px; border-radius: 999px; }
+.green { background: #dcfce7; color: #166534; }
+.red { background: #fee2e2; color: #b91c1c; }
+.detail { color: #647b76; font-size: 12px; margin-top: 3px; font-family: Consolas, "Microsoft YaHei", monospace; }
+.alert { padding: 7px 12px; background: #e6f4f1; color: #0f5c55; border-radius: 9px; margin-bottom: 10px; font-size: 13px; }
+.error { color: #991b1b; background: #fee2e2; }
+.hidden { display: none; }
+a.link-btn { color: #0f766e; text-decoration: none; font-size: 13px; padding: 4px 9px; border-radius: 7px; border: 1px solid #cde4df; background: #f3faf8; }
+a.link-btn:hover { background: #e6f5f1; }
+.muted { color: #6c827d; font-size: 12px; }
+.events { padding: 4px 14px 8px; max-height: 190px; overflow: auto; }
+.event { padding: 3px 0; border-bottom: 1px solid #f2f5f4; font-size: 12px; }
+.event:last-child { border-bottom: none; }
+.event time { color: #849a95; margin-right: 8px; font-family: Consolas, monospace; }
+.spacer { margin-left: auto; }
+dialog { width: min(980px, 92vw); padding: 0; border: 1px solid #cbd8d4; border-radius: 12px; }
+dialog::backdrop { background: rgba(16, 36, 32, 0.45); }
+.log-head { padding: 14px 16px; display: flex; justify-content: space-between; gap: 10px; align-items: center; flex-wrap: wrap; border-bottom: 1px solid #edf2f0; }
+pre { margin: 0; padding: 16px; background: #0f172a; color: #d8e6f8; max-height: 65vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.75 Consolas, "Microsoft YaHei", monospace; }
+#log-status { padding: 6px 16px; margin: 0; background: #f8faf9; }
+footer { font-size: 12px; color: #6b817c; padding: 2px 2px 12px; }
+</style>
+</head>
+<body>
+<main class="wrap">
+  <header>
+    <div>
+      <h1><span class="logo-dot"></span>WMS-Copilot 控制台</h1>
+      <p>一键管理 PG / Langfuse / MCP(8101) / 网关(8100) / 前端(3001)，关闭此窗口不影响后台运行</p>
+    </div>
+    <div class="actions">
+      <button class="primary command" data-verb="start">一键启动</button>
+      <button class="danger command" data-verb="stop">一键停止</button>
+      <button class="command" data-verb="restart">一键重启</button>
+    </div>
+  </header>
+
+  <div id="notice" class="hidden alert" role="status"></div>
+  <div id="progress" class="hidden alert"></div>
+
+  <section class="panel">
+    <div class="toolbar">
+      <b>服务状态</b>
+      <a class="link-btn" href="http://localhost:3001" target="_blank" rel="noreferrer">打开前端工作台 (:3001) ↗</a>
+      <a class="link-btn" href="http://127.0.0.1:3100" target="_blank" rel="noreferrer">Langfuse (:3100) ↗</a>
+      <a class="link-btn" href="http://127.0.0.1:8100/api/health" target="_blank" rel="noreferrer">网关健康 (:8100) ↗</a>
+      <button id="refresh" class="spacer">刷新状态</button>
+    </div>
+    <div id="services"><div class="service"><span class="muted">正在检测端口与容器…</span></div></div>
+  </section>
+
+  <section class="panel">
+    <div class="toolbar">
+      <b>操作记录</b>
+      <span id="updated" class="muted"></span>
+      <button id="clear-events" class="spacer" disabled>清空记录</button>
+    </div>
+    <div id="events" class="events"></div>
+  </section>
+
+  <footer>提示：所有后端/前端进程在后台静默运行，不再弹黑框；点对应服务的「日志」可实时看输出。本控制台运行在 17332 端口，与其他工程互不冲突。</footer>
+</main>
+
+<dialog id="logs">
+  <div class="log-head">
+    <b id="log-title">实时日志</b>
+    <div class="actions">
+      <label class="muted"><input id="log-follow" type="checkbox" checked> 跟随最新</label>
+      <button id="reload-log">刷新</button>
+      <button id="close-log">关闭</button>
+    </div>
+  </div>
+  <p id="log-status" class="muted"></p>
+  <pre id="log-content"></pre>
+</dialog>
+
+<script nonce="__NONCE__">
+'use strict';
+const TOKEN = '__TOKEN__';
+const $ = (id) => document.getElementById(id);
+let state = null, refreshing = false, currentLog = null, logLoading = false, logGen = 0, reportedOp = null;
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+async function api(route, body) {
+  const res = await fetch(route, {
+    method: body ? 'POST' : 'GET',
+    headers: { 'X-Control-Token': TOKEN, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+    signal: AbortSignal.timeout(20000),
+  });
+  const data = await res.json();
+  if (!res.ok) throw Error(data.error || '操作失败');
+  return data;
+}
+
+function notice(text, isErr = false) {
+  $('notice').className = 'alert' + (isErr ? ' error' : '');
+  $('notice').textContent = text;
+}
+
+function render() {
+  const busy = Boolean(state.operation);
+  $('services').innerHTML = state.services.map((s) => `
+    <article class="service">
+      <div class="service-left">
+        <div class="service-head">
+          <span class="service-name">${esc(s.name)}</span>
+          <span class="badge ${s.conflict ? 'red' : s.running ? 'green' : ''}">${esc(s.status)}</span>
+        </div>
+        <div class="detail">${esc(s.detail)}</div>
+      </div>
+      <div class="actions">
+        ${s.running
+          ? `<button class="command" data-verb="restart" data-target="${s.id}">重启</button><button class="danger command" data-verb="stop" data-target="${s.id}">停止</button>`
+          : `<button class="primary command" data-verb="start" data-target="${s.id}">启动</button>`}
+        <button data-log="${s.id}">日志</button>
+      </div>
+    </article>
+  `).join('');
+
+  document.querySelectorAll('.command').forEach((btn) => { btn.disabled = busy; });
+  $('progress').className = state.operation ? 'alert' : 'hidden';
+  $('progress').textContent = state.operation
+    ? `${state.operation.message}（已耗时 ${Math.floor((Date.now() - state.operation.started) / 1000)} 秒）`
+    : '';
+  $('clear-events').disabled = !state.events.length;
+  $('events').innerHTML = state.events.slice(0, 15).map((e) => `
+    <div class="event"><time>${new Date(e.time).toLocaleTimeString('zh-CN', { hour12: false })}</time>${esc(e.message)}</div>
+  `).join('') || '<span class="muted">暂无操作记录</span>';
+  $('updated').textContent = '最近刷新 ' + new Date(state.time).toLocaleTimeString('zh-CN', { hour12: false });
+
+  if (state.lastOperation && reportedOp !== state.lastOperation.id) {
+    reportedOp = state.lastOperation.id;
+    notice(state.lastOperation.error || state.lastOperation.message, Boolean(state.lastOperation.error));
+  }
+}
+
+async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    state = await api('/api/state');
+    render();
+  } catch (e) {
+    notice('控制台连接中断，请重新打开：' + e.message, true);
+  } finally {
+    refreshing = false;
+  }
+}
+
+async function loadLog() {
+  if (logLoading || !$('logs').open) return;
+  logLoading = true;
+  const gen = logGen;
+  try {
+    const text = (await api('/api/logs?service=' + currentLog)).text || '暂无日志';
+    if (gen !== logGen || !$('logs').open) return;
+    const pre = $('log-content');
+    const prevTop = pre.scrollTop;
+    if (pre.textContent !== text) {
+      pre.textContent = text;
+      pre.scrollTop = $('log-follow').checked ? pre.scrollHeight : prevTop;
+    }
+    const name = state?.services.find((s) => s.id === currentLog)?.name || currentLog;
+    $('log-title').textContent = `${name} · 实时日志`;
+    $('log-status').textContent = '每 2 秒自动刷新 · ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  } catch (e) {
+    $('log-status').textContent = '日志读取失败：' + e.message;
+  } finally {
+    logLoading = false;
+  }
+}
+
+document.addEventListener('click', async (ev) => {
+  const btn = ev.target.closest('button');
+  if (!btn || btn.disabled) return;
+  if (btn.dataset.verb) {
+    document.querySelectorAll('.command').forEach((b) => { b.disabled = true; });
+    try {
+      await api('/api/action', { verb: btn.dataset.verb, target: btn.dataset.target || 'all' });
+      await refresh();
+    } catch (e) {
+      notice(e.message, true);
+      await refresh();
+    }
+  }
+  if (btn.dataset.log) {
+    currentLog = btn.dataset.log;
+    logGen++;
+    $('log-content').textContent = '正在读取日志…';
+    $('log-follow').checked = true;
+    $('logs').showModal();
+    await loadLog();
+  }
+});
+
+$('clear-events').onclick = async () => { await api('/api/events/clear', {}); await refresh(); };
+$('refresh').onclick = refresh;
+$('reload-log').onclick = loadLog;
+$('close-log').onclick = () => $('logs').close();
+$('logs').addEventListener('close', () => { logGen++; });
+$('log-content').addEventListener('scroll', () => {
+  const el = $('log-content');
+  if (el.scrollHeight - el.scrollTop - el.clientHeight > 40) $('log-follow').checked = false;
+});
+
+refresh();
+setInterval(refresh, 2000);
+setInterval(() => { if ($('logs').open) void loadLog(); }, 2000);
+</script>
+</body>
+</html>

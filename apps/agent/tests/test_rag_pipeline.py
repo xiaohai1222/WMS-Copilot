@@ -17,9 +17,9 @@ from wms_agent.rag.store import get_chunk_detail
 
 
 def test_chunker_offset_and_code_tokenization() -> None:
-    """验证 5 篇规则文档的父子分块、精确字符偏移及中英混合业务编码分词。"""
+    """验证 6 篇规则文档的父子分块、精确字符偏移及中英混合业务编码分词。"""
     md_files = sorted(settings.kb_docs_dir.glob("*.md"))
-    assert len(md_files) == 5, f"预期 5 篇知识库文档，实际 {len(md_files)} 篇"
+    assert len(md_files) == 6, f"预期 6 篇知识库文档，实际 {len(md_files)} 篇"
 
     total_chunks = 0
     for path in md_files:
@@ -50,14 +50,14 @@ def test_chunker_offset_and_code_tokenization() -> None:
 async def test_ingest_idempotent_and_db_verification() -> None:
     """验证真实调用 text-embedding-v4(1024维) 幂等入库到 PostgreSQL kb_documents / kb_chunks。"""
     summary = await ingest_directory()
-    assert summary.docs_processed == 5
-    assert summary.chunks_written >= 20
+    assert summary.docs_processed == 6
+    assert summary.chunks_written >= 30
 
     doc_count_row = await db.fetch_one("SELECT COUNT(*) AS cnt FROM kb_documents")
     chunk_count_row = await db.fetch_one(
         "SELECT COUNT(*) AS cnt FROM kb_chunks WHERE embedding IS NOT NULL"
     )
-    assert doc_count_row is not None and int(doc_count_row["cnt"]) == 5
+    assert doc_count_row is not None and int(doc_count_row["cnt"]) == 6
     assert chunk_count_row is not None and int(chunk_count_row["cnt"]) == summary.chunks_written
 
 
@@ -89,6 +89,11 @@ async def test_hybrid_rerank_vs_vector_only_ab_comparison() -> None:
             "query": "已完成超过6个月的订单热表查不到去哪里查？线上单笔工单风控金额上限是多少？",
             "expected_doc": "05_order_archive_and_refund_sop",
             "expected_keyword": "orders_archive",
+        },
+        {
+            "query": "云仓的规则审单、面单压缩打印和异步称重扣费分别归后台哪个服务模块 wms-api wms-exe wms-run 负责？",
+            "expected_doc": "06_wms_workflow_and_code_troubleshooting",
+            "expected_keyword": "wms-exe",
         },
     ]
 

@@ -1,7 +1,9 @@
 """MCP Server 运行配置（自动向上定位 Monorepo 根目录 .env）。"""
 
+from decimal import Decimal
 from pathlib import Path
-from pydantic import Field
+
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -41,11 +43,23 @@ class Settings(BaseSettings):
     )
     db_pool_min_size: int = Field(default=1, alias="MCP_DB_POOL_MIN_SIZE")
     db_pool_max_size: int = Field(default=8, alias="MCP_DB_POOL_MAX_SIZE")
-    max_ticket_amount_cny: float = Field(
-        default=50000.0,
+    max_ticket_amount_cny: Decimal = Field(
+        default=Decimal("50000.00"),
         alias="MCP_MAX_TICKET_AMOUNT_CNY",
-        description="单笔赔付/调账工单安全上限（防异常大额写库）",
+        description="单笔赔付/调账工单安全上限（有限两位 Decimal）",
     )
+    internal_auth_token: str = Field(
+        default="",
+        alias="MCP_INTERNAL_AUTH_TOKEN",
+        description="可选：服务间可信审批凭证（配置后写工具必须携带匹配的 approval_token）",
+    )
+
+    @field_validator("max_ticket_amount_cny", mode="after")
+    @classmethod
+    def _validate_max_ticket_amount(cls, value: Decimal) -> Decimal:
+        if not value.is_finite() or value < Decimal("0.00") or value > Decimal("99999999.99"):
+            raise ValueError("MCP_MAX_TICKET_AMOUNT_CNY 必须是 [0.00, 99999999.99] 范围内的有限金额")
+        return value.quantize(Decimal("0.01"))
 
 
 settings = Settings()

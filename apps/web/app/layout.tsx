@@ -1,7 +1,9 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
-import { TopNav } from "@/components/layout/top-nav";
+import { AppShell } from "@/components/layout/app-shell";
 import { DataModeProvider } from "@/components/providers/data-mode";
+import { ShellChromeProvider } from "@/components/providers/shell-chrome";
+import { WorkbenchProvider } from "@/components/providers/workbench-state";
 import "./globals.css";
 
 const geistSans = Geist({
@@ -22,10 +24,13 @@ export const metadata: Metadata = {
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
     <html lang="zh-CN" className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}>
-      <body className="flex h-full min-h-0 flex-col overflow-hidden">
+      <body className="h-full min-h-0 overflow-hidden bg-white">
         <DataModeProvider>
-          <TopNav />
-          <div className="min-h-0 flex-1">{children}</div>
+          <ShellChromeProvider>
+            <WorkbenchProvider>
+              <AppShell>{children}</AppShell>
+            </WorkbenchProvider>
+          </ShellChromeProvider>
         </DataModeProvider>
       </body>
     </html>

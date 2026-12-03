@@ -9,27 +9,26 @@ function formatMetric(value: number, unit: "ratio" | "ms" | "cny"): string {
 export function EvalDashboard() {
   return (
     <div className="h-full overflow-auto">
-      <div className="mx-auto max-w-5xl space-y-6 px-4 py-6">
+      <div className="mx-auto max-w-5xl space-y-8 px-6 pt-8 pb-10">
         <header>
-          <p className="text-xs font-medium text-primary">/evals</p>
-          <h1 className="mt-1 text-2xl font-semibold">{EVAL_REPORT.title}</h1>
-          <p className="mt-2 max-w-3xl text-sm leading-6 text-muted-foreground">{EVAL_REPORT.notice}</p>
-          <p className="mt-2 text-xs text-muted-foreground">
+          <h1 className="text-2xl font-semibold tracking-tight text-ink">{EVAL_REPORT.title}</h1>
+          <p className="mt-2 max-w-3xl text-sm leading-6 text-ink-2">{EVAL_REPORT.notice}</p>
+          <p className="mt-2 text-xs text-faint">
             占位日期 {EVAL_REPORT.generatedAt} · {EVAL_REPORT.dataset}
           </p>
         </header>
         <div className="grid gap-3 sm:grid-cols-2">
           {EVAL_REPORT.experiments.map((experiment) => (
-            <article key={experiment.id} className="rounded-xl border border-border bg-card p-4">
-              <h2 className="text-sm font-semibold">{experiment.label}</h2>
-              <p className="mt-1 font-mono text-xs text-muted-foreground">{experiment.id}</p>
-              <p className="mt-2 text-sm text-muted-foreground">{experiment.detail}</p>
+            <article key={experiment.id} className="rounded-xl border border-line bg-canvas p-5 shadow-[var(--shadow-card)]">
+              <h2 className="text-sm font-semibold text-ink">{experiment.label}</h2>
+              <p className="mt-1 font-mono text-xs text-faint">{experiment.id}</p>
+              <p className="mt-2 text-sm text-muted">{experiment.detail}</p>
             </article>
           ))}
         </div>
-        <div className="overflow-hidden rounded-xl border border-border bg-card">
+        <div className="overflow-hidden rounded-xl border border-line bg-canvas shadow-[var(--shadow-card)]">
           <table className="w-full text-left text-sm">
-            <thead className="bg-muted text-xs text-muted-foreground">
+            <thead className="bg-surface text-xs text-muted">
               <tr>
                 <th className="px-3 py-2 font-medium">指标</th>
                 <th className="px-3 py-2 font-medium">纯向量</th>
@@ -60,10 +59,10 @@ export function EvalDashboard() {
                     </td>
                     <td className="w-[34%] px-3 py-3 align-top">
                       <div className="space-y-1">
-                        <div className="h-1.5 rounded-full bg-muted">
-                          <div className="h-1.5 rounded-full bg-slate-400" style={{ width: `${vectorWidth}%` }} />
+                        <div className="h-1.5 rounded-full bg-fill">
+                          <div className="h-1.5 rounded-full bg-line-strong" style={{ width: `${vectorWidth}%` }} />
                         </div>
-                        <div className="h-1.5 rounded-full bg-muted">
+                        <div className="h-1.5 rounded-full bg-fill">
                           <div className="h-1.5 rounded-full bg-primary" style={{ width: `${hybridWidth}%` }} />
                         </div>
                       </div>

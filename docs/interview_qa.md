@@ -76,3 +76,35 @@
 - **高分答题思路**：
   1. **原文高亮零漂移**：入库分块时直接在原始 `raw_content` 上通过字符游标计算 `char_start` / `char_end`，并断言 `raw_content[char_start:char_end] == child_content`；用于向量化的“标题增强前缀”只存在临时文本里，绝不污染原文偏移。前端抽屉调 `GET /api/kb/chunks/{chunk_id}` 直接按偏移切片高亮。
   2. **Rerank 故障优雅降级**：`RerankClient` 做了超时控制与异常捕获，一旦外部 API 返回 4xx/5xx 或超时，自动记录告警日志并无缝降级返回 RRF 融合排序结果（标记 `rerank_applied = False`），宁可精度小幅波动也绝不让整个运维 Copilot 报错中断。
+
+---
+
+## Phase 3：LangGraph 状态机、HITL 人工审批与 SSE 流式网关高频追问
+
+### Q12：LangGraph 的 `State`、`Reducer`、`Checkpointer` 和 `interrupt()` 底层是怎么协同工作的？服务重启后待审批工单为什么不会丢？
+- **高分答题思路**：
+  1. **State + Reducer 防覆盖**：`AgentState` 就像状态机的共享上下文；`messages` 用 `add_messages` 追加、`tool_traces` 用自定义 `call_id` 去重合并 Reducer、`usage` 用累加 Reducer，保证多节点并发或重试时不会互相覆盖状态。
+  2. **PostgreSQL Checkpointer 持久化快照**：图每走完一个节点（Superstep），LangGraph 都会把完整的 State 快照按 `thread_id` 序列化写入 PostgreSQL（`checkpoints` / `checkpoint_writes` 表）。
+  3. **`interrupt()` 断点恢复闭环**：当 `human_approval_node` 执行到 `interrupt(payload)` 时，LangGraph 会抛出内部中断信号、将当前节点位置与挂起参数落库到 PG 并释放 HTTP 连接。哪怕此时后端服务重启，前端点【批准执行】调用 `POST /api/chat/resume` 时，后端用同一个 `thread_id` + `Command(resume=...)` 从数据库加载断点快照并精准唤醒该节点继续往下跑。
+
+### Q13：如果用户只是问“帮我核对一下账单，只查不写”，Agent 会不会误弹审批卡片打断体验？你们是怎么控制 HITL 触发边界的？
+- **高分答题思路**：
+  1. **显式触发门控 + 只读否定词优先**：在 `router_node` 设置双层门控——只要语句包含“只读/只核对/只查不写/不要建单/复核摘要”等否定词，强制 `wants_ticket_action=False`；只有用户明确提出“建单/发起调账/申请赔付/提交修复/工单提案”时才放行进入 `action_proposal_node`。
+  2. **异常事实与防重二次校验**：即便用户要求建单，`action_proposal_node` 仍会核验是否存在真实异常（正常单对照组与超过半年的归档只读单绝不建单），并核查 `list_related_tickets` 确认无同单同类型在途工单，通过后才进入 `human_approval_node`。
+
+### Q14：前端审批卡片提交时传了 `approved_by` 和 `tenant_code`，你怎么防止前端抓包伪造审批人或偷梁换柱跨租户建单？
+- **高分答题思路**：
+  1. **零信任客户端身份字段**：网关层 `ResumeTicketPayload` 直接忽略请求体中的 `approved_by`，强制由服务端受信任鉴权依赖（`get_verified_operator`）从可信网关 Header/会话中解析权威 `operator_id` 与 `allowed_tenants` 白名单并覆写注入。
+  2. **Checkpointer 权威提案比对防篡改**：`POST /api/chat/resume` 在唤醒图之前，先从 PostgreSQL Checkpointer 读出原始挂起的 `pending_action`，强制校验提交的 `tenant_code` 和 `order_no` 与权威提案一致且在操作人租户白名单内，任何篡改直接返回 HTTP 403（`TENANT_TAMPERED` / `TENANT_ACCESS_DENIED`）。
+  3. **数据库级原子防重 + 幂等键**：落库时带上基于 `thread_id` 生成的稳定 `idempotency_key`，配合 PostgreSQL 部分唯一索引（`uq_tickets_active_order_type` / `uq_tickets_active_biz_key`），彻底杜绝并发双击和网络超时重试导致的重复赔付。
+
+### Q15：FastAPI 怎么把 LangGraph 多节点执行过程、工具调用耗时、原文引用和 LLM 打字机 Token 统一转成前端 SSE 流？
+- **高分答题思路**：
+  1. **LangGraph `stream_mode=["custom", "updates"]`**：在各节点内部通过 `get_stream_writer()` 主动推送 `node_status`、`tool_start`、`tool_end`、`citations` 以及 `llm.astream()` 产出的实时 `token`；网关同时监听 `updates` 中的 `__interrupt__` 信号，一旦捕获立刻推送 `interrupt_approval` 并结束本次 SSE 流。
+  2. **严格协议契约**：每个事件统一编码为 `event: <type>\ndata: <json>\n\n`，`tool_start`/`tool_end` 用唯一 `call_id` 成对关联，并关闭代理缓冲（`X-Accel-Buffering: no`），前端直接用状态机 Reducer 无缝渲染时间轴、工具卡片、高亮抽屉和 HITL 审批卡片。
+
+### Q16：为什么给 Agent 新增了 `get_operation_logs`（全链路操作日志）只读工具，却强调“按需调用”并把输出改成面向客服/仓库的四段大白话？
+- **高分答题思路**：
+  1. **按需查日志（成本、延迟与 0 误调平衡）**：纯业务流程咨询（如“面单打不出来归哪个模块管？”）直接走 `router_node → Hybrid RAG` 命中《业务流程与模块排障定位手册》，0 次调数据库工具；只有具体单据/货号异常时才按需拉取 `order_operation_logs` 时间线，串联起 `wms-api`（收单）、`wms-exe`（审单与仓内出库）、`wms-run`（异步计费/轨迹/快照/归档）的客观证据。
+  2. **面向业务一线去技术黑话**：在 `synthesize_node` 提示词层硬禁止暴露内部工具函数名和未翻译英文枚举（如 `PENDING_AUDIT` / `create_compensation_ticket`），统一输出“一句话结论 → 关键日志时间线 → 流程与代码根因定位 → 下一步怎么办”，既让客服和仓库一眼看懂怎么回卖家、去哪操作，又能把后台服务模块名精准转给研发省去重复排查。
+  3. **真实踩坑补充（种子脚本幂等 + LangGraph `astream` 中断竞态）**：① 给无业务唯一键的流水表（如 `billing_ledger` / `logistics_tracks` / `order_operation_logs`）用 `WHERE NOT EXISTS` 做好种子脚本幂等，避免二次执行翻倍；② 在 FastAPI 消费 `graph.astream()` 时，捕获 `__interrupt__` 后**切忌立刻 `break` 跳出循环**，必须让生成器自然结束以保证 PostgreSQL Checkpointer 完整提交断点写入，否则紧接着查状态恢复会出现竞态丢断点。

@@ -14,3 +14,4 @@ alwaysApply: true
 2. **先读架构与协议再写代码**：开工前必须先读取 `AGENTS.md` 与 `docs/architecture.md`，严格遵守其中定义的 **SSE 流式事件协议**（`node_status`、`tool_start`、`tool_end`、`citations`、`token`、`interrupt_approval`、`done`、`error`）与端口规范（前端 `3001`，后端网关 `8100`）。
 3. **支持 Mock / Real 一键切换**：后端 Phase 4 未完成前，通过 `NEXT_PUBLIC_MOCK_MODE=true` 在前端模拟完整 SSE 流（含工具调用卡片、原文引用高亮、HITL 审批暂停与恢复），后续切 `false` 即可直连 FastAPI `http://127.0.0.1:8100`。
 4. **中文与脱敏**：全部界面文案、注释使用简体中文，测试数据严格遵循 `infra/init_sql/02_seed_data.sql` 中的 6 个脱敏业务场景。
+5. **切换为总控模式时**：如用户明确指示当前仅使用 Cursor 担任项目总控，请读取 `.agent-hub/PROTOCOL.md` 并运行 `python .agent-hub/bin/hub.py plan --host cursor` 按本机可用工具接管任务并自动降级兜底。

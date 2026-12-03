@@ -1,4 +1,4 @@
-"""物流商轨迹与超期预警查询工具（get_logistics_tracking）。"""
+"""物流商轨迹与超期预警查询工具（get_logistics_tracking）及轨迹补拉（trigger_track_resync）。"""
 
 from __future__ import annotations
 
@@ -18,7 +18,10 @@ async def get_logistics_tracking(
 ) -> dict[str, Any]:
     """查询物流商交运与尾程轨迹明细，自动识别超期未上网、延误或疑似丢件节点。
 
-    支持传入 tracking_no（运单号）或 order_no（订单号）任一字段查询。
+    规则（防 OR 串单）：
+    - 同时传入 tracking_no 和 order_no 时，必须严格 AND 同时匹配同一条记录；
+      若二者分别指向不同记录或互相矛盾，返回 IDENTIFIER_MISMATCH。
+    - 仅传 tracking_no 或仅传 order_no 时按单标识查询。
     """
     cleaned_tracking = tracking_no.strip() if tracking_no else ""
     cleaned_order = order_no.strip() if order_no else ""
@@ -30,35 +33,81 @@ async def get_logistics_tracking(
             "error_code": "MISSING_IDENTIFIER",
             "message": "tracking_no 与 order_no 不能同时为空，请至少提供一个查询标识。",
         }
+    if len(cleaned_tracking) > 64 or len(cleaned_order) > 40:
+        return {
+            "ok": False,
+            "found": False,
+            "error_code": "INVALID_IDENTIFIER",
+            "message": "tracking_no 或 order_no 长度超出合法限制。",
+        }
 
     if cleaned_tracking and cleaned_order:
-        sql = """
+        # 严禁 OR 串单：必须同时匹配同一运单与订单
+        row = await db.fetch_one(
+            """
             SELECT *
             FROM logistics_tracks
-            WHERE tracking_no = %s OR order_no = %s
+            WHERE tracking_no = %s AND order_no = %s
             ORDER BY updated_at DESC
             LIMIT 1
-        """
-        row = await db.fetch_one(sql, (cleaned_tracking, cleaned_order))
+            """,
+            (cleaned_tracking, cleaned_order),
+        )
+        if row is None:
+            # 核查是否因传入冲突标识导致未命中
+            by_track = await db.fetch_one(
+                "SELECT order_no, tracking_no FROM logistics_tracks WHERE tracking_no = %s LIMIT 1",
+                (cleaned_tracking,),
+            )
+            by_order = await db.fetch_one(
+                "SELECT order_no, tracking_no FROM logistics_tracks WHERE order_no = %s LIMIT 1",
+                (cleaned_order,),
+            )
+            if by_track is not None or by_order is not None:
+                return {
+                    "ok": False,
+                    "found": False,
+                    "error_code": "IDENTIFIER_MISMATCH",
+                    "message": (
+                        f"传入的运单号 [{cleaned_tracking}] 与订单号 [{cleaned_order}] 不属于同一条物流记录，"
+                        "已拦截防串单返回，请核对单号对应关系。"
+                    ),
+                    "query": {"tracking_no": cleaned_tracking, "order_no": cleaned_order},
+                }
     elif cleaned_tracking:
-        # 兼容模型偶尔把订单号传到 tracking_no 参数的情况
-        sql = """
+        # 仅传 tracking_no 时，先精确查 tracking_no，未命中再容错兼容 order_no
+        row = await db.fetch_one(
+            """
             SELECT *
             FROM logistics_tracks
-            WHERE tracking_no = %s OR order_no = %s
+            WHERE tracking_no = %s
             ORDER BY updated_at DESC
             LIMIT 1
-        """
-        row = await db.fetch_one(sql, (cleaned_tracking, cleaned_tracking))
+            """,
+            (cleaned_tracking,),
+        )
+        if row is None:
+            row = await db.fetch_one(
+                """
+                SELECT *
+                FROM logistics_tracks
+                WHERE order_no = %s
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (cleaned_tracking,),
+            )
     else:
-        sql = """
+        row = await db.fetch_one(
+            """
             SELECT *
             FROM logistics_tracks
             WHERE order_no = %s
             ORDER BY updated_at DESC
             LIMIT 1
-        """
-        row = await db.fetch_one(sql, (cleaned_order,))
+            """,
+            (cleaned_order,),
+        )
 
     if row is None:
         return {
@@ -101,18 +150,18 @@ async def trigger_track_resync(
     tracking_no: str,
     reason: str = "运维排查发现轨迹停滞，发起物流商轨迹补拉",
 ) -> dict[str, Any]:
-    """触发向承运商（如云途/燕文/4PX）异步补拉最新物流轨迹的任务。
+    """触发向承运商（如云途/燕文/4PX）异步补拉最新物流轨迹的模拟任务。
 
     内置防呆逻辑：
     - 运单不存在时返回 TRACKING_NOT_FOUND
     - 已妥投（DELIVERED）的运单拒绝无效重拉，避免浪费第三方物流商 API 配额
     """
     cleaned = tracking_no.strip()
-    if not cleaned:
+    if not cleaned or len(cleaned) > 64:
         return {
             "ok": False,
             "error_code": "INVALID_TRACKING_NO",
-            "message": "tracking_no 不能为空",
+            "message": "tracking_no 不能为空且长度不得超过 64 个字符",
         }
 
     row = await db.fetch_one(
@@ -146,6 +195,7 @@ async def trigger_track_resync(
     job_id = f"RESYNC-{datetime.now().strftime('%Y%m%d')}-{secrets.token_hex(3).upper()}"
     return {
         "ok": True,
+        "simulated": True,
         "resync_job_id": job_id,
         "status": "QUEUED",
         "tracking_no": row["tracking_no"],
@@ -154,10 +204,10 @@ async def trigger_track_resync(
         "service_channel": row["service_channel"],
         "current_track_status": row["track_status"],
         "days_without_scan": row["days_without_scan"],
-        "reason": reason.strip() if reason else "轨迹补拉",
+        "reason": (reason.strip()[:300] if reason else "轨迹补拉"),
         "estimated_sync_seconds": 30,
         "message": (
-            f"已向承运商 [{row['carrier_code']}] 提交异步轨迹补拉任务 [{job_id}]，"
+            f"已向承运商 [{row['carrier_code']}] 提交模拟异步轨迹补拉任务 [{job_id}]，"
             "预计 30 秒内完成最新节点回调；若补拉后仍无上网记录，建议进入超期赔付审核流程。"
         ),
     }

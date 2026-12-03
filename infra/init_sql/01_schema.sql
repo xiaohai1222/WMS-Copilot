@@ -138,8 +138,23 @@ CREATE TABLE IF NOT EXISTS compensation_tickets (
     status            VARCHAR(24) NOT NULL DEFAULT 'APPROVED',-- APPROVED / REJECTED / PROCESSING / CLOSED
     approved_by       VARCHAR(64) NOT NULL DEFAULT 'ops_reviewer',
     thread_id         VARCHAR(128),                           -- 关联 LangGraph 会话 thread_id
+    idempotency_key   VARCHAR(128),                           -- 幂等重试键（同一次审批重试返回原工单）
+    biz_dedup_key     VARCHAR(128),                           -- 非订单型工单业务防重键（如 租户:仓库:SKU:类型）
     created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- 数据库级原子防重约束（彻底消除先查后插并发竞态）
+CREATE UNIQUE INDEX IF NOT EXISTS uq_tickets_idempotency_key
+    ON compensation_tickets (idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_tickets_active_order_type
+    ON compensation_tickets (order_no, ticket_type)
+    WHERE order_no IS NOT NULL AND status IN ('APPROVED', 'PROCESSING');
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_tickets_active_biz_key
+    ON compensation_tickets (biz_dedup_key)
+    WHERE biz_dedup_key IS NOT NULL AND status IN ('APPROVED', 'PROCESSING');
 
 -- 9. 企业级 RAG 知识库文档与父子分块表（pgvector + 全文检索）
 CREATE TABLE IF NOT EXISTS kb_documents (
@@ -172,3 +187,17 @@ CREATE TABLE IF NOT EXISTS kb_chunks (
 CREATE INDEX IF NOT EXISTS idx_kb_chunks_doc_id ON kb_chunks(document_id);
 CREATE INDEX IF NOT EXISTS idx_kb_chunks_embedding_hnsw
     ON kb_chunks USING hnsw (embedding vector_cosine_ops);
+
+-- 10. 全链路订单/SKU 关键操作日志表（供仓库/客服按需回溯推单、审单、波次、面单、扣费、轨迹、归档时间线）
+CREATE TABLE IF NOT EXISTS order_operation_logs (
+    id                BIGSERIAL PRIMARY KEY,
+    order_no          VARCHAR(40),                              -- 关联订单号（仓位/库存级日志可为空）
+    sku_code          VARCHAR(64),                              -- 关联店铺 SKU 或仓内 SKU
+    action_title      VARCHAR(100) NOT NULL,                    -- 动作标题（如：外部推单落库 / 规则审单拦截 / 称重扣费重试）
+    content           TEXT NOT NULL,                            -- 操作详情与拦截日志原文
+    operator          VARCHAR(64) NOT NULL DEFAULT 'system',    -- 操作人或定时任务标识
+    service_module    VARCHAR(32) NOT NULL,                     -- 所属后台模块：wms-api / wms-exe / wms-run
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_op_logs_order_no ON order_operation_logs(order_no, created_at);
+CREATE INDEX IF NOT EXISTS idx_op_logs_sku_code ON order_operation_logs(sku_code, created_at);

@@ -1,0 +1,9 @@
+{
+  "$note": "单机本地配置覆盖模板：复制为 local.override.json 或使用 hub.py config 自动生成（已加入 .gitignore，不污染 Git）",
+  "machine_label": "home-pc",
+  "disabled_agents": ["cursor"],
+  "role_prefer_overrides": {
+    "frontend": ["antigravity", "self"]
+  },
+  "custom_binaries": {}
+}

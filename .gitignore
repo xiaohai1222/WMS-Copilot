@@ -34,3 +34,8 @@ logs/
 *.log
 infra/pgdata/
 evals/outputs/*.tmp
+dev-control/runtime/
+
+# Agent Hub 本地单机配置与执行日志（公共协议/路由随 Git 同步，单机开关不提交）
+.agent-hub/local.override.json
+.agent-hub/runs/

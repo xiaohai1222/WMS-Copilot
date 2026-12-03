@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -9,6 +10,8 @@ import httpx
 import pytest
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+
+from wms_mcp.db import db
 
 
 def _parse_tool_result(result: Any) -> dict[str, Any]:
@@ -46,6 +49,7 @@ async def test_mcp_discovery_tools_and_resources(mcp_server_base_url: str) -> No
                 "get_billing_diff",
                 "get_logistics_tracking",
                 "list_related_tickets",
+                "get_operation_logs",
                 "create_compensation_ticket",
                 "trigger_track_resync",
             }
@@ -300,3 +304,286 @@ async def test_trigger_track_resync_tool(mcp_server_base_url: str) -> None:
             )
             assert missing["ok"] is False
             assert missing["error_code"] == "TRACKING_NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_p1_concurrent_ticket_dedup_and_idempotency(
+    mcp_server_base_url: str, cleanup_test_tickets: list[str]
+) -> None:
+    """P1-#2：数据库部分唯一索引并发防重 + idempotency_key 重试回放 + 无订单号 biz_dedup_key 防重。"""
+    mcp_url = f"{mcp_server_base_url}/mcp"
+
+    async def _submit_once(idx: int) -> dict[str, Any]:
+        async with streamable_http_client(mcp_url) as (read_stream, write_stream, _):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
+                res = await session.call_tool(
+                    "create_compensation_ticket",
+                    {
+                        "order_no": "CB202611200002",
+                        "ticket_type": "BILLING_ADJUST",
+                        "amount": "1.50",
+                        "reason": f"并发防重压测 #{idx}",
+                        "rule_citation": "《云仓包材与MES加工费计费SOP》第3.2条",
+                        "idempotency_key": f"idem-concurrent-{idx}",
+                    },
+                )
+                return _parse_tool_result(res)
+
+    # 1. 5 个并发请求同时提交同单同类型，严格只能成功 1 笔，其余 4 笔被数据库唯一约束原子拦截
+    results = await asyncio.gather(*[_submit_once(i) for i in range(5)])
+    succeeded = [r for r in results if r.get("ok") is True]
+    rejected = [r for r in results if r.get("error_code") == "DUPLICATE_OPEN_TICKET"]
+
+    assert len(succeeded) == 1, f"并发建单应仅成功 1 笔，实际: {results}"
+    assert len(rejected) == 4
+    created_ticket_no = succeeded[0]["ticket"]["ticket_no"]
+    winner_idem = succeeded[0]["ticket"]["idempotency_key"]
+    cleanup_test_tickets.append(created_ticket_no)
+
+    # 2. 使用同一 idempotency_key 再次重试应安全回放原工单
+    async with streamable_http_client(mcp_url) as (read_stream, write_stream, _):
+        async with ClientSession(read_stream, write_stream) as session:
+            await session.initialize()
+            replay = _parse_tool_result(
+                await session.call_tool(
+                    "create_compensation_ticket",
+                    {
+                        "order_no": "CB202611200002",
+                        "ticket_type": "BILLING_ADJUST",
+                        "amount": "1.50",
+                        "reason": "网络超时后使用相同幂等键重试",
+                        "rule_citation": "《云仓包材与MES加工费计费SOP》第3.2条",
+                        "idempotency_key": winner_idem,
+                    },
+                )
+            )
+            assert replay["ok"] is True
+            assert replay["idempotent_replay"] is True
+            assert replay["ticket"]["ticket_no"] == created_ticket_no
+
+            # 3. 非订单型工单（order_no=None）走 biz_dedup_key 同样防重
+            inv1 = _parse_tool_result(
+                await session.call_tool(
+                    "create_compensation_ticket",
+                    {
+                        "order_no": None,
+                        "tenant_code": "TNT-NOVA",
+                        "ticket_type": "INVENTORY_REPAIR",
+                        "amount": "0.00",
+                        "reason": "SZ-A01 仓 SKU-WH-9001 历史截断快照补数核销",
+                        "rule_citation": "《仓位占用与进销存每日快照偏差排查SOP》第3.1条",
+                        "biz_dedup_key": "TNT-NOVA:SZ-A01:SKU-WH-9001:INVENTORY_REPAIR",
+                    },
+                )
+            )
+            assert inv1["ok"] is True
+            cleanup_test_tickets.append(inv1["ticket"]["ticket_no"])
+
+            inv2 = _parse_tool_result(
+                await session.call_tool(
+                    "create_compensation_ticket",
+                    {
+                        "order_no": None,
+                        "tenant_code": "TNT-NOVA",
+                        "ticket_type": "INVENTORY_REPAIR",
+                        "amount": "0.00",
+                        "reason": "重复提交同一快照补数工单",
+                        "rule_citation": "《仓位占用与进销存每日快照偏差排查SOP》第3.1条",
+                        "biz_dedup_key": "TNT-NOVA:SZ-A01:SKU-WH-9001:INVENTORY_REPAIR",
+                    },
+                )
+            )
+            assert inv2["ok"] is False
+            assert inv2["error_code"] == "DUPLICATE_OPEN_TICKET"
+
+
+@pytest.mark.asyncio
+async def test_p2_logistics_no_or_mismatch_and_ticket_pagination(
+    mcp_server_base_url: str, cleanup_test_tickets: list[str]
+) -> None:
+    """P2-#6：同时传冲突订单号与运单号不得 OR 串单；工单 has_open_ticket 不受 LIMIT 分页截断影响。"""
+    mcp_url = f"{mcp_server_base_url}/mcp"
+    async with streamable_http_client(mcp_url) as (read_stream, write_stream, _):
+        async with ClientSession(read_stream, write_stream) as session:
+            await session.initialize()
+
+            # 1. 冲突单号（CB202611150003 对应 YT263190088123456，故意混传另一单的运单号）
+            mismatch = _parse_tool_result(
+                await session.call_tool(
+                    "get_logistics_tracking",
+                    {
+                        "order_no": "CB202611150003",
+                        "tracking_no": "YT263320099887766",
+                    },
+                )
+            )
+            assert mismatch["ok"] is False
+            assert mismatch["error_code"] == "IDENTIFIER_MISMATCH"
+
+            # 2. 跨页活跃工单：插入 1 条较早的 APPROVED 工单和 1 条较新的 CLOSED 工单，查 limit=1
+            pool = db._get_pool()
+            with pool.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO compensation_tickets (
+                            ticket_no, order_no, tenant_code, ticket_type, amount_cny,
+                            reason, rule_citation, status, approved_by, created_at
+                        ) VALUES
+                        ('TKTEST_OLD_OPEN', 'CB202611150003', 'TNT-STAR', 'LOGISTICS_CLAIM', 10.00,
+                         '旧的活跃工单', '测试规则', 'APPROVED', 'ops_reviewer', NOW() - INTERVAL '2 days'),
+                        ('TKTEST_NEW_CLOSED', 'CB202611150003', 'TNT-STAR', 'BILLING_ADJUST', 0.00,
+                         '新的已关闭工单', '测试规则', 'CLOSED', 'ops_reviewer', NOW())
+                        """
+                    )
+                conn.commit()
+            cleanup_test_tickets.extend(["TKTEST_OLD_OPEN", "TKTEST_NEW_CLOSED"])
+
+            paged = _parse_tool_result(
+                await session.call_tool(
+                    "list_related_tickets",
+                    {"order_no": "CB202611150003", "limit": 1},
+                )
+            )
+            assert paged["returned_count"] == 1
+            assert paged["total_count"] >= 2
+            assert paged["tickets"][0]["ticket_no"] == "TKTEST_NEW_CLOSED"
+            assert paged["has_open_ticket"] is True
+            assert "TKTEST_OLD_OPEN" in paged["open_ticket_nos"]
+
+
+@pytest.mark.asyncio
+async def test_p2_inventory_non_truncated_discrepancy_and_decimal_validation(
+    mcp_server_base_url: str,
+) -> None:
+    """P2-#7 与 P2-#9：未标记截断但有库存差额不得误判一致；金额严格 Decimal 两位小数校验。"""
+    pool = db._get_pool()
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO inventory_snapshots (
+                    snapshot_date, tenant_code, warehouse_code, warehouse_sku,
+                    ledger_stock_qty, snapshot_stock_qty, bin_volume_cbm, expected_volume_cbm,
+                    raw_bin_detail, is_truncated_corrupted, note
+                ) VALUES (
+                    '2026-11-29', 'TNT-STAR', 'SZ-A01', 'SKU-WH-TEST-DIFF',
+                    500, 450, 4.500, 5.000, 'B01-01:450', FALSE, '模拟非截断差异测试'
+                )
+                ON CONFLICT (snapshot_date, tenant_code, warehouse_code, warehouse_sku) DO NOTHING
+                """
+            )
+        conn.commit()
+
+    mcp_url = f"{mcp_server_base_url}/mcp"
+    try:
+        async with streamable_http_client(mcp_url) as (read_stream, write_stream, _):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
+
+                # P2-#7：非截断差额不得报“一致”
+                inv = _parse_tool_result(
+                    await session.call_tool(
+                        "get_inventory_ledger",
+                        {"sku": "SKU-WH-TEST-DIFF", "warehouse_code": "SZ-A01"},
+                    )
+                )
+                assert inv["has_snapshots"] is True
+                assert inv["has_truncation_corruption"] is False
+                assert inv["has_discrepancy"] is True
+                assert "非截断" in inv["diagnosis_summary"]
+                assert "完全一致" not in inv["diagnosis_summary"]
+
+                # P2-#9：超过 2 位小数与 NaN 拦截 + 账单 Decimal 字符串精度校验
+                bad_scale = _parse_tool_result(
+                    await session.call_tool(
+                        "create_compensation_ticket",
+                        {
+                            "order_no": "CB202611200002",
+                            "ticket_type": "BILLING_ADJUST",
+                            "amount": "1.234",
+                            "reason": "三位小数精度拦截测试",
+                            "rule_citation": "精度测试",
+                        },
+                    )
+                )
+                assert bad_scale["ok"] is False
+                assert bad_scale["error_code"] == "VALIDATION_ERROR"
+
+                bad_nan = _parse_tool_result(
+                    await session.call_tool(
+                        "create_compensation_ticket",
+                        {
+                            "order_no": "CB202611200002",
+                            "ticket_type": "BILLING_ADJUST",
+                            "amount": "NaN",
+                            "reason": "非有限数字拦截测试",
+                            "rule_citation": "精度测试",
+                        },
+                    )
+                )
+                assert bad_nan["ok"] is False
+                assert bad_nan["error_code"] == "VALIDATION_ERROR"
+
+                billing = _parse_tool_result(
+                    await session.call_tool(
+                        "get_billing_diff", {"order_no": "CB202611200002"}
+                    )
+                )
+                assert billing["total_expected_cny_str"] == "57.10"
+                assert billing["total_charged_cny_str"] == "58.60"
+                assert billing["net_diff_cny_str"] == "1.50"
+    finally:
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM inventory_snapshots WHERE warehouse_sku = 'SKU-WH-TEST-DIFF'"
+                )
+            conn.commit()
+
+
+@pytest.mark.asyncio
+async def test_get_operation_logs_tool(mcp_server_base_url: str) -> None:
+    """验证只读操作日志工具 get_operation_logs 按订单号、外部单号与 SKU 查询及空参拦截。"""
+    mcp_url = f"{mcp_server_base_url}/mcp"
+    async with streamable_http_client(mcp_url) as (read_stream, write_stream, _):
+        async with ClientSession(read_stream, write_stream) as session:
+            await session.initialize()
+
+            # 1. 按系统订单号查场景 2 全链路日志（含 wms-api / wms-exe / wms-run）
+            res_order = _parse_tool_result(
+                await session.call_tool(
+                    "get_operation_logs", {"order_no": "CB202611200002"}
+                )
+            )
+            assert res_order["ok"] is True
+            assert res_order["found"] is True
+            assert res_order["total_count"] >= 4
+            modules = {item["service_module"] for item in res_order["logs"]}
+            assert {"wms-api", "wms-exe", "wms-run"}.issubset(modules)
+
+            # 2. 按外部单号查场景 1 日志（自动映射系统订单号）
+            res_ext = _parse_tool_result(
+                await session.call_tool(
+                    "get_operation_logs", {"order_no": "TT-20261120-88412"}
+                )
+            )
+            assert res_ext["found"] is True
+            assert res_ext["logs"][0]["order_no"] == "CB202611200001"
+
+            # 3. 按仓内 SKU 查场景 4 快照截断日志
+            res_sku = _parse_tool_result(
+                await session.call_tool(
+                    "get_operation_logs", {"sku_code": "SKU-WH-9001"}
+                )
+            )
+            assert res_sku["found"] is True
+            assert res_sku["total_count"] >= 3
+
+            # 4. 两个标识均为空 -> 拦截报错
+            bad = _parse_tool_result(
+                await session.call_tool("get_operation_logs", {})
+            )
+            assert bad["ok"] is False
+            assert bad["error_code"] == "MISSING_IDENTIFIER"

@@ -19,6 +19,7 @@ from wms_mcp.tools.logistics import (
     get_logistics_tracking as _get_logistics_tracking,
     trigger_track_resync as _trigger_track_resync,
 )
+from wms_mcp.tools.logs import get_operation_logs as _get_operation_logs
 from wms_mcp.tools.orders import get_order_detail as _get_order_detail
 from wms_mcp.tools.tickets import (
     create_compensation_ticket as _create_compensation_ticket,
@@ -48,9 +49,6 @@ def create_mcp_server(
         port=port or settings.mcp_server_port,
     )
 
-    # ============================================================
-    # 1. 只读健康检查端点（供 FastAPI 网关 /api/health 与运维探活）
-    # ============================================================
     @mcp.custom_route("/health", methods=["GET"])
     async def health_check(_request: Request) -> JSONResponse:
         db_ok = await db.check_health()
@@ -64,9 +62,6 @@ def create_mcp_server(
             status_code=status_code,
         )
 
-    # ============================================================
-    # 2. MCP Resource：暴露只读领域模型概览（供 Agent/IDE 了解系统语义）
-    # ============================================================
     @mcp.resource(
         "wms://schema/overview",
         name="wms_domain_overview",
@@ -103,9 +98,6 @@ def create_mcp_server(
         }
         return json.dumps(overview, ensure_ascii=False, indent=2)
 
-    # ============================================================
-    # 3. 5 个只读业务排查 MCP Tools
-    # ============================================================
     @mcp.tool(
         name="get_order_detail",
         description=(
@@ -125,7 +117,7 @@ def create_mcp_server(
         name="get_inventory_ledger",
         description=(
             "查询指定 SKU 在目标仓库的进销存理论库存、仓位占用快照偏差、组合 SKU 拆分明细，"
-            "并诊断是否存在历史字段截断导致的快照数据损坏。"
+            "并区分历史字段截断损坏与非截断库存差异。"
         ),
     )
     async def get_inventory_ledger(
@@ -151,7 +143,8 @@ def create_mcp_server(
     @mcp.tool(
         name="get_billing_diff",
         description=(
-            "核对指定订单的费用账单快照与实扣明细，自动暴露包材费重复扣费、MES 贴标/换标加工费漏扣及尾程计费差额。"
+            "核对指定订单的费用账单快照与实扣明细（全程 Decimal 精确到分），"
+            "自动暴露包材费重复扣费、MES 贴标/换标加工费漏扣及尾程计费差额。"
         ),
     )
     async def get_billing_diff(
@@ -166,16 +159,17 @@ def create_mcp_server(
         name="get_logistics_tracking",
         description=(
             "查询物流商交运与尾程轨迹明细、连续无扫描天数与申报价值，自动识别超期未上网或延误预警。"
+            "同时传入运单号与订单号时严格 AND 校验，防止串单。"
         ),
     )
     async def get_logistics_tracking(
         tracking_no: Annotated[
             str | None,
-            Field(description="物流运单号（如 YT263190088123456），可与 order_no 二选一"),
+            Field(description="物流运单号（如 YT263190088123456），可与 order_no 二选一或同时传入"),
         ] = None,
         order_no: Annotated[
             str | None,
-            Field(description="订单号（如 CB202611150003），可与 tracking_no 二选一"),
+            Field(description="订单号（如 CB202611150003），可与 tracking_no 二选一或同时传入"),
         ] = None,
     ) -> dict[str, Any]:
         return await _get_logistics_tracking(
@@ -186,7 +180,7 @@ def create_mcp_server(
     @mcp.tool(
         name="list_related_tickets",
         description=(
-            "查询订单或租户的历史关联运维/赔付/调账工单列表，用于在新建工单前核查防重。"
+            "查询订单或租户的历史关联运维/赔付/调账工单列表，独立核验全局在途工单防重（不受分页限制）。"
         ),
     )
     async def list_related_tickets(
@@ -209,14 +203,38 @@ def create_mcp_server(
             limit=limit,
         )
 
-    # ============================================================
-    # 4. 1 个高危写操作 MCP Tool（LangGraph HITL 人工审批后执行）
-    # ============================================================
+    @mcp.tool(
+        name="get_operation_logs",
+        description=(
+            "按需查询具体订单号或货号（SKU）在云仓各后台模块（wms-api/wms-exe/wms-run）的全链路关键操作日志时间线。"
+            "适用于具体单据或货号异常排障佐证；纯流程/规则咨询无需调用。"
+        ),
+    )
+    async def get_operation_logs(
+        order_no: Annotated[
+            str | None,
+            Field(description="可选：系统订单号（如 CB202611200001）或外部平台单号"),
+        ] = None,
+        sku_code: Annotated[
+            str | None,
+            Field(description="可选：仓内货号（如 SKU-WH-9001）或店铺货号"),
+        ] = None,
+        limit: Annotated[
+            int,
+            Field(ge=1, le=50, description="返回日志条数上限，默认 20"),
+        ] = 20,
+    ) -> dict[str, Any]:
+        return await _get_operation_logs(
+            order_no=order_no,
+            sku_code=sku_code,
+            limit=limit,
+        )
+
     @mcp.tool(
         name="create_compensation_ticket",
         description=(
             "[HIGH-RISK WRITE TOOL] 落库创建赔付/调账/快照补数/SKU补配工单。"
-            "在编排层必须经过人工审批（Human-in-the-Loop）确认金额、原因与规则依据后才允许执行。"
+            "必须经由人工审批（HITL）确认金额、原因与规则依据后，由受信任网关携带幂等键与审批身份执行。"
         ),
     )
     async def create_compensation_ticket(
@@ -231,8 +249,8 @@ def create_mcp_server(
             ),
         ],
         amount: Annotated[
-            float,
-            Field(ge=0.0, description="赔付或调账金额（人民币 CNY，>= 0）"),
+            str | float | int,
+            Field(description="赔付或调账金额（人民币 CNY，有限非负且最多 2 位小数）"),
         ],
         reason: Annotated[
             str,
@@ -244,15 +262,27 @@ def create_mcp_server(
         ],
         tenant_code: Annotated[
             str | None,
-            Field(description="租户编码（传了有效 order_no 时可留空自动反查；无 order_no 时必填）"),
+            Field(description="租户编码（传了有效 order_no 时强制核验归属一致；无 order_no 时必填）"),
         ] = None,
         approved_by: Annotated[
             str,
-            Field(description="人工审批确认人标识，默认 ops_reviewer"),
+            Field(description="可信人工审批确认人标识"),
         ] = "ops_reviewer",
         thread_id: Annotated[
             str | None,
             Field(description="可选：关联的 LangGraph 会话 thread_id"),
+        ] = None,
+        idempotency_key: Annotated[
+            str | None,
+            Field(description="可选：稳定幂等重试键，同键重试安全返回原工单"),
+        ] = None,
+        biz_dedup_key: Annotated[
+            str | None,
+            Field(description="可选：无订单工单的业务去重键"),
+        ] = None,
+        approval_token: Annotated[
+            str | None,
+            Field(description="可选：服务间内部可信审批凭证"),
         ] = None,
     ) -> dict[str, Any]:
         return await _create_compensation_ticket(
@@ -264,15 +294,15 @@ def create_mcp_server(
             tenant_code=tenant_code,
             approved_by=approved_by,
             thread_id=thread_id,
+            idempotency_key=idempotency_key,
+            biz_dedup_key=biz_dedup_key,
+            approval_token=approval_token,
         )
 
-    # ============================================================
-    # 5. 1 个低风险异步运维触发 MCP Tool（轨迹补拉）
-    # ============================================================
     @mcp.tool(
         name="trigger_track_resync",
         description=(
-            "向承运商（云途/燕文/4PX）发起单票运单的异步轨迹补拉任务。"
+            "向承运商（云途/燕文/4PX）发起单票运单的模拟异步轨迹补拉任务。"
             "适用于尾程轨迹停滞、疑似漏回调场景；已妥投运单会自动拦截防无效刷接口。"
         ),
     )
