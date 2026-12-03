@@ -1,0 +1,81 @@
+"""Agent 后端统一配置（自动向上定位 Monorepo 根目录 .env 与 data/kb_docs）。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def find_repo_root() -> Path:
+    """从当前文件向上定位项目根目录（包含 .env 或 docs/ 目录）。"""
+    current = Path(__file__).resolve()
+    for parent in current.parents:
+        if (parent / ".env").is_file() or (parent / ".env.example").is_file():
+            return parent
+    return Path.cwd()
+
+
+REPO_ROOT = find_repo_root()
+
+
+class Settings(BaseSettings):
+    """WMS-Copilot Agent 全局运行配置。"""
+
+    model_config = SettingsConfigDict(
+        env_file=str(REPO_ROOT / ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # ---------- LLM ----------
+    llm_base_url: str = Field(default="https://api.deepseek.com/v1", alias="LLM_BASE_URL")
+    llm_api_key: str = Field(default="", alias="LLM_API_KEY")
+    llm_model: str = Field(default="deepseek-chat", alias="LLM_MODEL")
+    llm_temperature: float = Field(default=0.1, alias="LLM_TEMPERATURE")
+
+    # ---------- Embedding ----------
+    embedding_provider: str = Field(default="api", alias="EMBEDDING_PROVIDER")
+    embedding_base_url: str = Field(
+        default="https://maas.qianwenaiapi.com/compatible-mode/v1",
+        alias="EMBEDDING_BASE_URL",
+    )
+    embedding_api_key: str = Field(default="", alias="EMBEDDING_API_KEY")
+    embedding_model: str = Field(default="text-embedding-v4", alias="EMBEDDING_MODEL")
+    embedding_dim: int = Field(default=1024, alias="EMBEDDING_DIM")
+    embedding_batch_size: int = Field(default=8, alias="EMBEDDING_BATCH_SIZE")
+
+    # ---------- Rerank ----------
+    rerank_provider: str = Field(default="api", alias="RERANK_PROVIDER")
+    rerank_base_url: str = Field(
+        default="https://maas.qianwenaiapi.com/compatible-api/v1/reranks",
+        alias="RERANK_BASE_URL",
+    )
+    rerank_api_key: str = Field(default="", alias="RERANK_API_KEY")
+    rerank_model: str = Field(default="qwen3.7-text-rerank", alias="RERANK_MODEL")
+
+    # ---------- PostgreSQL + pgvector ----------
+    database_url: str = Field(
+        default="postgresql://wms_admin:wms_dev_password_change_me@127.0.0.1:5435/wms_copilot",
+        alias="DATABASE_URL",
+    )
+    db_pool_min_size: int = Field(default=1, alias="AGENT_DB_POOL_MIN_SIZE")
+    db_pool_max_size: int = Field(default=8, alias="AGENT_DB_POOL_MAX_SIZE")
+
+    # ---------- MCP & API ----------
+    mcp_server_url: str = Field(default="http://127.0.0.1:8101/mcp", alias="MCP_SERVER_URL")
+    agent_api_host: str = Field(default="127.0.0.1", alias="AGENT_API_HOST")
+    agent_api_port: int = Field(default=8100, alias="AGENT_API_PORT")
+
+    # ---------- RAG 检索与分块超参 ----------
+    kb_docs_dir: Path = Field(default=REPO_ROOT / "data" / "kb_docs")
+    rag_child_max_chars: int = Field(default=280, alias="RAG_CHILD_MAX_CHARS")
+    rag_child_overlap_chars: int = Field(default=40, alias="RAG_CHILD_OVERLAP_CHARS")
+    rag_vector_top_k: int = Field(default=12, alias="RAG_VECTOR_TOP_K")
+    rag_bm25_top_k: int = Field(default=12, alias="RAG_BM25_TOP_K")
+    rag_rrf_k: int = Field(default=60, alias="RAG_RRF_K")
+    rag_rerank_top_n: int = Field(default=5, alias="RAG_RERANK_TOP_N")
+    http_timeout_seconds: float = Field(default=30.0, alias="RAG_HTTP_TIMEOUT_SECONDS")
+
+
+settings = Settings()
