@@ -1,0 +1,648 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agent Hub · 去中心化多智能体中控台</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --panel: #131a2e;
+      --panel-2: #19223c;
+      --border: #263252;
+      --text: #e5ecff;
+      --muted: #8e9ec2;
+      --primary: #4f8cff;
+      --primary-hover: #3b78f2;
+      --green: #22c55e;
+      --purple: #a855f7;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --gray: #64748b;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 13.5px;
+      line-height: 1.55;
+      min-height: 100vh;
+    }
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(11, 16, 32, 0.92);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand-dot {
+      width: 10px; height: 10px; border-radius: 50%;
+      background: var(--green); box-shadow: 0 0 10px var(--green);
+    }
+    .brand h1 { font-size: 16px; font-weight: 700; letter-spacing: 0.3px; }
+    .brand span { font-size: 12px; color: var(--muted); }
+    .top-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .ctrl-group {
+      display: flex; align-items: center; gap: 6px;
+      background: var(--panel); border: 1px solid var(--border);
+      padding: 5px 10px; border-radius: 8px;
+    }
+    .ctrl-group label { font-size: 12px; color: var(--muted); white-space: nowrap; }
+    select, input[type="text"], textarea {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 9px;
+      font-size: 13px;
+      font-family: inherit;
+      outline: none;
+    }
+    select:focus, input[type="text"]:focus, textarea:focus { border-color: var(--primary); }
+    button {
+      background: var(--primary);
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s, opacity 0.15s;
+    }
+    button:hover { background: var(--primary-hover); }
+    button.secondary { background: var(--panel-2); border: 1px solid var(--border); color: var(--text); }
+    button.secondary:hover { border-color: var(--primary); }
+    button.danger { background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.45); color: #fca5a5; }
+    button.success { background: rgba(34, 197, 94, 0.16); border: 1px solid rgba(34, 197, 94, 0.45); color: #86efac; }
+    button.small { padding: 4px 9px; font-size: 12px; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .container { max-width: 1380px; margin: 0 auto; padding: 20px 24px 48px; display: flex; flex-direction: column; gap: 20px; }
+    .section {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+    }
+    .section-head {
+      display: flex; justify-content: space-between; align-items: center;
+      margin-bottom: 14px; gap: 10px; flex-wrap: wrap;
+    }
+    .section-title { font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+    .section-sub { font-size: 12px; color: var(--muted); }
+
+    .grid-agents {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+      gap: 14px;
+    }
+    .agent-card {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      display: flex; flex-direction: column; gap: 10px;
+      transition: border-color 0.15s;
+    }
+    .agent-card.is-host { border-color: rgba(168, 85, 247, 0.7); box-shadow: 0 0 0 1px rgba(168, 85, 247, 0.25) inset; }
+    .agent-card.is-disabled { opacity: 0.72; border-style: dashed; }
+    .agent-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+    .agent-name { font-size: 14.5px; font-weight: 700; }
+    .agent-id { font-size: 11.5px; color: var(--muted); font-family: Consolas, monospace; }
+    .badge {
+      display: inline-flex; align-items: center; gap: 4px;
+      padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; white-space: nowrap;
+    }
+    .badge.host { background: rgba(168, 85, 247, 0.2); color: #d8b4fe; border: 1px solid rgba(168, 85, 247, 0.5); }
+    .badge.online { background: rgba(34, 197, 94, 0.16); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.45); }
+    .badge.gui { background: rgba(245, 158, 11, 0.16); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.45); }
+    .badge.disabled { background: rgba(239, 68, 68, 0.14); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35); }
+    .badge.offline { background: rgba(100, 116, 139, 0.2); color: #cbd5e1; border: 1px solid rgba(100, 116, 139, 0.4); }
+
+    .reason { font-size: 12px; color: var(--muted); word-break: break-all; }
+    .cap-box {
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+      padding-top: 9px;
+      display: flex; flex-direction: column; gap: 7px;
+    }
+    .cap-label { font-size: 12px; color: var(--muted); }
+    .cap-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .chip {
+      display: inline-flex; align-items: center; gap: 5px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--border);
+      padding: 3px 8px; border-radius: 6px; font-size: 12px; cursor: pointer;
+    }
+    .chip input { accent-color: var(--primary); cursor: pointer; }
+    .card-actions { display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+    .role-table { display: flex; flex-direction: column; gap: 10px; }
+    .role-row {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      display: grid;
+      grid-template-columns: 1.2fr 1.6fr 1.3fr;
+      gap: 14px;
+      align-items: center;
+    }
+    @media (max-width: 960px) { .role-row { grid-template-columns: 1fr; } }
+    .role-title { font-weight: 700; font-size: 14px; }
+    .mono { font-family: Consolas, Monaco, monospace; font-size: 12px; color: #93c5fd; }
+    .trace-line { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .inline-edit { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    .inline-edit input { flex: 1; min-width: 170px; font-family: Consolas, monospace; font-size: 12px; }
+
+    .two-col { display: grid; grid-template-columns: 1.2fr 1fr; gap: 18px; }
+    @media (max-width: 980px) { .two-col { grid-template-columns: 1fr; } }
+    .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
+    .form-field { display: flex; flex-direction: column; gap: 4px; }
+    .form-field label { font-size: 12px; color: var(--muted); }
+    pre.output {
+      background: #070b16;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      font-family: Consolas, Monaco, monospace;
+      font-size: 12px;
+      color: #cbd5e1;
+      max-height: 290px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      margin-top: 10px;
+    }
+    .runs-list { display: flex; flex-direction: column; gap: 6px; max-height: 150px; overflow: auto; }
+    .run-item {
+      display: flex; justify-content: space-between; align-items: center;
+      background: var(--panel-2); border: 1px solid var(--border);
+      padding: 6px 10px; border-radius: 6px; cursor: pointer; font-size: 12px;
+    }
+    .run-item:hover { border-color: var(--primary); }
+    .collapsible {
+      margin-top: 10px; padding: 12px;
+      background: #0e1427; border: 1px dashed var(--border); border-radius: 8px;
+      display: none;
+    }
+    .collapsible.open { display: block; }
+    .toast {
+      position: fixed; right: 20px; bottom: 20px; z-index: 99;
+      background: #1e293b; color: #f8fafc; border: 1px solid var(--primary);
+      padding: 10px 16px; border-radius: 8px; font-size: 13px;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+      display: none;
+    }
+    .toast.show { display: block; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-dot"></div>
+      <div>
+        <h1>Agent Hub · 去中心化多智能体中控台</h1>
+        <span id="repoInfo">加载中...</span>
+      </div>
+    </div>
+    <div class="top-controls">
+      <div class="ctrl-group">
+        <label>当前总控主体</label>
+        <select id="hostSelect"></select>
+        <button class="small" id="saveHostBtn">设为本机默认主体</button>
+      </div>
+      <div class="ctrl-group">
+        <label>本机标识</label>
+        <input type="text" id="machineInput" style="width: 120px;" placeholder="office-pc / home-pc" />
+        <button class="small secondary" id="saveMachineBtn">保存</button>
+      </div>
+      <button class="secondary" id="refreshBtn">重新探测</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- 模块 1：智能体池 -->
+    <section class="section">
+      <div class="section-head">
+        <div>
+          <div class="section-title">1. 智能体池（识别状态 · 启用/暂不使用 · 配置它能干啥）</div>
+          <div class="section-sub">即使本机已识别到某个智能体，也可以点击「暂不使用」跳过它，默认退回给上方选中的总控主体调度。</div>
+        </div>
+        <button class="secondary" id="toggleAddAgentBtn">+ 接入新智能体</button>
+      </div>
+
+      <div class="collapsible" id="addAgentBox">
+        <div class="form-grid">
+          <div class="form-field">
+            <label>智能体 ID（英文小写，如 gemini_cli / qwen_code）</label>
+            <input type="text" id="newAgentId" placeholder="例如：gemini_cli" />
+          </div>
+          <div class="form-field">
+            <label>显示名称</label>
+            <input type="text" id="newAgentName" placeholder="例如：Gemini CLI" />
+          </div>
+          <div class="form-field">
+            <label>命令行检测名（如 gemini / aider）</label>
+            <input type="text" id="newAgentDetect" placeholder="例如：gemini" />
+          </div>
+          <div class="form-field">
+            <label>派单命令模板（用 {prompt} 占位，可留空）</label>
+            <input type="text" id="newAgentCmd" placeholder="例如：{bin} -p {prompt}" />
+          </div>
+        </div>
+        <div class="form-field" style="margin-bottom: 10px;">
+          <label>一句话定位说明</label>
+          <input type="text" id="newAgentDesc" placeholder="例如：擅长长上下文代码审查与文档整理" />
+        </div>
+        <button id="submitAddAgentBtn">保存接入到仓库 registry.json</button>
+      </div>
+
+      <div class="grid-agents" id="agentsGrid"></div>
+    </section>
+
+    <!-- 模块 2：角色路由与自动降级 -->
+    <section class="section">
+      <div class="section-head">
+        <div>
+          <div class="section-title">2. 智能路由与优雅降级策略（按角色锁目录防冲突）</div>
+          <div class="section-sub">实时展示当前电脑与当前总控主体下，每类任务会派给谁；工具离线/未授权/已禁用时自动沿优先链降级。</div>
+        </div>
+        <button class="secondary" id="toggleAddRoleBtn">+ 新增任务角色</button>
+      </div>
+
+      <div class="collapsible" id="addRoleBox">
+        <div class="form-grid">
+          <div class="form-field">
+            <label>角色 ID（英文小写，如 docs / devops）</label>
+            <input type="text" id="newRoleId" placeholder="例如：docs" />
+          </div>
+          <div class="form-field">
+            <label>角色说明</label>
+            <input type="text" id="newRoleTitle" placeholder="例如：文档与面试题整理" />
+          </div>
+          <div class="form-field">
+            <label>目录边界锁（逗号分隔）</label>
+            <input type="text" id="newRoleScope" placeholder="例如：docs/**, README.md" />
+          </div>
+          <div class="form-field">
+            <label>路由优先顺序（逗号分隔，末尾建议加 self）</label>
+            <input type="text" id="newRolePrefer" placeholder="例如：claude, antigravity, self" />
+          </div>
+        </div>
+        <button id="submitAddRoleBtn">保存角色到仓库 routing.json</button>
+      </div>
+
+      <div class="role-table" id="rolesList"></div>
+    </section>
+
+    <!-- 模块 3：调度台 + 日志 & 下班交接 -->
+    <div class="two-col">
+      <section class="section">
+        <div class="section-head">
+          <div>
+            <div class="section-title">3. 调度派单台</div>
+            <div class="section-sub">默认按上方路由自动选择智能体；如果路由落到总控自身，会生成带目录锁的标准化提示词。</div>
+          </div>
+        </div>
+        <div class="form-grid">
+          <div class="form-field">
+            <label>选择任务角色</label>
+            <select id="dispatchRole"></select>
+          </div>
+          <div class="form-field">
+            <label>执行智能体（默认自动路由）</label>
+            <select id="dispatchAgent"></select>
+          </div>
+        </div>
+        <div class="form-field" style="margin-bottom: 10px;">
+          <label>任务指令内容</label>
+          <textarea id="dispatchPrompt" rows="4" placeholder="例如：请审查 apps/mcp-server 的 SQL 安全与异常兜底，并把结论写入 docs/review_phase1.md"></textarea>
+        </div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button class="secondary" id="dryRunBtn">预演路由（不消耗额度）</button>
+          <button id="realDispatchBtn">立即派单执行</button>
+        </div>
+        <pre class="output" id="dispatchOutput">等待调度...</pre>
+      </section>
+
+      <section class="section" style="display:flex; flex-direction:column; gap:14px;">
+        <div>
+          <div class="section-head" style="margin-bottom:8px;">
+            <div class="section-title">4. 跨电脑无缝交接（HANDOFF.md）</div>
+          </div>
+          <div class="section-sub" style="margin-bottom:8px;">下班前写一句说明保存，再 `git push` 到 VPS；晚上回家 `git pull`，任何新总控打开即可接班。</div>
+          <textarea id="handoffNote" rows="3" style="width:100%;" placeholder="例如：今天 Phase 2 RAG 与前端 Mock 已验完，晚上回家在家里电脑继续 Phase 3 LangGraph。"></textarea>
+          <div style="margin-top:8px; display:flex; gap:8px;">
+            <button id="saveHandoffBtn">保存交接快照</button>
+          </div>
+          <pre class="output" id="handoffPreview" style="max-height:130px;">暂无交接记录</pre>
+        </div>
+
+        <div>
+          <div class="section-title" style="margin-bottom:8px;">5. 最近派单执行日志（.agent-hub/runs/）</div>
+          <div class="runs-list" id="runsList"></div>
+          <pre class="output" id="runLogViewer" style="max-height:130px; display:none;"></pre>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    let STATE = null;
+
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(el._t);
+      el._t = setTimeout(() => el.classList.remove("show"), 2600);
+    }
+
+    async function apiGet(url) {
+      const res = await fetch(url);
+      return await res.json();
+    }
+
+    async function apiPost(url, data) {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(data),
+      });
+      return await res.json();
+    }
+
+    function escapeHtml(s) {
+      return String(s ?? "").replace(/[&<>"']/g, m => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[m]));
+    }
+
+    function badgeFor(info) {
+      if (info.is_host) return `<span class="badge host">总控主体</span>`;
+      if (info.disabled) return `<span class="badge disabled">已设为暂不使用</span>`;
+      if (info.status === "available_cli") return `<span class="badge online">CLI 在线可派单</span>`;
+      if (info.status === "gui_only") return `<span class="badge gui">仅桌面 GUI</span>`;
+      return `<span class="badge offline">本机未安装</span>`;
+    }
+
+    function renderAll(state) {
+      STATE = state;
+      const { probe, plan, routing, handoff, runs } = state;
+      const roles = Object.keys(routing.roles || {});
+      const agents = probe.agents || {};
+
+      document.getElementById("repoInfo").textContent =
+        `项目：${plan.project} ｜ 仓库：${probe.repo_root} ｜ 本机默认主体：${probe.default_host}`;
+      document.getElementById("machineInput").value = probe.machine_label || "";
+
+      // 顶部总控主体下拉框
+      const hostSel = document.getElementById("hostSelect");
+      hostSel.innerHTML = Object.entries(agents).map(([id, a]) =>
+        `<option value="${escapeHtml(id)}" ${id === probe.host ? "selected" : ""}>${escapeHtml(a.display_name)} (${escapeHtml(id)})</option>`
+      ).join("");
+
+      // 1. 渲染智能体卡片
+      const grid = document.getElementById("agentsGrid");
+      grid.innerHTML = Object.entries(agents).map(([id, info]) => {
+        const capChips = roles.map(r => {
+          const checked = (info.capabilities || []).includes(r) ? "checked" : "";
+          const roleTitle = (routing.roles[r] && routing.roles[r].title) ? routing.roles[r].title.split("（")[0] : r;
+          return `<label class="chip"><input type="checkbox" data-cap-agent="${escapeHtml(id)}" value="${escapeHtml(r)}" ${checked} />${escapeHtml(roleTitle)} (${escapeHtml(r)})</label>`;
+        }).join("");
+
+        const toggleBtn = info.is_host
+          ? `<span class="section-sub">当前正在担任总控主体</span>`
+          : (info.disabled
+              ? `<button class="small success" onclick="toggleAgent('${escapeHtml(id)}', false)">恢复参与调度</button>`
+              : `<button class="small danger" onclick="toggleAgent('${escapeHtml(id)}', true)">设为暂不使用</button>`);
+
+        return `
+          <div class="agent-card ${info.is_host ? "is-host" : ""} ${info.disabled ? "is-disabled" : ""}">
+            <div class="agent-top">
+              <div>
+                <div class="agent-name">${escapeHtml(info.display_name)}</div>
+                <div class="agent-id">${escapeHtml(id)}</div>
+              </div>
+              ${badgeFor(info)}
+            </div>
+            <div class="reason">${escapeHtml(info.reason)}</div>
+            <div class="cap-box">
+              <div class="cap-label">配置它能干啥（勾选允许承接的角色）：</div>
+              <div class="cap-chips">${capChips}</div>
+            </div>
+            <div class="card-actions">
+              ${toggleBtn}
+              <div style="display:flex; gap:6px;">
+                <button class="small secondary" onclick="saveAgentCaps('${escapeHtml(id)}', 'local')">仅本机保存职责</button>
+                <button class="small" onclick="saveAgentCaps('${escapeHtml(id)}', 'repo')">同步到仓库</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }).join("");
+
+      // 2. 渲染角色路由表
+      const rolesList = document.getElementById("rolesList");
+      rolesList.innerHTML = Object.entries(plan.assignments || {}).map(([roleId, item]) => {
+        const isCli = item.execution_mode === "dispatch_cli";
+        const modeBadge = isCli
+          ? `<span class="badge online">自动派单 → ${escapeHtml(item.assigned_to)}</span>`
+          : `<span class="badge host">主体兜底 → ${escapeHtml(item.assigned_to)}</span>`;
+        return `
+          <div class="role-row">
+            <div>
+              <div class="role-title">${escapeHtml(item.title)} <span class="mono">[${escapeHtml(roleId)}]</span></div>
+              <div class="trace-line">目录锁：<span class="mono">${escapeHtml((item.scope || []).join(", "))}</span></div>
+            </div>
+            <div>
+              <div>${modeBadge}</div>
+              <div class="trace-line">路由轨迹：${escapeHtml((item.decision_trace || []).join(" → "))}</div>
+            </div>
+            <div class="inline-edit">
+              <input type="text" id="prefer_${escapeHtml(roleId)}" value="${escapeHtml((item.prefer || []).join(", "))}" title="按逗号分隔优先顺序" />
+              <button class="small secondary" onclick="saveRolePrefer('${escapeHtml(roleId)}', 'local')">仅本机</button>
+              <button class="small" onclick="saveRolePrefer('${escapeHtml(roleId)}', 'repo')">同步仓库</button>
+            </div>
+          </div>
+        `;
+      }).join("");
+
+      // 3. 派单下拉框
+      const dRole = document.getElementById("dispatchRole");
+      const prevRole = dRole.value;
+      dRole.innerHTML = roles.map(r => `<option value="${escapeHtml(r)}">${escapeHtml(routing.roles[r].title)} [${escapeHtml(r)}]</option>`).join("");
+      if (prevRole && roles.includes(prevRole)) dRole.value = prevRole;
+
+      const dAgent = document.getElementById("dispatchAgent");
+      dAgent.innerHTML = `<option value="">自动按上方路由智能调度（推荐）</option>` +
+        Object.entries(agents).map(([id, a]) => `<option value="${escapeHtml(id)}">强制指定：${escapeHtml(a.display_name)} (${escapeHtml(id)})</option>`).join("");
+
+      // 4. 交接预览 & 日志列表
+      document.getElementById("handoffPreview").textContent = handoff || "暂无交接记录，下班前可写一条保存。";
+      const runsList = document.getElementById("runsList");
+      if (!runs || !runs.length) {
+        runsList.innerHTML = `<div class="section-sub">暂无外部派单执行记录</div>`;
+      } else {
+        runsList.innerHTML = runs.map(r => `
+          <div class="run-item" onclick="openRunLog('${escapeHtml(r.name)}')">
+            <span class="mono">${escapeHtml(r.name)}</span>
+            <span class="section-sub">${escapeHtml(r.mtime)} (${r.size}B)</span>
+          </div>
+        `).join("");
+      }
+    }
+
+    async function loadState(hostParam) {
+      const q = hostParam ? `?host=${encodeURIComponent(hostParam)}` : "";
+      const data = await apiGet(`/api/state${q}`);
+      if (data.ok) renderAll(data);
+    }
+
+    async function toggleAgent(agentId, disabled) {
+      const host = document.getElementById("hostSelect").value;
+      const data = await apiPost("/api/config/agent-toggle", { agent_id: agentId, disabled, host });
+      if (data.ok) {
+        renderAll(data);
+        showToast(disabled ? `已将 ${agentId} 设为本机暂不使用` : `已恢复 ${agentId} 参与调度`);
+      }
+    }
+
+    async function saveAgentCaps(agentId, saveScope) {
+      const host = document.getElementById("hostSelect").value;
+      const boxes = document.querySelectorAll(`input[data-cap-agent="${agentId}"]:checked`);
+      const capabilities = Array.from(boxes).map(b => b.value);
+      const data = await apiPost("/api/config/agent-capabilities", {
+        agent_id: agentId, capabilities, save_scope: saveScope, host
+      });
+      if (data.ok) {
+        renderAll(data);
+        showToast(`已更新 ${agentId} 的职责配置（${saveScope === "repo" ? "同步仓库" : "仅本机"}）`);
+      }
+    }
+
+    async function saveRolePrefer(roleId, saveScope) {
+      const host = document.getElementById("hostSelect").value;
+      const raw = document.getElementById(`prefer_${roleId}`).value;
+      const prefer = raw.split(",").map(s => s.trim()).filter(Boolean);
+      const data = await apiPost("/api/roles/save", { role_id: roleId, prefer, save_scope: saveScope, host });
+      if (data.ok) {
+        renderAll(data);
+        showToast(`角色 [${roleId}] 路由已保存（${saveScope === "repo" ? "同步仓库" : "仅本机"}）`);
+      }
+    }
+
+    async function runDispatch(dryRun) {
+      const role = document.getElementById("dispatchRole").value;
+      const forced_agent = document.getElementById("dispatchAgent").value;
+      const prompt = document.getElementById("dispatchPrompt").value.trim();
+      const host = document.getElementById("hostSelect").value;
+      if (!prompt) { showToast("请先输入任务指令"); return; }
+      const out = document.getElementById("dispatchOutput");
+      out.textContent = dryRun ? "正在预演路由..." : "正在调度执行，请稍候...";
+      const data = await apiPost("/api/dispatch", { role, forced_agent, prompt, host, dry_run: dryRun });
+      out.textContent = JSON.stringify(data.dispatch_result || data, null, 2);
+      if (data.runs) {
+        await loadState(host);
+      }
+    }
+
+    async function openRunLog(name) {
+      const data = await apiGet(`/api/runs/${encodeURIComponent(name)}`);
+      const viewer = document.getElementById("runLogViewer");
+      viewer.style.display = "block";
+      viewer.textContent = data.ok ? data.content : (data.error || "读取失败");
+    }
+
+    // 事件绑定
+    document.getElementById("hostSelect").addEventListener("change", (e) => loadState(e.target.value));
+    document.getElementById("refreshBtn").addEventListener("click", () => {
+      loadState(document.getElementById("hostSelect").value);
+      showToast("已重新探测本机智能体环境");
+    });
+    document.getElementById("saveHostBtn").addEventListener("click", async () => {
+      const default_host = document.getElementById("hostSelect").value;
+      const data = await apiPost("/api/config/host", { default_host });
+      if (data.ok) { renderAll(data); showToast(`本机默认总控主体已设为：${default_host}`); }
+    });
+    document.getElementById("saveMachineBtn").addEventListener("click", async () => {
+      const machine_label = document.getElementById("machineInput").value.trim();
+      const default_host = document.getElementById("hostSelect").value;
+      const data = await apiPost("/api/config/host", { machine_label, default_host });
+      if (data.ok) { renderAll(data); showToast(`本机标识已保存为：${machine_label}`); }
+    });
+    document.getElementById("toggleAddAgentBtn").addEventListener("click", () =>
+      document.getElementById("addAgentBox").classList.toggle("open"));
+    document.getElementById("toggleAddRoleBtn").addEventListener("click", () =>
+      document.getElementById("addRoleBox").classList.toggle("open"));
+
+    document.getElementById("submitAddAgentBtn").addEventListener("click", async () => {
+      const host = document.getElementById("hostSelect").value;
+      const payload = {
+        agent_id: document.getElementById("newAgentId").value.trim(),
+        display_name: document.getElementById("newAgentName").value.trim(),
+        detect_command: document.getElementById("newAgentDetect").value.trim(),
+        dispatch_cmd: document.getElementById("newAgentCmd").value.trim(),
+        description: document.getElementById("newAgentDesc").value.trim(),
+        capabilities: ["backend", "reviewer"],
+        host,
+      };
+      const data = await apiPost("/api/agents/add", payload);
+      if (data.ok) {
+        renderAll(data);
+        document.getElementById("addAgentBox").classList.remove("open");
+        showToast(`新智能体 ${payload.agent_id} 已写入 registry.json`);
+      } else {
+        showToast(data.error || "添加失败");
+      }
+    });
+
+    document.getElementById("submitAddRoleBtn").addEventListener("click", async () => {
+      const host = document.getElementById("hostSelect").value;
+      const payload = {
+        role_id: document.getElementById("newRoleId").value.trim(),
+        title: document.getElementById("newRoleTitle").value.trim(),
+        scope: document.getElementById("newRoleScope").value.split(",").map(s => s.trim()).filter(Boolean),
+        prefer: document.getElementById("newRolePrefer").value.split(",").map(s => s.trim()).filter(Boolean),
+        save_scope: "repo",
+        host,
+      };
+      const data = await apiPost("/api/roles/save", payload);
+      if (data.ok) {
+        renderAll(data);
+        document.getElementById("addRoleBox").classList.remove("open");
+        showToast(`新角色 ${payload.role_id} 已保存到 routing.json`);
+      } else {
+        showToast(data.error || "添加失败");
+      }
+    });
+
+    document.getElementById("dryRunBtn").addEventListener("click", () => runDispatch(true));
+    document.getElementById("realDispatchBtn").addEventListener("click", () => runDispatch(false));
+    document.getElementById("saveHandoffBtn").addEventListener("click", async () => {
+      const note = document.getElementById("handoffNote").value.trim();
+      const host = document.getElementById("hostSelect").value;
+      if (!note) { showToast("请先输入交接说明"); return; }
+      const data = await apiPost("/api/handoff", { note, host });
+      if (data.ok) {
+        document.getElementById("handoffPreview").textContent = data.handoff_result.content;
+        showToast("交接快照已写入 .agent-hub/HANDOFF.md");
+      }
+    });
+
+    loadState();
+  </script>
+</body>
+</html>

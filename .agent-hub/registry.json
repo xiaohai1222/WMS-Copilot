@@ -5,38 +5,81 @@
       "display_name": "Antigravity (反重力)",
       "kind": "host_or_cli",
       "description": "支持内置子Agent并行、Docker实测与长链路后端架构总控",
-      "detect_commands": ["agy"],
+      "detect_commands": [
+        "agy"
+      ],
       "host_only_when_missing_cli": true,
       "dispatch_cmd": null,
-      "capabilities": ["orchestrator", "backend", "frontend", "reviewer", "ops"]
+      "capabilities": [
+        "backend",
+        "frontend",
+        "reviewer"
+      ]
     },
     "codex": {
       "display_name": "OpenAI Codex CLI",
       "kind": "cli",
       "description": "擅长跨模型 Code Review、边界单测、Eval 评测与后端脚本",
-      "detect_commands": ["codex"],
-      "version_args": ["--version"],
-      "dispatch_cmd": ["codex", "exec", "--full-auto", "{prompt}"],
-      "capabilities": ["orchestrator", "reviewer", "evals", "backend"]
+      "detect_commands": [
+        "codex"
+      ],
+      "version_args": [
+        "--version"
+      ],
+      "dispatch_cmd": [
+        "codex",
+        "exec",
+        "--full-auto",
+        "{prompt}"
+      ],
+      "capabilities": [
+        "backend",
+        "reviewer"
+      ]
     },
     "claude": {
       "display_name": "Claude Code CLI",
       "kind": "cli",
       "description": "擅长复杂代码重构、前后端全栈开发与深度架构审查",
-      "detect_commands": ["claude"],
-      "version_args": ["--version"],
-      "dispatch_cmd": ["claude", "-p", "{prompt}"],
-      "capabilities": ["orchestrator", "backend", "frontend", "reviewer"]
+      "detect_commands": [
+        "claude"
+      ],
+      "version_args": [
+        "--version"
+      ],
+      "dispatch_cmd": [
+        "claude",
+        "-p",
+        "{prompt}"
+      ],
+      "capabilities": [
+        "backend",
+        "frontend",
+        "reviewer"
+      ]
     },
     "cursor": {
       "display_name": "Cursor CLI (Agent)",
       "kind": "cli",
       "description": "擅长 React / Next.js 前端 UI、组件样式与交互打磨",
-      "detect_commands": ["cursor-agent", "agent"],
-      "version_args": ["--version"],
-      "dispatch_cmd": ["{bin}", "-p", "{prompt}"],
-      "gui_fallback_commands": ["cursor"],
-      "capabilities": ["orchestrator", "frontend"]
+      "detect_commands": [
+        "cursor-agent",
+        "agent"
+      ],
+      "version_args": [
+        "--version"
+      ],
+      "dispatch_cmd": [
+        "{bin}",
+        "-p",
+        "{prompt}"
+      ],
+      "gui_fallback_commands": [
+        "cursor"
+      ],
+      "capabilities": [
+        "frontend"
+      ]
     }
   }
 }

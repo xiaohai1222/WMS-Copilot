@@ -2,7 +2,19 @@
 
 本目录独立于业务代码（`apps/`），随 Git 仓库一起同步到 VPS。换任意电脑 `git pull` 后，**你打开哪个 AI 工具（反重力 / Codex / Claude Code / Cursor），谁就是今天的总控**，本机其余可用的 CLI 自动变成执行节点；缺失的工具自动按 `routing.json` 无感降级。
 
-## 常用命令（纯 Python 3，零额外依赖）
+## 方式一：打开可视化中控网页（推荐）
+
+双击 `.agent-hub/启动中控台.bat`，或在项目根目录执行：
+```powershell
+python .agent-hub/bin/ui_server.py --port 8200
+```
+浏览器打开 `http://127.0.0.1:8200`，即可可视化：
+- 一键切换本机「默认总控主体」（Antigravity / Codex / Claude / Cursor 等）
+- 将已识别到的智能体一键设为「暂不使用」（自动退回总控主体兜底）
+- 自由勾选每个智能体「可以干啥」或新增自定义智能体/角色
+- 在线预演/派单并查看运行日志与编写下班交接单 `HANDOFF.md`
+
+## 方式二：常用命令（纯 Python 3，零额外依赖）
 
 ```powershell
 # 1. 探测当前电脑有哪些可用的 Agent CLI
