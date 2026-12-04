@@ -139,3 +139,15 @@
   1. **本机回环禁代理 + 连接池复用**：排查发现 Windows 代理环境变量导致本机 `127.0.0.1:8101`（MCP）与 `127.0.0.1:3100`（Langfuse）绕行代理，单次工具调用飙至 `1.5–4.6s`。注入按事件循环隔离的持久 `httpx.AsyncClient(trust_env=False)` 后，MCP 单次调用直接从 **1500–4600ms 降至 40–64ms（降幅 97%）**；同时给 Embedding/Rerank/LLM 统一加 Keep-Alive 连接池消除重复 TLS 握手。
   2. **多路并发 + Singleflight 预热隐藏远程耗时**：① 单轮多 MCP 工具改 `asyncio.gather` 并发调用（仍按原序发 SSE 保持协议兼容）；② Hybrid RAG 的 `pgvector` 与 `BM25` 并行召回；③ 在诊断节点工具查完、等待 LLM 收尾的间隙，后台触发 `retriever.prefetch()` + singleflight 去重，进入 `rag_node` 直接复用在途结果，把原本 4.8s 阻塞压到 **0.34s（冷）/ 0.00s（120s TTL+LRU 热缓存）**。
   3. **端到端实测成果**：同单排查首字延迟从 `10.11s` 压到冷 `6.65s` / 热 `2.42s`（**-76%**），总耗时从 `15.12s` 压到冷 `10.59s` / 热 `6.60s`（**-56%**）。
+
+
+---
+
+## Phase 6 上线部署实战追问（2026-12-04）
+
+### Q21：Docker 化与公网 HTTP/HTTPS 上线时，你真实踩过哪些排障坑？怎么解决的？
+- **答法要点（全为真实上线踩坑经历）**：
+  1. **Next.js 多阶段构建 + 环境变量时机**：开启 `output: "standalone"` 把镜像从 1GB+ 压至 ~150MB；`NEXT_PUBLIC_*` 在构建期静态打入前端 JS，改用 Nginx 80 端口同源反代 + `NEXT_PUBLIC_AGENT_API_URL=""` 后彻底解耦 IP/域名与构建镜像，同时消除 CORS 跨域。
+  2. **Nginx 反代 SSE 流式卡死坑**：Nginx 默认开启响应缓冲会把 SSE 攒成整段吐出；在 `location /api/` 必须配 `proxy_http_version 1.1`、`Connection ""`、`proxy_buffering off`、`gzip off`、`X-Accel-Buffering no` 与 `proxy_read_timeout 300s`。
+  3. **极简容器 Healthcheck 踩坑**：`langfuse:2` 精简镜像无 `wget` 且 Next.js 默认绑容器 ID 主机名而非 `127.0.0.1`，通过 `HOSTNAME=0.0.0.0` + `node -e "fetch(...)"` 零依赖探活实现 6 容器全 `(healthy)`。
+  4. **公网 HTTP IP 安全上下文坑**：非 HTTPS 公网 IP 下浏览器禁用 `crypto.randomUUID()` 和 `navigator.clipboard`，通过 `getRandomValues` RFC4122 降级与 `execCommand('copy')` 兜底彻底解决。

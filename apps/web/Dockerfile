@@ -7,7 +7,7 @@ RUN corepack enable
 COPY package.json pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 
-# 构建期注入浏览器端 API 地址（本地默认 127.0.0.1:8100，VPS 上线时通过 build-arg 传入公网域名）
+# 构建期注入浏览器端 API 地址（本地默认直连 8100；同源 Nginx 反代可传空字符串 ""）
 ARG NEXT_PUBLIC_AGENT_API_URL=http://127.0.0.1:8100
 ENV NEXT_PUBLIC_AGENT_API_URL=$NEXT_PUBLIC_AGENT_API_URL
 ENV NEXT_TELEMETRY_DISABLED=1

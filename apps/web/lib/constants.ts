@@ -31,8 +31,19 @@ export const TICKET_TYPE_LABEL: Record<TicketType, string> = {
 /** 与 MCP 写工具 config.max_ticket_amount_cny 默认值一致。 */
 export const MAX_TICKET_AMOUNT_CNY = 50000;
 
-export const AGENT_API_URL =
-  process.env.NEXT_PUBLIC_AGENT_API_URL ?? "http://127.0.0.1:8100";
+/**
+ * 网关基址：仅当环境变量为 undefined 时回退本地 8100。
+ * 空字符串或 "/" 归一为 ""，供 Nginx 80 同源反代走相对路径 /api/...。
+ * 禁止用 || 回退，否则 "" 会被误判为假值。
+ */
+function resolveAgentApiUrl(): string {
+  const raw = process.env.NEXT_PUBLIC_AGENT_API_URL;
+  if (raw === undefined) return "http://127.0.0.1:8100";
+  const normalized = raw.trim().replace(/\/+$/, "");
+  return normalized;
+}
+
+export const AGENT_API_URL = resolveAgentApiUrl();
 
 export const DATA_MODE_STORAGE_KEY = "wms-copilot-data-mode";
 export const SESSION_STORAGE_KEY = "wms-copilot-sessions-v1";

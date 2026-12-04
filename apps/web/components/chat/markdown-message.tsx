@@ -107,6 +107,33 @@ function HitlWaitHint({ children }: { children: ReactNode }) {
   );
 }
 
+/** 非 HTTPS 下 navigator.clipboard 可能不可用，降级到 textarea + execCommand。 */
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // 继续走降级路径
+  }
+
+  try {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.setAttribute("readonly", "");
+    textarea.style.position = "fixed";
+    textarea.style.left = "-9999px";
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 function QuoteBlock({ children }: { children: ReactNode }) {
   const ref = useRef<HTMLQuoteElement>(null);
   const [copied, setCopied] = useState(false);
@@ -121,15 +148,11 @@ function QuoteBlock({ children }: { children: ReactNode }) {
         title="复制话术"
         onClick={() => {
           const text = ref.current?.textContent ?? "";
-          const done = () => {
+          void copyText(text).then((ok) => {
+            if (!ok) return;
             setCopied(true);
             window.setTimeout(() => setCopied(false), 1600);
-          };
-          if (navigator.clipboard) {
-            void navigator.clipboard.writeText(text).then(done);
-            return;
-          }
-          done();
+          });
         }}
       >
         {copied ? "已复制" : <Copy className="size-3.5" />}
