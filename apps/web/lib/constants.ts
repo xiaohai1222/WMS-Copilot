@@ -47,6 +47,11 @@ export const AGENT_API_URL = resolveAgentApiUrl();
 
 export const DATA_MODE_STORAGE_KEY = "wms-copilot-data-mode";
 export const SESSION_STORAGE_KEY = "wms-copilot-sessions-v1";
+export const INSPECTOR_WIDTH_STORAGE_KEY = "wms-copilot-inspector-width";
+
+/** 溯源抽屉桌面端默认 / 最小宽度（px）。 */
+export const INSPECTOR_WIDTH_DEFAULT = 380;
+export const INSPECTOR_WIDTH_MIN = 300;
 
 export type DataMode = "mock" | "real";
 

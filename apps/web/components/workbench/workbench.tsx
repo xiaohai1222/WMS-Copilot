@@ -1,15 +1,39 @@
 "use client";
 
 import { X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { Composer } from "@/components/chat/composer";
 import { MessageList } from "@/components/chat/message-list";
 import { WelcomePanel } from "@/components/chat/welcome-panel";
 import { InspectorPanel } from "@/components/inspector/inspector-panel";
 import { useShellChrome } from "@/components/providers/shell-chrome";
 import { useWorkbenchState } from "@/components/providers/workbench-state";
+import {
+  INSPECTOR_WIDTH_DEFAULT,
+  INSPECTOR_WIDTH_MIN,
+  INSPECTOR_WIDTH_STORAGE_KEY,
+} from "@/lib/constants";
 import { cn } from "@/lib/utils";
 import { emptySnapshot, type CitationItem } from "@/lib/types";
+
+function maxInspectorWidth(viewportWidth: number): number {
+  return Math.min(640, Math.floor(viewportWidth * 0.5));
+}
+
+function clampInspectorWidth(width: number, viewportWidth = window.innerWidth): number {
+  return Math.min(maxInspectorWidth(viewportWidth), Math.max(INSPECTOR_WIDTH_MIN, Math.round(width)));
+}
+
+function readStoredInspectorWidth(): number | null {
+  const raw = window.localStorage.getItem(INSPECTOR_WIDTH_STORAGE_KEY);
+  if (!raw) return null;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) ? clampInspectorWidth(parsed) : null;
+}
+
+function persistInspectorWidth(width: number) {
+  window.localStorage.setItem(INSPECTOR_WIDTH_STORAGE_KEY, String(width));
+}
 
 export function Workbench() {
   const desk = useWorkbenchState();
@@ -26,6 +50,10 @@ export function Workbench() {
   const [liveCite, setLiveCite] = useState<number | null>(null);
   const pinnedCite = useRef<number | null>(null);
   const seenSession = useRef(desk.activeId);
+  const [inspectorWidth, setInspectorWidth] = useState(INSPECTOR_WIDTH_DEFAULT);
+  const [resizing, setResizing] = useState(false);
+  const [handleActive, setHandleActive] = useState(false);
+  const dragRef = useRef<{ startX: number; startWidth: number } | null>(null);
 
   useEffect(() => {
     if (seenSession.current === desk.activeId) return;
@@ -37,6 +65,52 @@ export function Workbench() {
       setInspectorOpen(false);
     });
   }, [desk.activeId, setInspectorOpen]);
+
+  useEffect(() => {
+    const stored = readStoredInspectorWidth();
+    if (stored != null) {
+      queueMicrotask(() => setInspectorWidth(stored));
+    }
+
+    function onWindowResize() {
+      setInspectorWidth((current) => clampInspectorWidth(current));
+    }
+
+    window.addEventListener("resize", onWindowResize);
+    return () => window.removeEventListener("resize", onWindowResize);
+  }, []);
+
+  useEffect(() => {
+    if (!resizing) return;
+
+    function onPointerMove(event: PointerEvent) {
+      const drag = dragRef.current;
+      if (!drag) return;
+      // 左边缘拖拽：指针左移加宽，右移收窄
+      const next = clampInspectorWidth(drag.startWidth + (drag.startX - event.clientX));
+      setInspectorWidth(next);
+    }
+
+    function onPointerUp() {
+      const drag = dragRef.current;
+      dragRef.current = null;
+      setResizing(false);
+      setHandleActive(false);
+      if (!drag) return;
+      setInspectorWidth((current) => {
+        const clamped = clampInspectorWidth(current);
+        persistInspectorWidth(clamped);
+        return clamped;
+      });
+    }
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+    };
+  }, [resizing]);
 
   function openCitation(items: CitationItem[], index: number) {
     pinnedCite.current = index;
@@ -66,8 +140,26 @@ export function Workbench() {
     setFocus(null);
   }
 
+  function onResizePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    dragRef.current = { startX: event.clientX, startWidth: inspectorWidth };
+    setResizing(true);
+    setHandleActive(true);
+  }
+
+  function onResizeDoubleClick() {
+    const next = clampInspectorWidth(INSPECTOR_WIDTH_DEFAULT);
+    setInspectorWidth(next);
+    persistInspectorWidth(next);
+  }
+
+  const asideStyle = {
+    ["--inspector-width" as string]: `${inspectorWidth}px`,
+  } as CSSProperties;
+
   return (
-    <div className="flex h-full min-h-0 overflow-hidden bg-canvas">
+    <div className={cn("flex h-full min-h-0 overflow-hidden bg-canvas", resizing && "select-none")}>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {/* 首屏与 SSR 统一渲染 WelcomePanel，避免「正在恢复本地会话…」白屏；
             hydrated 前后均为空会话态，不会触发 Hydration Mismatch。 */}
@@ -101,13 +193,38 @@ export function Workbench() {
       </div>
       <aside
         className={cn(
-          "flex h-full min-w-0 shrink-0 flex-col overflow-hidden border-line bg-surface transition-[width] duration-200",
+          "relative flex h-full min-w-0 shrink-0 flex-col overflow-hidden border-line bg-surface",
+          !resizing && "transition-[width] duration-200",
           shell.inspectorOpen
-            ? "w-[min(100%,320px)] border-l max-lg:fixed max-lg:inset-y-0 max-lg:right-0 max-lg:z-30 max-lg:w-[min(320px,100%)] max-lg:shadow-[var(--shadow-float)]"
+            ? "w-[var(--inspector-width)] border-l max-lg:fixed max-lg:inset-y-0 max-lg:right-0 max-lg:z-30 max-lg:w-[min(320px,100%)] max-lg:shadow-[var(--shadow-float)]"
             : "pointer-events-none w-0 border-l-0",
         )}
+        style={asideStyle}
         aria-hidden={!shell.inspectorOpen}
       >
+        {shell.inspectorOpen ? (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调节溯源面板宽度"
+            title="拖动调整宽度，双击恢复默认"
+            className="absolute inset-y-0 left-0 z-10 hidden w-2 cursor-col-resize touch-none lg:block"
+            onPointerDown={onResizePointerDown}
+            onDoubleClick={onResizeDoubleClick}
+            onPointerEnter={() => setHandleActive(true)}
+            onPointerLeave={() => {
+              if (!resizing) setHandleActive(false);
+            }}
+          >
+            <span
+              aria-hidden
+              className={cn(
+                "pointer-events-none absolute inset-y-0 left-1/2 w-0.5 -translate-x-1/2 rounded-full transition-colors duration-150",
+                handleActive || resizing ? "bg-[color-mix(in_srgb,var(--accent)_45%,var(--line-strong))]" : "bg-transparent",
+              )}
+            />
+          </div>
+        ) : null}
         <div className="flex shrink-0 items-center justify-between px-[18px] pt-2.5 pb-2">
           <p className="text-[13px] font-semibold">溯源</p>
           <button
