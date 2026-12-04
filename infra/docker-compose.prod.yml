@@ -1,0 +1,121 @@
+name: wms-copilot
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: wms-copilot-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-wms_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-wms_dev_password_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-wms_copilot}
+    ports:
+      - "${POSTGRES_PORT:-5435}:5432"
+    volumes:
+      - wms_pgdata:/var/lib/postgresql/data
+      - ./init_sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-wms_admin} -d ${POSTGRES_DB:-wms_copilot}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  langfuse:
+    image: langfuse/langfuse:2
+    container_name: wms-copilot-langfuse
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${LANGFUSE_PORT:-3100}:3000"
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-wms_admin}:${POSTGRES_PASSWORD:-wms_dev_password_change_me}@postgres:5432/langfuse
+      NEXTAUTH_URL: ${LANGFUSE_NEXTAUTH_URL:-http://localhost:3100}
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:-wms-copilot-local-nextauth-secret-change-in-prod}
+      SALT: ${LANGFUSE_SALT:-wms-copilot-local-salt-change-in-prod}
+      ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY:-0000000000000000000000000000000000000000000000000000000000000000}
+      TELEMETRY_ENABLED: "false"
+      LANGFUSE_ENABLE_EXPERIMENTAL_FEATURES: "false"
+      HOSTNAME: 0.0.0.0
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/public/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  mcp-server:
+    build:
+      context: ../apps/mcp-server
+    container_name: wms-copilot-mcp
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - ../.env
+    environment:
+      MCP_SERVER_HOST: 0.0.0.0
+      MCP_SERVER_PORT: 8101
+      DATABASE_URL: postgresql://${POSTGRES_USER:-wms_admin}:${POSTGRES_PASSWORD:-wms_dev_password_change_me}@postgres:5432/${POSTGRES_DB:-wms_copilot}
+    ports:
+      - "${MCP_SERVER_PORT:-8101}:8101"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8101/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  agent:
+    build:
+      context: ../apps/agent
+    container_name: wms-copilot-agent
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mcp-server:
+        condition: service_healthy
+    env_file:
+      - ../.env
+    environment:
+      AGENT_API_HOST: 0.0.0.0
+      AGENT_API_PORT: 8100
+      DATABASE_URL: postgresql://${POSTGRES_USER:-wms_admin}:${POSTGRES_PASSWORD:-wms_dev_password_change_me}@postgres:5432/${POSTGRES_DB:-wms_copilot}
+      MCP_SERVER_URL: http://mcp-server:8101/mcp
+      LANGFUSE_HOST: http://langfuse:3000
+      CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-http://127.0.0.1:3001,http://localhost:3001}
+    volumes:
+      - ../data/kb_docs:/app/data/kb_docs:ro
+    ports:
+      - "${AGENT_API_PORT:-8100}:8100"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/api/health', timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  web:
+    build:
+      context: ../apps/web
+      args:
+        NEXT_PUBLIC_AGENT_API_URL: ${NEXT_PUBLIC_AGENT_API_URL:-http://127.0.0.1:8100}
+    container_name: wms-copilot-web
+    restart: unless-stopped
+    depends_on:
+      agent:
+        condition: service_healthy
+    environment:
+      EVAL_SUMMARY_PATH: /app/evals/reports/ab_summary.json
+    volumes:
+      - ../evals/reports:/app/evals/reports:ro
+    ports:
+      - "3001:3001"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  wms_pgdata:
