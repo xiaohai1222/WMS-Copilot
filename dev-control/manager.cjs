@@ -7,6 +7,10 @@ const { spawn, execFile } = require('node:child_process');
 
 const ROOT = path.resolve(__dirname, '..');
 const RUNTIME_DIR = path.join(__dirname, 'runtime');
+const HUB_RUNS_DIR = path.join(ROOT, '.agent-hub', 'runs');
+const HUB_LIVE_LOG = path.join(HUB_RUNS_DIR, 'live.log');
+const HUB_ACTIVE_FILE = path.join(HUB_RUNS_DIR, 'active_run.json');
+const WATCH_SCRIPT = path.join(__dirname, 'watch-agent.ps1');
 const PID_FILE = path.join(RUNTIME_DIR, 'pids.json');
 const COMPOSE_FILE = path.join(ROOT, 'infra', 'docker-compose.yml');
 
@@ -16,6 +20,23 @@ const DOCKER_CANDIDATES = [
   'C:\\Program Files\\Docker\\Docker\\resources\\bin\\docker.exe',
 ];
 const DOCKER_EXE = DOCKER_CANDIDATES.find((p) => fs.existsSync(p)) || 'docker';
+
+function resolvePythonExe() {
+  const pathDirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  for (const dir of pathDirs) {
+    if (dir.toLowerCase().includes('windowsapps')) continue;
+    const candidate = path.join(dir, 'python.exe');
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  const fallbacks = [
+    path.join(ROOT, 'apps', 'agent', '.venv', 'Scripts', 'python.exe'),
+    path.join(ROOT, 'apps', 'mcp-server', '.venv', 'Scripts', 'python.exe'),
+    'C:\\Python314\\python.exe',
+    'C:\\Python312\\python.exe',
+  ];
+  return fallbacks.find((p) => fs.existsSync(p)) || 'python.exe';
+}
+const PYTHON_EXE = resolvePythonExe();
 
 const SERVICE_DEFS = [
   {
@@ -61,6 +82,18 @@ const SERVICE_DEFS = [
     matchMarker: 'WMS-Copilot',
     url: 'http://localhost:3001',
     urlLabel: '打开工作台 ↗',
+  },
+  {
+    id: 'hub',
+    name: '多智能体调度中心（Agent Hub）',
+    ports: [8200],
+    kind: 'process',
+    cwd: ROOT,
+    cmd: PYTHON_EXE,
+    args: [path.join(ROOT, '.agent-hub', 'bin', 'ui_server.py'), '--port', '8200'],
+    matchMarker: 'ui_server.py',
+    url: 'http://127.0.0.1:8200',
+    urlLabel: '打开调度中心 ↗',
   },
 ];
 
@@ -216,7 +249,7 @@ class Manager {
 
   async state() {
     const [owners, dockerInfo] = await Promise.all([
-      inspectPortOwners([5435, 3100, 8101, 8100, 3001]),
+      inspectPortOwners([5435, 3100, 8101, 8100, 3001, 8200]),
       inspectDockerContainers(),
     ]);
 
@@ -307,6 +340,137 @@ class Manager {
     return redact(lines.slice(-260).join('\n'));
   }
 
+  _readTail(filePath, maxLines = 180) {
+    if (!fs.existsSync(filePath)) return '';
+    try {
+      const stat = fs.statSync(filePath);
+      const maxBytes = 128 * 1024;
+      let raw = '';
+      if (stat.size > maxBytes) {
+        const fd = fs.openSync(filePath, 'r');
+        const buf = Buffer.alloc(maxBytes);
+        fs.readSync(fd, buf, 0, maxBytes, stat.size - maxBytes);
+        fs.closeSync(fd);
+        raw = buf.toString('utf8');
+      } else {
+        raw = fs.readFileSync(filePath, 'utf8');
+      }
+      const lines = raw.split(/\r?\n/);
+      return redact(lines.slice(-maxLines).join('\n'));
+    } catch {
+      return '';
+    }
+  }
+
+  _readActiveHubRun() {
+    if (!fs.existsSync(HUB_ACTIVE_FILE)) return null;
+    try {
+      const data = JSON.parse(fs.readFileSync(HUB_ACTIVE_FILE, 'utf8'));
+      return data && data.status === 'running' ? data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  _findLatestHubRunLog() {
+    if (!fs.existsSync(HUB_RUNS_DIR)) return null;
+    try {
+      const entries = fs.readdirSync(HUB_RUNS_DIR)
+        .filter((name) => name.endsWith('.log') && name !== 'live.log')
+        .map((name) => {
+          const full = path.join(HUB_RUNS_DIR, name);
+          const stat = fs.statSync(full);
+          return { name, full, mtimeMs: stat.mtimeMs };
+        })
+        .sort((a, b) => b.mtimeMs - a.mtimeMs);
+      return entries[0] || null;
+    } catch {
+      return null;
+    }
+  }
+
+  agentFeed() {
+    const agentText = this._readTail(logFilePath('agent'), 200)
+      || '暂无 AI 编排网关日志（请先启动 AI 编排网关 :8100，发起对话或健康检查后即可实时看到节点与工具调用输出）';
+
+    const activeRun = this._readActiveHubRun();
+    const latestRun = this._findLatestHubRunLog();
+    let hubText = '';
+    let hubSource = 'live.log';
+
+    if (fs.existsSync(HUB_LIVE_LOG) && fs.statSync(HUB_LIVE_LOG).size > 0) {
+      hubText = this._readTail(HUB_LIVE_LOG, 200);
+      hubSource = activeRun ? `实时派单中: ${activeRun.role} -> ${activeRun.agent}` : 'live.log（多智能体派单实况流）';
+    } else if (latestRun) {
+      hubText = `=== 最近一次派单记录：${latestRun.name} ===\n` + this._readTail(latestRun.full, 180);
+      hubSource = latestRun.name;
+    } else {
+      const hubSvcLog = this._readTail(logFilePath('hub'), 80);
+      hubText = hubSvcLog || '暂无多智能体派单日志（当通过 Agent Hub 向 Codex / Cursor / Claude 派发任务时，这里会实时滚动显示每一步输出）';
+      hubSource = 'hub.log';
+    }
+
+    return {
+      time: Date.now(),
+      agentText,
+      hubText,
+      hubSource,
+      activeRun,
+      latestRunName: latestRun ? latestRun.name : null,
+    };
+  }
+
+  async openAgentTerminal(mode = 'both') {
+    const validMode = ['both', 'agent', 'hub'].includes(mode) ? mode : 'both';
+    if (!fs.existsSync(WATCH_SCRIPT)) {
+      throw new Error(`找不到实时终端监控脚本：${WATCH_SCRIPT}`);
+    }
+    ensureRuntimeDir();
+    fs.mkdirSync(HUB_RUNS_DIR, { recursive: true });
+    const agentLog = logFilePath('agent');
+    if (!fs.existsSync(agentLog)) fs.writeFileSync(agentLog, '', 'utf8');
+    if (!fs.existsSync(HUB_LIVE_LOG)) fs.writeFileSync(HUB_LIVE_LOG, '', 'utf8');
+
+    const wtCheck = await execAsync('where.exe', ['wt.exe'], { timeout: 3000 });
+    const hasWt = wtCheck.ok && wtCheck.stdout.trim().length > 0;
+    const psExe = 'powershell.exe';
+
+    if (hasWt) {
+      let wtArgs;
+      if (validMode === 'both') {
+        wtArgs = [
+          '--title', 'Agent API (:8100)',
+          psExe, '-NoLogo', '-NoExit', '-ExecutionPolicy', 'Bypass', '-File', WATCH_SCRIPT, '-Mode', 'agent',
+          ';', 'split-pane', '-V', '--title', 'Agent Hub 派单实况',
+          psExe, '-NoLogo', '-NoExit', '-ExecutionPolicy', 'Bypass', '-File', WATCH_SCRIPT, '-Mode', 'hub',
+        ];
+      } else {
+        const title = validMode === 'agent' ? 'Agent API (:8100) 实时运行' : 'Agent Hub 派单实况';
+        wtArgs = [
+          '--title', title,
+          psExe, '-NoLogo', '-NoExit', '-ExecutionPolicy', 'Bypass', '-File', WATCH_SCRIPT, '-Mode', validMode,
+        ];
+      }
+      const term = spawn('wt.exe', wtArgs, {
+        cwd: ROOT,
+        detached: true,
+        stdio: 'ignore',
+      });
+      term.unref();
+    } else {
+      const term = spawn(
+        'cmd.exe',
+        ['/c', 'start', 'WMS-Copilot Agent 实时监控', psExe, '-NoLogo', '-NoExit', '-ExecutionPolicy', 'Bypass', '-File', WATCH_SCRIPT, '-Mode', validMode],
+        { cwd: ROOT, detached: true, stdio: 'ignore' }
+      );
+      term.unref();
+    }
+
+    const modeLabel = validMode === 'both' ? '双屏实时终端（Agent API + Agent Hub）' : validMode === 'agent' ? 'Agent API 实时终端' : 'Agent Hub 派单实时终端';
+    this.addEvent(`已打开独立黑框：${modeLabel}（关闭终端窗口不影响后台服务）`);
+    return { ok: true, mode: validMode, terminal: hasWt ? 'wt' : 'powershell' };
+  }
+
   action(verb, target = 'all') {
     if (!['start', 'stop', 'restart'].includes(verb)) throw new Error('不支持的操作');
     if (target !== 'all' && !SERVICE_DEFS.some((s) => s.id === target)) throw new Error('未知目标服务');
@@ -336,13 +500,16 @@ class Manager {
           await this._startProcess('mcp');
           await this._startProcess('agent');
           await this._startProcess('web');
-          this._finishOp(op, '一键启动完成，全栈服务已就绪');
+          await this._startProcess('hub');
+          this._finishOp(op, '一键启动完成，全栈服务与调度中心已就绪');
         } else if (verb === 'stop') {
+          await this._stopProcess('hub');
           await this._stopProcess('web');
           await this._stopProcess('agent');
           await this._stopProcess('mcp');
-          this._finishOp(op, '已停止前端、网关和工具服务（数据库容器保留运行，如需关闭可点基础底座的停止）');
+          this._finishOp(op, '已停止调度中心、前端、网关和工具服务（数据库容器保留运行，如需关闭可点基础底座的停止）');
         } else {
+          await this._stopProcess('hub');
           await this._stopProcess('web');
           await this._stopProcess('agent');
           await this._stopProcess('mcp');
@@ -350,7 +517,8 @@ class Manager {
           await this._startProcess('mcp');
           await this._startProcess('agent');
           await this._startProcess('web');
-          this._finishOp(op, '一键重启完成，全栈服务已重新拉起');
+          await this._startProcess('hub');
+          this._finishOp(op, '一键重启完成，全栈服务与调度中心已重新拉起');
         }
         return;
       }
@@ -427,9 +595,11 @@ class Manager {
     fs.appendFileSync(outPath, header, 'utf8');
     const outFd = fs.openSync(outPath, 'a');
 
+    // Windows 上必须使用 detached: false + windowsHide: true（对应 CREATE_NO_WINDOW），
+    // 否则 Next.js 16 内部 fork 出的 next-server 子进程会因无控制台宿主而弹出空白黑框。
     const child = spawn(def.cmd, def.args, {
       cwd: def.cwd,
-      detached: true,
+      detached: false,
       windowsHide: true,
       stdio: ['ignore', outFd, outFd],
       env: { ...process.env, PYTHONUTF8: '1', PYTHONUNBUFFERED: '1' },

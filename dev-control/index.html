@@ -8,7 +8,7 @@
 <style>
 * { box-sizing: border-box; }
 body { margin: 0; background: #f4f7f6; color: #162925; font: 14px/1.5 "Microsoft YaHei", system-ui, sans-serif; }
-.wrap { max-width: 980px; margin: 14px auto; padding: 0 16px; }
+.wrap { max-width: 1080px; margin: 14px auto; padding: 0 16px; }
 header { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
 h1 { margin: 0; font-size: 20px; display: flex; align-items: center; gap: 8px; }
 .logo-dot { width: 12px; height: 12px; border-radius: 4px; background: #0f766e; display: inline-block; }
@@ -17,35 +17,56 @@ button { font: inherit; background: #fff; border: 1px solid #d1ddd9; color: #1d3
 button:hover:not(:disabled) { background: #f0f5f3; }
 button.primary { background: #0f766e; border-color: #0f766e; color: #fff; font-weight: 600; }
 button.primary:hover:not(:disabled) { background: #115e59; }
+button.dark { background: #0f172a; border-color: #0f172a; color: #e2e8f0; font-weight: 500; }
+button.dark:hover:not(:disabled) { background: #1e293b; }
 button.danger { color: #b91c1c; border-color: #f3d0d0; }
 button.danger:hover:not(:disabled) { background: #fef2f2; }
 button:disabled { opacity: .48; cursor: wait; }
 .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .panel { background: #fff; border: 1px solid #dce6e3; border-radius: 12px; margin-bottom: 10px; overflow: hidden; }
 .toolbar { padding: 8px 14px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; background: #fafcfb; }
-.service { padding: 10px 14px; display: flex; justify-content: space-between; align-items: center; border-top: 1px solid #edf2f0; gap: 10px; flex-wrap: wrap; }
+.service { padding: 9px 14px; display: flex; justify-content: space-between; align-items: center; border-top: 1px solid #edf2f0; gap: 10px; flex-wrap: wrap; }
 .service-left { min-width: 0; flex: 1; }
 .service-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .service-name { font-size: 15px; font-weight: 600; }
 .badge { font-size: 12px; background: #eef2f1; color: #526762; padding: 2px 8px; border-radius: 999px; }
 .green { background: #dcfce7; color: #166534; }
 .red { background: #fee2e2; color: #b91c1c; }
-.detail { color: #647b76; font-size: 12px; margin-top: 3px; font-family: Consolas, "Microsoft YaHei", monospace; }
+.amber { background: #fef3c7; color: #92400e; }
+.detail { color: #647b76; font-size: 12px; margin-top: 2px; font-family: Consolas, "Microsoft YaHei", monospace; }
 .alert { padding: 7px 12px; background: #e6f4f1; color: #0f5c55; border-radius: 9px; margin-bottom: 10px; font-size: 13px; }
 .error { color: #991b1b; background: #fee2e2; }
 .hidden { display: none; }
 a.link-btn { color: #0f766e; text-decoration: none; font-size: 13px; padding: 4px 9px; border-radius: 7px; border: 1px solid #cde4df; background: #f3faf8; }
 a.link-btn:hover { background: #e6f5f1; }
 .muted { color: #6c827d; font-size: 12px; }
-.events { padding: 4px 14px 8px; max-height: 190px; overflow: auto; }
+.events { padding: 4px 14px 8px; max-height: 150px; overflow: auto; }
 .event { padding: 3px 0; border-bottom: 1px solid #f2f5f4; font-size: 12px; }
 .event:last-child { border-bottom: none; }
 .event time { color: #849a95; margin-right: 8px; font-family: Consolas, monospace; }
 .spacer { margin-left: auto; }
+
+/* 常驻 Agent 实时运行监视器 */
+.tab-group { display: inline-flex; background: #ebf1ef; padding: 2px; border-radius: 8px; gap: 2px; }
+.tab-btn { border: none; background: transparent; color: #435c57; padding: 4px 10px; border-radius: 6px; font-size: 12px; }
+.tab-btn:hover { background: rgba(255,255,255,.65); }
+.tab-btn.active { background: #fff; color: #0f766e; font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,.06); }
+.live-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1px; background: #1e293b; border-top: 1px solid #dce6e3; }
+.live-grid.single { grid-template-columns: 1fr; }
+.live-pane { display: flex; flex-direction: column; min-width: 0; background: #0b1220; }
+.live-pane.hidden { display: none; }
+.live-pane-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 12px; background: #111c2e; border-bottom: 1px solid #1e293b; color: #cbd5e1; font-size: 12px; }
+.live-dot { width: 8px; height: 8px; border-radius: 999px; background: #22c55e; display: inline-block; margin-right: 6px; }
+.live-dot.pulse { box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.25); }
+.live-pre { margin: 0; padding: 10px 12px; background: #0b1220; color: #d8e6f8; height: 270px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.65 Consolas, "Microsoft YaHei", monospace; }
+@media (max-width: 840px) {
+  .live-grid { grid-template-columns: 1fr; }
+}
+
 dialog { width: min(980px, 92vw); padding: 0; border: 1px solid #cbd8d4; border-radius: 12px; }
 dialog::backdrop { background: rgba(16, 36, 32, 0.45); }
 .log-head { padding: 14px 16px; display: flex; justify-content: space-between; gap: 10px; align-items: center; flex-wrap: wrap; border-bottom: 1px solid #edf2f0; }
-pre { margin: 0; padding: 16px; background: #0f172a; color: #d8e6f8; max-height: 65vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.75 Consolas, "Microsoft YaHei", monospace; }
+dialog pre { margin: 0; padding: 16px; background: #0f172a; color: #d8e6f8; max-height: 65vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.75 Consolas, "Microsoft YaHei", monospace; }
 #log-status { padding: 6px 16px; margin: 0; background: #f8faf9; }
 footer { font-size: 12px; color: #6b817c; padding: 2px 2px 12px; }
 </style>
@@ -55,9 +76,10 @@ footer { font-size: 12px; color: #6b817c; padding: 2px 2px 12px; }
   <header>
     <div>
       <h1><span class="logo-dot"></span>WMS-Copilot 控制台</h1>
-      <p>一键管理 PG / Langfuse / MCP(8101) / 网关(8100) / 前端(3001)，关闭此窗口不影响后台运行</p>
+      <p>一键管理 PG / Langfuse / MCP(8101) / 网关(8100) / 前端(3001) / 调度中心(8200)，关闭此窗口不影响后台运行</p>
     </div>
     <div class="actions">
+      <button class="dark" id="open-terminal-top">弹出 Agent 实时黑框 ↗</button>
       <button class="primary command" data-verb="start">一键启动</button>
       <button class="danger command" data-verb="stop">一键停止</button>
       <button class="command" data-verb="restart">一键重启</button>
@@ -71,11 +93,42 @@ footer { font-size: 12px; color: #6b817c; padding: 2px 2px 12px; }
     <div class="toolbar">
       <b>服务状态</b>
       <a class="link-btn" href="http://localhost:3001" target="_blank" rel="noreferrer">打开前端工作台 (:3001) ↗</a>
+      <a class="link-btn" href="http://127.0.0.1:8200" target="_blank" rel="noreferrer">调度中心 (:8200) ↗</a>
       <a class="link-btn" href="http://127.0.0.1:3100" target="_blank" rel="noreferrer">Langfuse (:3100) ↗</a>
       <a class="link-btn" href="http://127.0.0.1:8100/api/health" target="_blank" rel="noreferrer">网关健康 (:8100) ↗</a>
       <button id="refresh" class="spacer">刷新状态</button>
     </div>
     <div id="services"><div class="service"><span class="muted">正在检测端口与容器…</span></div></div>
+  </section>
+
+  <section class="panel">
+    <div class="toolbar">
+      <b>Agent 实时运行监视器</b>
+      <div class="tab-group" id="live-tabs">
+        <button class="tab-btn active" data-mode="both">双路同屏</button>
+        <button class="tab-btn" data-mode="agent">AI 编排网关 (:8100)</button>
+        <button class="tab-btn" data-mode="hub">多智能体派单 (Hub)</button>
+      </div>
+      <span id="hub-active-badge" class="badge hidden"></span>
+      <label class="muted spacer"><input id="live-follow" type="checkbox" checked> 跟随最新</label>
+      <button id="open-terminal-pane" class="dark">独立黑框 ↗</button>
+    </div>
+    <div id="live-grid" class="live-grid">
+      <div id="pane-agent" class="live-pane">
+        <div class="live-pane-head">
+          <span><span class="live-dot"></span>AI 编排网关 · Agent API (:8100)</span>
+          <span id="agent-feed-time" class="muted">实时刷新中</span>
+        </div>
+        <pre id="live-agent-pre" class="live-pre">正在加载 AI 编排网关实时日志…</pre>
+      </div>
+      <div id="pane-hub" class="live-pane">
+        <div class="live-pane-head">
+          <span><span id="hub-dot" class="live-dot"></span>多智能体派单实况 · Agent Hub</span>
+          <span id="hub-feed-source" class="muted">live.log</span>
+        </div>
+        <pre id="live-hub-pre" class="live-pre">正在加载多智能体派单实况…</pre>
+      </div>
+    </div>
   </section>
 
   <section class="panel">
@@ -87,7 +140,7 @@ footer { font-size: 12px; color: #6b817c; padding: 2px 2px 12px; }
     <div id="events" class="events"></div>
   </section>
 
-  <footer>提示：所有后端/前端进程在后台静默运行，不再弹黑框；点对应服务的「日志」可实时看输出。本控制台运行在 17332 端口，与其他工程互不冲突。</footer>
+  <footer>提示：Next.js 与各后台服务全程静默托管、不再弹无用空黑框；上方「Agent 实时运行监视器」常驻展示运行实况，点「独立黑框 ↗」可弹出彩色实时终端（关黑框不影响后台运行）。</footer>
 </main>
 
 <dialog id="logs">
@@ -107,7 +160,8 @@ footer { font-size: 12px; color: #6b817c; padding: 2px 2px 12px; }
 'use strict';
 const TOKEN = '__TOKEN__';
 const $ = (id) => document.getElementById(id);
-let state = null, refreshing = false, currentLog = null, logLoading = false, logGen = 0, reportedOp = null;
+let state = null, refreshing = false, feedLoading = false, currentLog = null, logLoading = false, logGen = 0, reportedOp = null;
+let liveMode = 'both';
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 async function api(route, body) {
@@ -125,6 +179,75 @@ async function api(route, body) {
 function notice(text, isErr = false) {
   $('notice').className = 'alert' + (isErr ? ' error' : '');
   $('notice').textContent = text;
+}
+
+function applyLiveMode(mode) {
+  liveMode = mode;
+  document.querySelectorAll('#live-tabs .tab-btn').forEach((b) => {
+    b.classList.toggle('active', b.dataset.mode === mode);
+  });
+  const grid = $('live-grid');
+  const paneAgent = $('pane-agent');
+  const paneHub = $('pane-hub');
+  if (mode === 'both') {
+    grid.classList.remove('single');
+    paneAgent.classList.remove('hidden');
+    paneHub.classList.remove('hidden');
+  } else if (mode === 'agent') {
+    grid.classList.add('single');
+    paneAgent.classList.remove('hidden');
+    paneHub.classList.add('hidden');
+  } else {
+    grid.classList.add('single');
+    paneAgent.classList.add('hidden');
+    paneHub.classList.remove('hidden');
+  }
+}
+
+function updatePre(el, text) {
+  if (el.textContent === text) return;
+  const prevTop = el.scrollTop;
+  el.textContent = text;
+  el.scrollTop = $('live-follow').checked ? el.scrollHeight : prevTop;
+}
+
+async function refreshAgentFeed() {
+  if (feedLoading) return;
+  feedLoading = true;
+  try {
+    const feed = await api('/api/agent-feed');
+    updatePre($('live-agent-pre'), feed.agentText || '暂无日志');
+    updatePre($('live-hub-pre'), feed.hubText || '暂无派单日志');
+    const ts = new Date(feed.time).toLocaleTimeString('zh-CN', { hour12: false });
+    $('agent-feed-time').textContent = '刷新 ' + ts;
+    $('hub-feed-source').textContent = feed.hubSource || 'live.log';
+
+    const badge = $('hub-active-badge');
+    const dot = $('hub-dot');
+    if (feed.activeRun) {
+      badge.className = 'badge green';
+      badge.textContent = `派单执行中：${feed.activeRun.role} -> ${feed.activeRun.agent}`;
+      dot.classList.add('pulse');
+    } else {
+      badge.className = 'badge hidden';
+      dot.classList.remove('pulse');
+    }
+  } catch {
+    // 静默忽略瞬时轮询抖动，避免刷屏报错
+  } finally {
+    feedLoading = false;
+  }
+}
+
+async function openTerminal(mode) {
+  try {
+    const res = await api('/api/terminal', { mode });
+    notice(`已弹出独立黑框终端（${mode === 'both' ? '双屏：Agent API + Agent Hub' : mode === 'agent' ? 'Agent API :8100' : 'Agent Hub 派单实况'}），关掉黑框不影响后台服务`);
+    await refresh();
+    return res;
+  } catch (e) {
+    notice('打开独立黑框失败：' + e.message, true);
+  }
 }
 
 function render() {
@@ -203,6 +326,10 @@ async function loadLog() {
 document.addEventListener('click', async (ev) => {
   const btn = ev.target.closest('button');
   if (!btn || btn.disabled) return;
+  if (btn.dataset.mode && btn.closest('#live-tabs')) {
+    applyLiveMode(btn.dataset.mode);
+    return;
+  }
   if (btn.dataset.verb) {
     document.querySelectorAll('.command').forEach((b) => { b.disabled = true; });
     try {
@@ -223,8 +350,10 @@ document.addEventListener('click', async (ev) => {
   }
 });
 
+$('open-terminal-top').onclick = () => openTerminal('both');
+$('open-terminal-pane').onclick = () => openTerminal(liveMode);
 $('clear-events').onclick = async () => { await api('/api/events/clear', {}); await refresh(); };
-$('refresh').onclick = refresh;
+$('refresh').onclick = () => { refresh(); refreshAgentFeed(); };
 $('reload-log').onclick = loadLog;
 $('close-log').onclick = () => $('logs').close();
 $('logs').addEventListener('close', () => { logGen++; });
@@ -232,9 +361,17 @@ $('log-content').addEventListener('scroll', () => {
   const el = $('log-content');
   if (el.scrollHeight - el.scrollTop - el.clientHeight > 40) $('log-follow').checked = false;
 });
+['live-agent-pre', 'live-hub-pre'].forEach((id) => {
+  $(id).addEventListener('scroll', () => {
+    const el = $(id);
+    if (el.scrollHeight - el.scrollTop - el.clientHeight > 40) $('live-follow').checked = false;
+  });
+});
 
 refresh();
+refreshAgentFeed();
 setInterval(refresh, 2000);
+setInterval(refreshAgentFeed, 1500);
 setInterval(() => { if ($('logs').open) void loadLog(); }, 2000);
 </script>
 </body>

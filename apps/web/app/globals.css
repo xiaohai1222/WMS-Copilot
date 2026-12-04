@@ -77,28 +77,32 @@
   --font-mono: var(--mono);
 }
 
-* {
-  border-color: var(--line);
-}
+@layer base {
+  * {
+    border-color: var(--line);
+  }
 
-html,
-body {
-  height: 100%;
-}
+  html,
+  body {
+    height: 100%;
+    height: 100dvh;
+  }
 
-body {
-  margin: 0;
-  background: var(--bg);
-  color: var(--ink);
-  font-family: var(--font);
-  -webkit-font-smoothing: antialiased;
-}
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--font);
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+  }
 
-button,
-input,
-textarea {
-  font: inherit;
-  color: inherit;
+  button,
+  input,
+  textarea {
+    font: inherit;
+    color: inherit;
+  }
 }
 
 .thin-scroll {
@@ -231,6 +235,21 @@ textarea {
   margin: 4px 0 0;
 }
 
+.hitl-wait {
+  margin: 10px 0;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.65;
+}
+
+.hitl-wait p {
+  margin: 0;
+}
+
 .quote {
   position: relative;
 }
@@ -313,6 +332,12 @@ textarea {
   white-space: nowrap;
 }
 
+.md .diff {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .md tfoot td {
   border-bottom: 0;
   color: var(--ink);
@@ -329,6 +354,69 @@ textarea {
 
 .md .zero {
   color: var(--faint);
+}
+
+.md td.why,
+.md th.why {
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.md td.why {
+  min-width: 160px;
+  max-width: 280px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.md li strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.md td small {
+  margin-left: 5px;
+  font-size: 11px;
+}
+
+.num-i {
+  font-family: var(--mono);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.md .steps {
+  padding: 0;
+  list-style: none;
+  counter-reset: s;
+}
+
+.md .steps > li {
+  position: relative;
+  margin: 0 0 20px;
+  padding-left: 34px;
+  counter-increment: s;
+}
+
+.md .steps > li::before {
+  content: "0" counter(s);
+  position: absolute;
+  left: 0;
+  top: 1px;
+  font: 12px / 24px var(--mono);
+  color: var(--faint);
+}
+
+.link {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--line-strong);
 }
 
 .md .cite {
@@ -376,15 +464,26 @@ textarea {
   background: var(--accent);
 }
 
+.think {
+  margin: 0 0 14px;
+}
+
+.think summary,
 .think-summary {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  list-style: none;
   color: var(--muted);
   font-size: 12.5px;
   cursor: pointer;
 }
 
+.think summary::-webkit-details-marker {
+  display: none;
+}
+
+.think summary::before,
 .think-summary::before {
   content: "";
   width: 6px;
@@ -393,8 +492,117 @@ textarea {
   background: var(--faint);
 }
 
+.think summary:hover,
 .think-summary:hover {
   color: var(--ink);
+}
+
+.think .chev {
+  transition: transform 0.18s;
+}
+
+.think[open] .chev {
+  transform: rotate(90deg);
+}
+
+.hitl {
+  margin-top: 36px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: var(--shadow-card);
+}
+
+.hitl-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--line);
+}
+
+.hitl-head h3 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.kv {
+  margin: 0;
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  gap: 9px 16px;
+  font-size: 13.5px;
+}
+
+.kv dt {
+  color: var(--muted);
+}
+
+.kv dd {
+  margin: 0;
+  color: var(--ink);
+}
+
+.hitl .kv {
+  padding: 14px 18px 16px;
+}
+
+.hitl-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--line);
+}
+
+.hint {
+  margin-right: auto;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.src {
+  padding: 11px 8px;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 1.65;
+  transition: background 0.2s;
+}
+
+.src.hit {
+  background: var(--fill);
+}
+
+.src b {
+  display: flex;
+  gap: 8px;
+  font-weight: 600;
+}
+
+.src b span {
+  font: 11px / 21px var(--mono);
+  color: var(--faint);
+}
+
+.src p {
+  margin: 2px 0 0 15px;
+  color: var(--muted);
+}
+
+button:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+  }
 }
 
 .trail {

@@ -21,14 +21,18 @@ interface DataModeContextValue {
 
 const DataModeContext = createContext<DataModeContextValue | null>(null);
 
+function readStoredMode(): DataMode | null {
+  const stored = window.localStorage.getItem(DATA_MODE_STORAGE_KEY);
+  return stored === "mock" || stored === "real" ? stored : null;
+}
+
 export function DataModeProvider({ children }: { children: ReactNode }) {
   const [mode, setModeState] = useState<DataMode>(defaultDataMode);
 
   useEffect(() => {
-    const stored = window.localStorage.getItem(DATA_MODE_STORAGE_KEY);
-    if (stored === "mock" || stored === "real") {
-      setModeState(stored);
-    }
+    const stored = readStoredMode();
+    if (!stored) return;
+    queueMicrotask(() => setModeState(stored));
   }, []);
 
   const value = useMemo<DataModeContextValue>(

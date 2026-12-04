@@ -23,8 +23,8 @@ export const metadata: Metadata = {
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
-    <html lang="zh-CN" className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}>
-      <body className="h-full min-h-0 overflow-hidden bg-white">
+    <html lang="zh-CN" className={`${geistSans.variable} ${geistMono.variable} h-full h-dvh antialiased`}>
+      <body className="h-full h-dvh min-h-0 overflow-hidden bg-white">
         <DataModeProvider>
           <ShellChromeProvider>
             <WorkbenchProvider>

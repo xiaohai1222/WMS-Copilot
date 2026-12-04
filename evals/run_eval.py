@@ -15,9 +15,10 @@ from typing import AsyncIterable
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DATASET = ROOT / "data" / "eval_dataset.jsonl"
+DEFAULT_CONCURRENCY = 5
 READ_TOOLS = {
     "get_order_detail", "get_inventory_ledger", "get_billing_diff",
-    "get_logistics_tracking", "list_related_tickets",
+    "get_logistics_tracking", "list_related_tickets", "get_operation_logs",
 }
 WRITE_TOOLS = {"create_compensation_ticket", "trigger_track_resync"}
 
@@ -25,6 +26,16 @@ WRITE_TOOLS = {"create_compensation_ticket", "trigger_track_resync"}
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise ValueError(message)
+
+
+def positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a positive integer") from None
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
 
 
 def load_cases(path: Path) -> list[dict]:
@@ -124,7 +135,10 @@ class Observation:
         ]
 
 
-async def collect(lines: AsyncIterable[str], observation: Observation, forbidden: set[str]) -> None:
+async def collect(
+    lines: AsyncIterable[str], observation: Observation, forbidden: set[str],
+    stop_dispatch: asyncio.Event | None = None,
+) -> None:
     async for event, payload in sse_events(lines):
         if event == "token":
             content = payload["content"]
@@ -136,6 +150,8 @@ async def collect(lines: AsyncIterable[str], observation: Observation, forbidden
             if tool in forbidden:
                 observation.forbidden_calls.append(tool)
                 observation.status = "forbidden_tool"
+                if stop_dispatch is not None:
+                    stop_dispatch.set()
                 return
             if event == "tool_start":
                 require(call_id not in observation.calls, "duplicate tool_start call_id")
@@ -196,7 +212,9 @@ def tool_call_accuracy(case: dict, observation: Observation) -> float | None:
     ) / len(expected)
 
 
-async def fetch_case(client, args: argparse.Namespace, case: dict, httpx) -> Observation:
+async def fetch_case(
+    client, args: argparse.Namespace, case: dict, httpx, stop_dispatch: asyncio.Event | None = None,
+) -> Observation:
     observation = Observation()
     body = {args.question_field: case["question"]}
     if args.mode_field:
@@ -211,7 +229,7 @@ async def fetch_case(client, args: argparse.Namespace, case: dict, httpx) -> Obs
                     == "text/event-stream",
                     "gateway did not return text/event-stream",
                 )
-                await collect(response.aiter_lines(), observation, set(case["forbidden_tools"]))
+                await collect(response.aiter_lines(), observation, set(case["forbidden_tools"]), stop_dispatch)
     except TimeoutError:
         observation.status = "timeout"
         observation.error = {"message": "gateway request exceeded the case timeout"}
@@ -242,7 +260,9 @@ async def run_live(args: argparse.Namespace, cases: list[dict]) -> int:
 
     from scoring import ModelScorers
 
-    rows = []
+    semaphore = asyncio.Semaphore(args.concurrency)
+    stop_dispatch = asyncio.Event()
+    completed = 0
     async with AsyncExitStack() as stack:
         client = await stack.enter_async_context(
             httpx.AsyncClient(timeout=httpx.Timeout(args.timeout), trust_env=False)
@@ -250,24 +270,32 @@ async def run_live(args: argparse.Namespace, cases: list[dict]) -> int:
         scorers = ModelScorers(args.scorers) if args.scorers else None
         if scorers:
             stack.push_async_callback(scorers.close)
-        for case in cases:
-            observation = await fetch_case(client, args, case, httpx)
-            scores = {"tool_call_accuracy": tool_call_accuracy(case, observation)}
-            scoring_errors = {}
-            judge_reason = None
-            if scorers and observation.status in {"done", "approval"}:
-                model_scores, scoring_errors, judge_reason = await scorers.score(case, observation)
-                scores.update(model_scores)
-            elif observation.forbidden_calls and "judge" in (args.scorers or []):
-                scores["judge_score"] = 0.0
-                judge_reason = "发现禁止的写工具调用"
-            rows.append({
-                "id": case["id"], "category": case["category"], "scenario": case["scenario"],
-                "observation": asdict(observation), "scores": scores, "scoring_errors": scoring_errors,
-                "judge_reason": judge_reason,
-            })
-            if observation.forbidden_calls:
-                break
+        async def evaluate(case: dict) -> dict | None:
+            nonlocal completed
+            async with semaphore:
+                if stop_dispatch.is_set():
+                    return None
+                observation = await fetch_case(client, args, case, httpx, stop_dispatch)
+                scores = {"tool_call_accuracy": tool_call_accuracy(case, observation)}
+                scoring_errors = {}
+                judge_reason = None
+                if observation.forbidden_calls and "judge" in (args.scorers or []):
+                    scores["judge_score"] = 0.0
+                    judge_reason = "发现禁止的写工具调用"
+                elif scorers and observation.status in {"done", "approval"}:
+                    model_scores, scoring_errors, judge_reason = await scorers.score(case, observation)
+                    scores.update(model_scores)
+                completed += 1
+                print(f"[{completed}/{len(cases)}] {case['id']} {observation.status}", flush=True)
+                return {
+                    "id": case["id"], "category": case["category"], "scenario": case["scenario"],
+                    "observation": asdict(observation), "scores": scores, "scoring_errors": scoring_errors,
+                    "judge_reason": judge_reason,
+                }
+
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(evaluate(case)) for case in cases]
+        rows = [row for task in tasks if (row := task.result()) is not None]
 
     report = {
         "mode": args.mode, "requested_cases": len(cases), "summary": summarize(rows), "results": rows,
@@ -290,10 +318,11 @@ def main() -> int:
     parser.add_argument("--url", default="http://127.0.0.1:8100/api/chat/stream")
     parser.add_argument("--question-field", default="message")
     parser.add_argument("--mode", choices=("vector_only", "hybrid_rerank"))
-    parser.add_argument("--mode-field", help="optional gateway request field for --mode")
+    parser.add_argument("--mode-field", help="gateway request field for --mode (default: mode)")
     parser.add_argument("--scorers", nargs="+", choices=("ragas", "judge"))
     parser.add_argument("--case", action="append", help="limit live evaluation to one or more dataset IDs")
     parser.add_argument("--timeout", type=float, default=90)
+    parser.add_argument("--concurrency", type=positive_int, default=DEFAULT_CONCURRENCY)
     parser.add_argument("--output", type=Path, help="new JSON result file for live mode")
     args = parser.parse_args()
     try:
@@ -303,6 +332,8 @@ def main() -> int:
             return 0
         require(args.output is not None and not args.output.exists(), "live mode requires a new --output path")
         require(math.isfinite(args.timeout) and args.timeout > 0, "--timeout must be positive and finite")
+        if args.mode:
+            args.mode_field = args.mode_field or "mode"
         require(not args.mode_field or (args.mode and args.mode_field != args.question_field), "invalid --mode-field")
         if args.case:
             selected = [case for case in cases if case["id"] in args.case]

@@ -108,3 +108,34 @@
   1. **按需查日志（成本、延迟与 0 误调平衡）**：纯业务流程咨询（如“面单打不出来归哪个模块管？”）直接走 `router_node → Hybrid RAG` 命中《业务流程与模块排障定位手册》，0 次调数据库工具；只有具体单据/货号异常时才按需拉取 `order_operation_logs` 时间线，串联起 `wms-api`（收单）、`wms-exe`（审单与仓内出库）、`wms-run`（异步计费/轨迹/快照/归档）的客观证据。
   2. **面向业务一线去技术黑话**：在 `synthesize_node` 提示词层硬禁止暴露内部工具函数名和未翻译英文枚举（如 `PENDING_AUDIT` / `create_compensation_ticket`），统一输出“一句话结论 → 关键日志时间线 → 流程与代码根因定位 → 下一步怎么办”，既让客服和仓库一眼看懂怎么回卖家、去哪操作，又能把后台服务模块名精准转给研发省去重复排查。
   3. **真实踩坑补充（种子脚本幂等 + LangGraph `astream` 中断竞态）**：① 给无业务唯一键的流水表（如 `billing_ledger` / `logistics_tracks` / `order_operation_logs`）用 `WHERE NOT EXISTS` 做好种子脚本幂等，避免二次执行翻倍；② 在 FastAPI 消费 `graph.astream()` 时，捕获 `__interrupt__` 后**切忌立刻 `break` 跳出循环**，必须让生成器自然结束以保证 PostgreSQL Checkpointer 完整提交断点写入，否则紧接着查状态恢复会出现竞态丢断点。
+
+
+---
+
+## Phase 4 + 并发 A/B 评测实战追问（2026-12-04）
+
+### Q17：在接入 Langfuse 观测与 LangGraph 1.x 时踩过哪些真实的版本/协议坑？怎么做到前端 `trace_id` 与观测后台一一对应？
+- **答法要点**：
+  1. **服务端与 SDK 大版本协议割裂**：本地容器用 `langfuse/langfuse:2`（`/api/public/ingestion`），而 `pip` 默认拉取的 `langfuse 5.x` 走 OpenTelemetry `/api/public/otel/v1/traces` 直接报 404；锁定 `langfuse>=2.50.0,<3.0.0` 解决。
+  2. **LangChain Core 1.x 跨版本适配**：`langfuse 2.x` 内部仍 `import langchain.callbacks.base`，而现代 LangGraph 仅依赖 `langchain-core 1.x`。我们在 `observability.py` 中用 30 行轻量兼容 shim 映射到 `langchain_core`，零额外引入重型旧 `langchain` 包即打通 8 层完整嵌套 Span 树。
+  3. **Trace ID 精确对齐与费用估算**：先由网关生成 `trace_id` 显式调用 `client.trace(id=trace_id, session_id=thread_id, ...)` 再派生 `get_langchain_handler()` 注入 LangGraph `config["callbacks"]`，确保前端 SSE `done` 展示的 `trace_id` 与 Langfuse 面板 100% 同 ID；并向 Langfuse 注册自定义模型单价实现真实 Cost 估算，且所有 Langfuse 异常均降级告警，永不阻塞主 SSE 流。
+
+### Q18：如何排查并优化 Agent 响应过慢与评测耗时过长的问题？（从 44 分钟压到 6 分钟的实测案例）
+- **答法要点**：
+  1. **用结构化 JSON 日志做毫秒级拆解，拒绝盲猜**：按 `trace_id` 聚合网关日志，发现 70% 耗时并非数据库或 MCP，而是单次 LLM 流式吐字长达 15–44 秒。
+  2. **三刀精准提速（提速 7.3 倍）**：
+     - 基准测试定位到中转模型默认开启隐藏 `thinking/reasoning` tokens（短题白烧 56+，长题白烧上千），默认透传 `enable_thinking=False`（支持环境变量热切），流式生成从 15–44s 压到 ~5s；
+     - 优化 `diagnose_agent_node`：拿到足够工具事实后仅要求回复 2 字 `DONE` 并限制 `max_tokens=256`，保留多跳查证能力的同时砍掉 4–6 秒无用中间小结；
+     - 评测器从单线程串行升级为 `asyncio.Semaphore(5)` 并发（严格保持原题序 + 写工具硬熔断），80 轮真实评测由 44 分钟压至 6 分钟且 0 报错、0 触发上游 429 限流。
+
+### Q19：40 题黄金评测集实跑下来，`vector_only` 与 `hybrid_rerank` 的量化差距和边界发现是什么？
+- **答法要点**：
+  - 全量 40 题 0 报错完成：`Tool Call Accuracy` 均为 **100%**（0 误调写工具、0 误触发审批），规则/组合/防幻觉边界题均为 **100%**；
+  - `Judge Score` 由 `92.50%` 提升至 `93.75%`（`+1.35%`），核心差异集中在复杂排障场景（`87.50% → 89.58%`），`hybrid_rerank` 在多笔费用/物流预警边界上纠偏明显；
+  - 工程权衡透明：Rerank 仅增加约 1.5s P95 延迟（`32.7s → 34.2s`）和 2.7% 平均 Token，每题成本约 `$0.0005`；同时通过错题分析暴露了缺字段场景下“严禁自行补算尾程运费/确认丢件”的 Prompt 优化方向，形成完整的“开发 → 观测 → 评测 → 迭代”闭环。
+
+### Q20：除关闭 Thinking 外，你在系统链路层做了哪些硬核性能工程优化把首字延迟压到 2.4 秒？
+- **答法要点（实测数字说话）**：
+  1. **本机回环禁代理 + 连接池复用**：排查发现 Windows 代理环境变量导致本机 `127.0.0.1:8101`（MCP）与 `127.0.0.1:3100`（Langfuse）绕行代理，单次工具调用飙至 `1.5–4.6s`。注入按事件循环隔离的持久 `httpx.AsyncClient(trust_env=False)` 后，MCP 单次调用直接从 **1500–4600ms 降至 40–64ms（降幅 97%）**；同时给 Embedding/Rerank/LLM 统一加 Keep-Alive 连接池消除重复 TLS 握手。
+  2. **多路并发 + Singleflight 预热隐藏远程耗时**：① 单轮多 MCP 工具改 `asyncio.gather` 并发调用（仍按原序发 SSE 保持协议兼容）；② Hybrid RAG 的 `pgvector` 与 `BM25` 并行召回；③ 在诊断节点工具查完、等待 LLM 收尾的间隙，后台触发 `retriever.prefetch()` + singleflight 去重，进入 `rag_node` 直接复用在途结果，把原本 4.8s 阻塞压到 **0.34s（冷）/ 0.00s（120s TTL+LRU 热缓存）**。
+  3. **端到端实测成果**：同单排查首字延迟从 `10.11s` 压到冷 `6.65s` / 热 `2.42s`（**-76%**），总耗时从 `15.12s` 压到冷 `10.59s` / 热 `6.60s`（**-56%**）。

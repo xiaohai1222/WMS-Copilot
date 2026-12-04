@@ -1,6 +1,15 @@
 "use client";
 
-import { Children, isValidElement, useRef, useState, type ReactNode } from "react";
+import {
+  Children,
+  createContext,
+  isValidElement,
+  useContext,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import type { Components } from "react-markdown";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -8,6 +17,55 @@ import { Copy } from "lucide-react";
 
 const TOKEN =
   /((?:CB|TK|YT|YW|4PX)\d{6,}[A-Z0-9]*|SKU-WH-\d+|PENDING_AUDIT|PENDING_DISPATCH|PENDING_SHIP|SHIPPING|COMPLETED|BILLING_ADJUST|LOGISTICS_CLAIM|INVENTORY_REPAIR|SKU_MAPPING_FIX|DELAYED|DELIVERED|UNMAPPED|APPROVED)/g;
+
+type ColKind = "label" | "numeric" | "diff" | "reason";
+
+type TableMeta = {
+  resetRow: () => void;
+  nextCol: () => number;
+  setKind: (index: number, kind: ColKind) => void;
+  getKind: (index: number) => ColKind | undefined;
+  clearKinds: () => void;
+};
+
+const TableMetaContext = createContext<TableMeta | null>(null);
+
+function classifyHeader(text: string, index: number): ColKind {
+  if (/原因|说明|备注/.test(text)) return "reason";
+  if (/差异/.test(text)) return "diff";
+  if (/应扣|实扣|金额|数量/.test(text)) return "numeric";
+  if (index === 0 || /费用|项目|名称|科目/.test(text)) return "label";
+  return "label";
+}
+
+function kindClass(kind: ColKind, forHeader = false): string | undefined {
+  if (kind === "numeric") return "n";
+  if (kind === "diff") return forHeader ? "n diff" : "diff";
+  if (kind === "reason") return "why";
+  return undefined;
+}
+
+function TableMetaProvider({ children }: { children: ReactNode }) {
+  const kindsRef = useRef<ColKind[]>([]);
+  const colRef = useRef(0);
+  const api = useMemo<TableMeta>(
+    () => ({
+      resetRow: () => {
+        colRef.current = 0;
+      },
+      nextCol: () => colRef.current++,
+      setKind: (index, kind) => {
+        kindsRef.current[index] = kind;
+      },
+      getKind: (index) => kindsRef.current[index],
+      clearKinds: () => {
+        kindsRef.current = [];
+      },
+    }),
+    [],
+  );
+  return <TableMetaContext.Provider value={api}>{children}</TableMetaContext.Provider>;
+}
 
 function decorate(text: string): ReactNode[] {
   const nodes: ReactNode[] = [];
@@ -33,6 +91,20 @@ function plainText(node: ReactNode): string {
   if (Array.isArray(node)) return node.map(plainText).join("");
   if (isValidElement<{ children?: ReactNode }>(node)) return plainText(node.props.children);
   return "";
+}
+
+function isHitlWaitHint(text: string): boolean {
+  return (
+    text.includes("该操作涉及资金或业务单据写入") || text.includes("系统已自动暂停等待确认")
+  );
+}
+
+function HitlWaitHint({ children }: { children: ReactNode }) {
+  return (
+    <aside className="hitl-wait" role="status" aria-label="审批等待提示">
+      {children}
+    </aside>
+  );
 }
 
 function QuoteBlock({ children }: { children: ReactNode }) {
@@ -66,6 +138,58 @@ function QuoteBlock({ children }: { children: ReactNode }) {
   );
 }
 
+function MarkdownTable({ children }: { children?: ReactNode }) {
+  return (
+    <TableMetaProvider>
+      <div className="table-wrap">
+        <table>{children}</table>
+      </div>
+    </TableMetaProvider>
+  );
+}
+
+function MarkdownThead({ children }: { children?: ReactNode }) {
+  const meta = useContext(TableMetaContext);
+  meta?.clearKinds();
+  return <thead>{children}</thead>;
+}
+
+function MarkdownTr({ children }: { children?: ReactNode }) {
+  const meta = useContext(TableMetaContext);
+  meta?.resetRow();
+  return <tr>{children}</tr>;
+}
+
+function MarkdownTh({ children }: { children?: ReactNode }) {
+  const meta = useContext(TableMetaContext);
+  const text = plainText(children).trim();
+  const index = meta?.nextCol() ?? 0;
+  const kind = classifyHeader(text, index);
+  meta?.setKind(index, kind);
+  return <th className={kindClass(kind, true)}>{renderInline(children)}</th>;
+}
+
+function MarkdownTd({ children }: { children?: ReactNode }) {
+  const meta = useContext(TableMetaContext);
+  const text = plainText(children).trim();
+  const index = meta?.nextCol() ?? 0;
+  const kind = meta?.getKind(index) ?? (index === 0 ? "label" : "reason");
+  const tone =
+    kind === "diff"
+      ? text.includes("多扣")
+        ? "over"
+        : text.includes("漏扣")
+          ? "under"
+          : /^0(?:\.0+)?$/.test(text)
+            ? "zero"
+            : ""
+      : kind === "numeric" && /^0(?:\.0+)?$/.test(text)
+        ? "zero"
+        : "";
+  const className = [kindClass(kind), tone].filter(Boolean).join(" ") || undefined;
+  return <td className={className}>{renderInline(children)}</td>;
+}
+
 export function MarkdownMessage({
   content,
   activeCite,
@@ -86,10 +210,18 @@ export function MarkdownMessage({
     h3: ({ children }) => <h3>{renderInline(children)}</h3>,
     p: ({ children }) => <p>{renderInline(children)}</p>,
     ul: ({ children }) => <ul>{children}</ul>,
-    ol: ({ children }) => <ol>{children}</ol>,
+    ol: ({ children }) => {
+      const text = plainText(children);
+      const asSteps = /运营操作|人工审批|客服话术|下一步/.test(text);
+      return <ol className={asSteps ? "steps" : undefined}>{children}</ol>;
+    },
     li: ({ children }) => <li>{renderInline(children)}</li>,
     strong: ({ children }) => <strong>{renderInline(children)}</strong>,
     blockquote: ({ children }) => {
+      const text = plainText(children);
+      if (isHitlWaitHint(text)) {
+        return <HitlWaitHint>{children}</HitlWaitHint>;
+      }
       const first = blockquoteCount++ === 0;
       if (first) {
         return (
@@ -104,26 +236,11 @@ export function MarkdownMessage({
       return <QuoteBlock>{children}</QuoteBlock>;
     },
     hr: () => <hr />,
-    table: ({ children }) => (
-      <div className="table-wrap">
-        <table>{children}</table>
-      </div>
-    ),
-    th: ({ children }) => {
-      const text = plainText(children).trim();
-      const numeric = /应扣|实扣|差异|金额|数量/.test(text);
-      return <th className={numeric ? "n" : undefined}>{renderInline(children)}</th>;
-    },
-    td: ({ children }) => {
-      const text = plainText(children).trim();
-      const numeric = /^[¥￥+\-−]?\d/.test(text) || /[+\-−]\d/.test(text);
-      const tone = text.includes("多扣") ? "over" : text.includes("漏扣") ? "under" : numeric && /^0(?:\.0+)?$/.test(text) ? "zero" : "";
-      return (
-        <td className={[numeric ? "n" : "", tone].filter(Boolean).join(" ") || undefined}>
-          {renderInline(children)}
-        </td>
-      );
-    },
+    table: ({ children }) => <MarkdownTable>{children}</MarkdownTable>,
+    thead: ({ children }) => <MarkdownThead>{children}</MarkdownThead>,
+    tr: ({ children }) => <MarkdownTr>{children}</MarkdownTr>,
+    th: ({ children }) => <MarkdownTh>{children}</MarkdownTh>,
+    td: ({ children }) => <MarkdownTd>{children}</MarkdownTd>,
     code: ({ className, children }) =>
       className ? <code className={className}>{children}</code> : <code>{children}</code>,
     a: ({ href, children }) => {
@@ -144,7 +261,7 @@ export function MarkdownMessage({
         );
       }
       return (
-        <a href={href} className="text-accent underline decoration-line-strong underline-offset-[3px]" target="_blank" rel="noreferrer">
+        <a href={href} className="link" target="_blank" rel="noreferrer">
           {children}
         </a>
       );

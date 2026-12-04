@@ -17,7 +17,7 @@
    - **严格目录锁**：不同角色严禁修改彼此负责的目录（见 `routing.json` 的 `scope` 约束）。
 4. **派活、收口与交接**：
    - 路由到 **外部 CLI Worker**（如 `codex` / `claude` / `cursor`）时，通过 `python .agent-hub/bin/hub.py dispatch --role <role> --host <host> --prompt-file <file>` 调用，结果与日志自动落盘到 `.agent-hub/runs/` 并返回结构化 JSON。
-   - 路由到 **`self`（总控自身）** 时，由总控亲自执行或使用总控内置子 Agent 完成。
+   - **路由到 `self`（总控自身）** 时：**与用户对话的主会话仅担任“纯指挥官”（负责拆解派单、监控进度、核查目录锁、验收与回写大纲），严禁在主力对话中直接下场写业务代码**；必须启动独立内置子 Agent（如 `invoke_subagent`）下场执行编码与测试，保持主力上下文干净专注。
    - 全部完成后，由总控统一验收、按需更新 `docs/02_AI执行大纲与阶段任务清单.md`，并用极简大白话向用户做唯一总汇报。
 
 ---

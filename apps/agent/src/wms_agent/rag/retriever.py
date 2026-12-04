@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import re
+from collections import OrderedDict
+from time import monotonic
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -13,6 +17,22 @@ from wms_agent.rag.chunker import tokenize_for_bm25
 from wms_agent.rag.clients import EmbeddingClient, RerankClient, embedding_client, rerank_client
 
 RetrievalMode = Literal["vector_only", "hybrid", "hybrid_rerank"]
+_CacheKey = tuple[Any, ...]
+
+
+def _normalize_query(query: str) -> str:
+    """规范化检索串用于缓存键（折叠连续空白并小写，提升高频规则命中率）。"""
+    return re.sub(r"\s+", " ", query.strip()).lower()
+
+
+def _consume_task_exception(task: asyncio.Task[Any]) -> None:
+    """吸收后台预热任务的取消/异常，避免事件循环报未检索异常警告。"""
+    if task.cancelled():
+        return
+    try:
+        task.exception()
+    except Exception:
+        pass
 
 
 class CitationChunk(BaseModel):
@@ -46,16 +66,128 @@ class HybridRetriever:
         self,
         embedder: EmbeddingClient | None = None,
         reranker: RerankClient | None = None,
+        cache_ttl_seconds: float | None = None,
+        cache_max_size: int | None = None,
     ) -> None:
         self._embedder = embedder or embedding_client
         self._reranker = reranker or rerank_client
         self._bm25_cache_rows: list[dict[str, Any]] | None = None
         self._bm25_index: BM25Okapi | None = None
+        self._cache_ttl_seconds = (
+            settings.rag_cache_ttl_seconds
+            if cache_ttl_seconds is None
+            else float(cache_ttl_seconds)
+        )
+        self._cache_max_size = (
+            settings.rag_cache_max_size
+            if cache_max_size is None
+            else int(cache_max_size)
+        )
+        self._search_cache: OrderedDict[_CacheKey, tuple[float, list[CitationChunk]]] = (
+            OrderedDict()
+        )
+        self._inflight: dict[
+            _CacheKey, tuple[asyncio.AbstractEventLoop, asyncio.Task[list[CitationChunk]]]
+        ] = {}
+        self.cache_hits: int = 0
+        self.cache_misses: int = 0
+
+    def clear_cache(self) -> None:
+        """清空检索结果 TTL 内存缓存并取消未完成的后台预热任务（供测试隔离或热清理）。"""
+        self._search_cache.clear()
+        self.cache_hits = 0
+        self.cache_misses = 0
+        for _key, (_loop, task) in list(self._inflight.items()):
+            if not task.done():
+                task.cancel()
+        self._inflight.clear()
 
     def invalidate_cache(self) -> None:
-        """知识库重新入库后清理内存 BM25 索引缓存。"""
+        """知识库重新入库后清理内存 BM25 索引缓存与检索结果 TTL 缓存。"""
         self._bm25_cache_rows = None
         self._bm25_index = None
+        self.clear_cache()
+
+    def cancel_inflight(self, cache_key: _CacheKey | None) -> None:
+        """温和取消指定缓存键对应的未完成预热任务。"""
+        if cache_key is None:
+            return
+        entry = self._inflight.pop(cache_key, None)
+        if entry is not None:
+            _loop, task = entry
+            if not task.done():
+                task.cancel()
+
+    async def aclose(self) -> None:
+        """关闭前取消并等待当前事件循环下的全部在途预热任务退出。"""
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+
+        to_wait: list[asyncio.Task[list[CitationChunk]]] = []
+        for _key, (loop, task) in list(self._inflight.items()):
+            if not task.done():
+                task.cancel()
+                if current_loop is not None and loop is current_loop:
+                    to_wait.append(task)
+        self._inflight.clear()
+        if to_wait:
+            await asyncio.gather(*to_wait, return_exceptions=True)
+
+    def _make_cache_key(
+        self,
+        *,
+        query: str,
+        mode: RetrievalMode,
+        top_n: int,
+        category: str | None,
+        vector_top_k: int,
+        bm25_top_k: int,
+        rrf_k: int,
+        deduplicate_parent: bool,
+    ) -> _CacheKey:
+        cat_clean = category.strip().lower() if category and category.strip() else ""
+        return (
+            mode,
+            top_n,
+            _normalize_query(query),
+            cat_clean,
+            vector_top_k,
+            bm25_top_k,
+            rrf_k,
+            deduplicate_parent,
+        )
+
+    def _get_cached(self, key: _CacheKey) -> list[CitationChunk] | None:
+        if self._cache_ttl_seconds <= 0 or self._cache_max_size <= 0:
+            return None
+        entry = self._search_cache.get(key)
+        if entry is None:
+            return None
+        expires_at, chunks = entry
+        if monotonic() >= expires_at:
+            self._search_cache.pop(key, None)
+            return None
+        self._search_cache.move_to_end(key)
+        return [c.model_copy() for c in chunks]
+
+    def _set_cached(self, key: _CacheKey, chunks: list[CitationChunk]) -> None:
+        if self._cache_ttl_seconds <= 0 or self._cache_max_size <= 0:
+            return
+        now = monotonic()
+        # 优先清理已过期条目
+        expired = [k for k, (exp, _) in self._search_cache.items() if now >= exp]
+        for k in expired:
+            self._search_cache.pop(k, None)
+
+        self._search_cache[key] = (
+            now + self._cache_ttl_seconds,
+            [c.model_copy() for c in chunks],
+        )
+        self._search_cache.move_to_end(key)
+        while len(self._search_cache) > self._cache_max_size:
+            self._search_cache.popitem(last=False)
 
     async def _ensure_bm25_index(self) -> tuple[list[dict[str, Any]], BM25Okapi | None]:
         """懒加载 kb_chunks 的预分词文本并构建内存 BM25 索引。"""
@@ -174,7 +306,7 @@ class HybridRetriever:
         rrf_k: int | None = None,
         deduplicate_parent: bool = True,
     ) -> list[CitationChunk]:
-        """执行知识库检索，返回按相关性排序且附带原文高亮定位信息的 CitationChunk 列表。"""
+        """执行知识库检索（支持 TTL 内存缓存、在途请求合并与双路并行召回）。"""
         cleaned_query = query.strip()
         if not cleaned_query:
             return []
@@ -184,13 +316,168 @@ class HybridRetriever:
         b_top_k = bm25_top_k or settings.rag_bm25_top_k
         k_const = rrf_k or settings.rag_rrf_k
 
-        # 1. Baseline 对照组：纯向量检索
-        vec_hits = await self._search_vector(
+        cache_key = self._make_cache_key(
             query=cleaned_query,
-            top_k=max(v_top_k, final_top_n * 2),
+            mode=mode,
+            top_n=final_top_n,
             category=category,
+            vector_top_k=v_top_k,
+            bm25_top_k=b_top_k,
+            rrf_k=k_const,
+            deduplicate_parent=deduplicate_parent,
         )
+
+        # 1. 命中 TTL 内存缓存直接返回，避免重复调用 Embedding / Rerank API
+        cached = self._get_cached(cache_key)
+        if cached is not None:
+            self.cache_hits += 1
+            return cached
+
+        # 2. 若存在同键在途检索/预热任务（singleflight），直接复用其结果
+        current_loop = asyncio.get_running_loop()
+        inflight = self._inflight.get(cache_key)
+        if inflight is not None:
+            task_loop, task = inflight
+            if task_loop is current_loop and not task.cancelled():
+                result = await asyncio.shield(task)
+                self.cache_hits += 1
+                return [c.model_copy() for c in result]
+
+        self.cache_misses += 1
+        task = self._start_inflight_task(
+            cache_key=cache_key,
+            cleaned_query=cleaned_query,
+            mode=mode,
+            final_top_n=final_top_n,
+            category=category,
+            v_top_k=v_top_k,
+            b_top_k=b_top_k,
+            k_const=k_const,
+            deduplicate_parent=deduplicate_parent,
+        )
+        result = await asyncio.shield(task)
+        return [c.model_copy() for c in result]
+
+    def prefetch(
+        self,
+        query: str,
+        mode: RetrievalMode = "hybrid_rerank",
+        top_n: int | None = None,
+        category: str | None = None,
+        vector_top_k: int | None = None,
+        bm25_top_k: int | None = None,
+        rrf_k: int | None = None,
+        deduplicate_parent: bool = True,
+    ) -> _CacheKey | None:
+        """在后台非阻塞预热检索任务，供紧随其后的 rag_node 复用结果。"""
+        cleaned_query = query.strip()
+        if not cleaned_query:
+            return None
+
+        final_top_n = top_n or settings.rag_rerank_top_n
+        v_top_k = vector_top_k or settings.rag_vector_top_k
+        b_top_k = bm25_top_k or settings.rag_bm25_top_k
+        k_const = rrf_k or settings.rag_rrf_k
+
+        cache_key = self._make_cache_key(
+            query=cleaned_query,
+            mode=mode,
+            top_n=final_top_n,
+            category=category,
+            vector_top_k=v_top_k,
+            bm25_top_k=b_top_k,
+            rrf_k=k_const,
+            deduplicate_parent=deduplicate_parent,
+        )
+
+        if self._get_cached(cache_key) is not None:
+            return cache_key
+
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+
+        inflight = self._inflight.get(cache_key)
+        if inflight is not None:
+            task_loop, task = inflight
+            if task_loop is current_loop and not task.cancelled():
+                return cache_key
+
+        self._start_inflight_task(
+            cache_key=cache_key,
+            cleaned_query=cleaned_query,
+            mode=mode,
+            final_top_n=final_top_n,
+            category=category,
+            v_top_k=v_top_k,
+            b_top_k=b_top_k,
+            k_const=k_const,
+            deduplicate_parent=deduplicate_parent,
+        )
+        return cache_key
+
+    def _start_inflight_task(
+        self,
+        *,
+        cache_key: _CacheKey,
+        cleaned_query: str,
+        mode: RetrievalMode,
+        final_top_n: int,
+        category: str | None,
+        v_top_k: int,
+        b_top_k: int,
+        k_const: int,
+        deduplicate_parent: bool,
+    ) -> asyncio.Task[list[CitationChunk]]:
+        current_loop = asyncio.get_running_loop()
+
+        async def _runner() -> list[CitationChunk]:
+            try:
+                chunks = await self._search_uncached(
+                    cleaned_query=cleaned_query,
+                    mode=mode,
+                    final_top_n=final_top_n,
+                    category=category,
+                    v_top_k=v_top_k,
+                    b_top_k=b_top_k,
+                    k_const=k_const,
+                    deduplicate_parent=deduplicate_parent,
+                )
+                self._set_cached(cache_key, chunks)
+                return chunks
+            finally:
+                existing = self._inflight.get(cache_key)
+                if existing is not None and existing[1] is task:
+                    self._inflight.pop(cache_key, None)
+
+        task: asyncio.Task[list[CitationChunk]] = current_loop.create_task(_runner())
+        task.add_done_callback(_consume_task_exception)
+        self._inflight[cache_key] = (current_loop, task)
+        return task
+
+    async def _search_uncached(
+        self,
+        *,
+        cleaned_query: str,
+        mode: RetrievalMode,
+        final_top_n: int,
+        category: str | None,
+        v_top_k: int,
+        b_top_k: int,
+        k_const: int,
+        deduplicate_parent: bool,
+    ) -> list[CitationChunk]:
+        """执行无缓存的底层检索流程（hybrid 模式下 pgvector 与 BM25 并行召回）。"""
+        vec_limit = max(v_top_k, final_top_n * 2)
+
+        # 1. Baseline 对照组：纯向量检索
         if mode == "vector_only":
+            vec_hits = await self._search_vector(
+                query=cleaned_query,
+                top_k=vec_limit,
+                category=category,
+            )
             ordered_candidates = [
                 {
                     **row,
@@ -211,11 +498,18 @@ class HybridRetriever:
                 deduplicate_parent=deduplicate_parent,
             )
 
-        # 2. 混合检索：pgvector + BM25 -> RRF 倒数排名融合
-        bm25_hits = await self._search_bm25(
-            query=cleaned_query,
-            top_k=b_top_k,
-            category=category,
+        # 2. 混合检索：pgvector + BM25 并行召回 -> RRF 倒数排名融合
+        vec_hits, bm25_hits = await asyncio.gather(
+            self._search_vector(
+                query=cleaned_query,
+                top_k=vec_limit,
+                category=category,
+            ),
+            self._search_bm25(
+                query=cleaned_query,
+                top_k=b_top_k,
+                category=category,
+            ),
         )
 
         merged: dict[str, dict[str, Any]] = {}

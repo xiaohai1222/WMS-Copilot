@@ -26,11 +26,12 @@
       "version_args": [
         "--version"
       ],
+      "stdin_prompt": true,
       "dispatch_cmd": [
         "codex",
         "exec",
-        "--full-auto",
-        "{prompt}"
+        "--approve-for-me",
+        "-"
       ],
       "capabilities": [
         "backend",
@@ -72,6 +73,8 @@
       "dispatch_cmd": [
         "{bin}",
         "-p",
+        "--trust",
+        "--force",
         "{prompt}"
       ],
       "gui_fallback_commands": [

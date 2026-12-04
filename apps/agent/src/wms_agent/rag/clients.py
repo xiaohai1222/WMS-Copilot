@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from typing import Any, Sequence
@@ -21,7 +22,48 @@ class RerankItem:
     score: float
 
 
-class EmbeddingClient:
+class _PooledHttpMixin:
+    """按事件循环隔离的持久 HTTP Keep-Alive 连接池混入类（避免每次请求重建 TLS 连接）。"""
+
+    timeout: float
+
+    def _init_http_pool(self) -> None:
+        self._http_client: httpx.AsyncClient | None = None
+        self._http_client_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if (
+            self._http_client is None
+            or self._http_client.is_closed
+            or self._http_client_loop is not loop
+        ):
+            self._http_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(self.timeout, connect=10.0),
+                limits=httpx.Limits(
+                    max_connections=24,
+                    max_keepalive_connections=12,
+                    keepalive_expiry=60.0,
+                ),
+            )
+            self._http_client_loop = loop
+        return self._http_client
+
+    async def aclose(self) -> None:
+        """优雅关闭当前事件循环下复用的长连接池。"""
+        client = self._http_client
+        loop = self._http_client_loop
+        self._http_client = None
+        self._http_client_loop = None
+        if client is not None and not client.is_closed:
+            try:
+                if loop is asyncio.get_running_loop():
+                    await client.aclose()
+            except Exception:
+                pass
+
+
+class EmbeddingClient(_PooledHttpMixin):
     """OpenAI 兼容 Embedding API 客户端（适配阿里云百炼/千问 text-embedding-v4 + 1024 维）。"""
 
     def __init__(
@@ -39,6 +81,7 @@ class EmbeddingClient:
         self.dimensions = dimensions or settings.embedding_dim
         self.batch_size = max(1, batch_size or settings.embedding_batch_size)
         self.timeout = timeout or settings.http_timeout_seconds
+        self._init_http_pool()
 
     async def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:
         """批量生成文本向量，自动分批规避单次请求条数限制，并校验输出维度。"""
@@ -54,34 +97,34 @@ class EmbeddingClient:
         }
 
         all_vectors: list[list[float]] = []
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            for start in range(0, len(texts), self.batch_size):
-                batch = list(texts[start : start + self.batch_size])
-                payload: dict[str, Any] = {
-                    "model": self.model,
-                    "input": batch,
-                    "dimensions": self.dimensions,
-                }
-                resp = await client.post(url, headers=headers, json=payload)
-                if resp.status_code >= 400:
+        client = self._get_http_client()
+        for start in range(0, len(texts), self.batch_size):
+            batch = list(texts[start : start + self.batch_size])
+            payload: dict[str, Any] = {
+                "model": self.model,
+                "input": batch,
+                "dimensions": self.dimensions,
+            }
+            resp = await client.post(url, headers=headers, json=payload)
+            if resp.status_code >= 400:
+                raise RuntimeError(
+                    f"Embedding API 请求失败 (HTTP {resp.status_code}): {resp.text[:400]}"
+                )
+            body = resp.json()
+            data = body.get("data", [])
+            # 按 index 排序确保与输入顺序严格一致
+            data_sorted = sorted(data, key=lambda item: int(item.get("index", 0)))
+            if len(data_sorted) != len(batch):
+                raise RuntimeError(
+                    f"Embedding 返回条数不匹配: 期望 {len(batch)}，实际 {len(data_sorted)}"
+                )
+            for item in data_sorted:
+                vec = [float(x) for x in item["embedding"]]
+                if len(vec) != self.dimensions:
                     raise RuntimeError(
-                        f"Embedding API 请求失败 (HTTP {resp.status_code}): {resp.text[:400]}"
+                        f"Embedding 维度不匹配: 期望 {self.dimensions}，实际 {len(vec)}"
                     )
-                body = resp.json()
-                data = body.get("data", [])
-                # 按 index 排序确保与输入顺序严格一致
-                data_sorted = sorted(data, key=lambda item: int(item.get("index", 0)))
-                if len(data_sorted) != len(batch):
-                    raise RuntimeError(
-                        f"Embedding 返回条数不匹配: 期望 {len(batch)}，实际 {len(data_sorted)}"
-                    )
-                for item in data_sorted:
-                    vec = [float(x) for x in item["embedding"]]
-                    if len(vec) != self.dimensions:
-                        raise RuntimeError(
-                            f"Embedding 维度不匹配: 期望 {self.dimensions}，实际 {len(vec)}"
-                        )
-                    all_vectors.append(vec)
+                all_vectors.append(vec)
 
         return all_vectors
 
@@ -91,7 +134,7 @@ class EmbeddingClient:
         return vectors[0]
 
 
-class RerankClient:
+class RerankClient(_PooledHttpMixin):
     """Rerank 重排客户端（适配 https://maas.qianwenaiapi.com/compatible-api/v1/reranks + qwen3.7-text-rerank）。"""
 
     def __init__(
@@ -107,6 +150,7 @@ class RerankClient:
         self.api_key = api_key if api_key is not None else settings.rerank_api_key
         self.model = model or settings.rerank_model
         self.timeout = timeout or settings.http_timeout_seconds
+        self._init_http_pool()
 
     async def rerank(
         self,
@@ -141,8 +185,8 @@ class RerankClient:
         }
 
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                resp = await client.post(self.base_url, headers=headers, json=payload)
+            client = self._get_http_client()
+            resp = await client.post(self.base_url, headers=headers, json=payload)
             if resp.status_code >= 400:
                 logger.warning(
                     "Rerank API 返回 HTTP %s，降级回 RRF 排序: %s",

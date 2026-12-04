@@ -1,14 +1,11 @@
 "use client";
 
-import { useState } from "react";
 import { ChevronRight } from "lucide-react";
 import { ExecutionTimeline } from "@/components/chat/execution-timeline";
 import { ToolCallCard } from "@/components/chat/tool-call-card";
-import { cn } from "@/lib/utils";
 import type { AssistantMessage } from "@/lib/types";
 
 export function ActivityCapsule({ message }: { message: AssistantMessage }) {
-  const [open, setOpen] = useState(false);
   const toolCount = message.tools.length;
   const stepCount = message.timeline.length;
   if (toolCount === 0 && stepCount === 0) return null;
@@ -24,24 +21,17 @@ export function ActivityCapsule({ message }: { message: AssistantMessage }) {
     : `已完成 ${count} 项系统排查${duration > 0 ? ` · ${duration}ms` : ""}`;
 
   return (
-    <div className="mb-3.5">
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={() => setOpen((value) => !value)}
-        className="think-summary"
-      >
+    <details className="think">
+      <summary>
         {label}
-        <ChevronRight className={cn("size-2.5 transition", open && "rotate-90")} />
-      </button>
-      {open ? (
-        <div className="space-y-2">
-          <ExecutionTimeline steps={message.timeline} bare />
-          {message.tools.map((tool) => (
-            <ToolCallCard key={tool.callId} tool={tool} />
-          ))}
-        </div>
-      ) : null}
-    </div>
+        <ChevronRight className="chev size-2.5" aria-hidden />
+      </summary>
+      <div className="space-y-2">
+        <ExecutionTimeline steps={message.timeline} bare />
+        {message.tools.map((tool) => (
+          <ToolCallCard key={tool.callId} tool={tool} />
+        ))}
+      </div>
+    </details>
   );
 }

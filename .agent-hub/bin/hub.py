@@ -20,6 +20,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,8 @@ ROUTING_PATH = HUB_DIR / "routing.json"
 LOCAL_OVERRIDE_PATH = HUB_DIR / "local.override.json"
 HANDOFF_PATH = HUB_DIR / "HANDOFF.md"
 RUNS_DIR = HUB_DIR / "runs"
+LIVE_LOG_PATH = RUNS_DIR / "live.log"
+ACTIVE_RUN_PATH = RUNS_DIR / "active_run.json"
 
 
 def _load_json(path: Path, default: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -283,8 +286,23 @@ def execute_dispatch(
 
     cmd_template = agent_spec["dispatch_cmd"]
     binary_path = agent_info["binary"]
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_path = RUNS_DIR / f"{ts}_{role}_{target_agent}.log"
+    prompt_path = RUNS_DIR / f"{ts}_{role}_{target_agent}.prompt.md"
+
+    use_stdin_prompt = bool(agent_spec.get("stdin_prompt", False))
+    prompt_arg = final_prompt
+    if not use_stdin_prompt and ("\n" in final_prompt or len(final_prompt) > 1000):
+        # Windows .cmd wrapper 会把带换行符的多行参数在首行截断，改为落盘任务文件并传单行绝对路径指令
+        prompt_path.write_text(final_prompt, encoding="utf-8")
+        prompt_arg = (
+            f"请完整读取并直接执行任务文件 {prompt_path} 中的全部要求，"
+            f"严格遵守文件内的目录边界锁与验收标准，无需反问确认，完成后直接汇报修改文件与实测结果。"
+        )
+
     cmd = [
-        binary_path if part == "{bin}" else (final_prompt if part == "{prompt}" else part)
+        binary_path if part == "{bin}" else (prompt_arg if part == "{prompt}" else part)
         for part in cmd_template
     ]
     if cmd and cmd[0] == target_agent and binary_path:
@@ -298,43 +316,125 @@ def execute_dispatch(
             "mode": "dry_run",
             "role": role,
             "assigned_to": target_agent,
-            "command_preview": [c if len(c) < 120 else c[:120] + "...<truncated>" for c in cmd],
+            "command_preview": [c if len(c) < 160 else c[:160] + "...<truncated>" for c in cmd],
+            "stdin_prompt": use_stdin_prompt,
             "timeout_seconds": eff_timeout,
             "scoped_prompt": final_prompt,
         }
 
-    RUNS_DIR.mkdir(parents=True, exist_ok=True)
-    ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-    log_path = RUNS_DIR / f"{ts}_{role}_{target_agent}.log"
-
     started = time.time()
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(REPO_ROOT),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=eff_timeout,
-        )
-        duration = round(time.time() - started, 2)
-        combined = f"=== STDOUT ===\n{proc.stdout}\n=== STDERR ===\n{proc.stderr}\n"
-        log_path.write_text(combined, encoding="utf-8")
-        tail = proc.stdout.strip()[-2500:] if proc.stdout else proc.stderr.strip()[-1500:]
-        return (0 if proc.returncode == 0 else proc.returncode), {
-            "ok": proc.returncode == 0,
-            "mode": "dispatch_cli",
+    started_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    header = (
+        f"\n==================== [{started_str}] 开始派单 ====================\n"
+        f"角色: {role} | 执行 Agent: {target_agent} | 日志: {log_path.name}\n"
+        f"================================================================\n"
+    )
+    _save_json(
+        ACTIVE_RUN_PATH,
+        {
+            "status": "running",
             "role": role,
-            "assigned_to": target_agent,
-            "returncode": proc.returncode,
-            "duration_seconds": duration,
-            "log_file": str(log_path),
-            "output_tail": tail,
-        }
-    except subprocess.TimeoutExpired:
-        duration = round(time.time() - started, 2)
-        log_path.write_text(f"TIMEOUT after {eff_timeout}s\n", encoding="utf-8")
+            "agent": target_agent,
+            "log_file": log_path.name,
+            "started_at": started_str,
+            "pid": None,
+        },
+    )
+
+    output_chunks: list[str] = []
+    timed_out = False
+    returncode = -1
+
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(REPO_ROOT),
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "stdin": subprocess.PIPE if use_stdin_prompt else subprocess.DEVNULL,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "bufsize": 1,
+    }
+    if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+
+    try:
+        with log_path.open("w", encoding="utf-8") as run_fp, LIVE_LOG_PATH.open("a", encoding="utf-8") as live_fp:
+            run_fp.write(header)
+            run_fp.flush()
+            live_fp.write(header)
+            live_fp.flush()
+
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+            _save_json(
+                ACTIVE_RUN_PATH,
+                {
+                    "status": "running",
+                    "role": role,
+                    "agent": target_agent,
+                    "log_file": log_path.name,
+                    "started_at": started_str,
+                    "pid": proc.pid,
+                },
+            )
+
+            if use_stdin_prompt and proc.stdin is not None:
+                prompt_path.write_text(final_prompt, encoding="utf-8")
+                try:
+                    proc.stdin.write(final_prompt)
+                    proc.stdin.close()
+                except Exception:
+                    pass
+
+            def _pump_output() -> None:
+                assert proc.stdout is not None
+                prefix = f"[{role}->{target_agent}] "
+                for line in proc.stdout:
+                    output_chunks.append(line)
+                    run_fp.write(line)
+                    run_fp.flush()
+                    live_fp.write(prefix + line)
+                    live_fp.flush()
+
+            reader = threading.Thread(target=_pump_output, daemon=True)
+            reader.start()
+
+            try:
+                returncode = proc.wait(timeout=eff_timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                proc.kill()
+                returncode = 124
+            finally:
+                reader.join(timeout=5)
+
+            duration = round(time.time() - started, 2)
+            ended_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            footer = (
+                f"\n-------------------- [{ended_str}] "
+                f"{'执行超时' if timed_out else ('执行完成' if returncode == 0 else f'执行异常(exit={returncode})')} "
+                f"耗时 {duration}s --------------------\n"
+            )
+            run_fp.write(footer)
+            run_fp.flush()
+            live_fp.write(footer)
+            live_fp.flush()
+    finally:
+        _save_json(
+            ACTIVE_RUN_PATH,
+            {
+                "status": "timeout" if timed_out else ("done" if returncode == 0 else "failed"),
+                "role": role,
+                "agent": target_agent,
+                "log_file": log_path.name,
+                "started_at": started_str,
+                "ended_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "returncode": returncode,
+            },
+        )
+
+    full_output = "".join(output_chunks)
+    if timed_out:
         return 124, {
             "ok": False,
             "mode": "dispatch_cli",
@@ -343,7 +443,20 @@ def execute_dispatch(
             "error": f"执行超时（超过 {eff_timeout} 秒）",
             "duration_seconds": duration,
             "log_file": str(log_path),
+            "output_tail": full_output.strip()[-2000:],
         }
+
+    tail = full_output.strip()[-2500:]
+    return (0 if returncode == 0 else returncode), {
+        "ok": returncode == 0,
+        "mode": "dispatch_cli",
+        "role": role,
+        "assigned_to": target_agent,
+        "returncode": returncode,
+        "duration_seconds": duration,
+        "log_file": str(log_path),
+        "output_tail": tail,
+    }
 
 
 def _git_output(git_args: list[str]) -> str:
@@ -394,7 +507,11 @@ def read_handoff() -> str:
 def list_recent_runs(limit: int = 20) -> list[dict[str, Any]]:
     if not RUNS_DIR.exists():
         return []
-    files = sorted(RUNS_DIR.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
+    files = sorted(
+        (p for p in RUNS_DIR.glob("*.log") if p.name != "live.log"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )[:limit]
     items: list[dict[str, Any]] = []
     for f in files:
         stat = f.stat()

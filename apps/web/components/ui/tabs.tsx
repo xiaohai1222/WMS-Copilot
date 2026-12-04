@@ -23,12 +23,12 @@ export function TabGroup({
       }}
       className="flex h-full min-h-0 flex-col"
     >
-      <Tabs.List className="mx-4 flex gap-0.5 rounded-[9px] bg-fill p-[3px]">
+      <Tabs.List className="mx-[18px] flex gap-0.5 rounded-lg bg-fill p-0.5">
         {tabs.map((tab) => (
           <Tabs.Tab
             key={tab.value}
             value={tab.value}
-            className="flex-1 rounded-[7px] px-2.5 py-1 text-[12.5px] text-muted data-[active]:bg-canvas data-[active]:font-medium data-[active]:text-ink data-[active]:shadow-[0_1px_2px_rgb(0_0_0/0.08)]"
+            className="flex-1 rounded-md px-2.5 py-0.5 text-xs text-muted data-[active]:bg-canvas data-[active]:text-ink data-[active]:shadow-[0_1px_2px_rgb(0_0_0/0.07)]"
           >
             {tab.label}
           </Tabs.Tab>

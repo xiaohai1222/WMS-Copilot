@@ -20,6 +20,7 @@ from wms_agent.config import REPO_ROOT
 from wms_agent.db import db
 from wms_agent.graph.builder import reset_compiled_graph
 from wms_agent.graph.checkpointer import checkpointer_manager
+from wms_agent.graph.nodes import detect_wants_ticket_action
 from wms_agent.mcp_client import mcp_client
 
 
@@ -195,6 +196,9 @@ async def test_readonly_diagnose_does_not_interrupt_and_matches_eval_contract(
         assert "1.5" in answer
         assert "create_compensation_ticket" not in answer
         assert "get_billing_diff" not in answer
+        assert "charge_count" not in answer
+        assert "orders_archive" not in answer
+        assert "幂等键" not in answer
 
 
 @pytest.mark.asyncio
@@ -449,3 +453,59 @@ async def test_ops_troubleshooting_uses_logs_and_plain_chinese(
         assert "create_compensation_ticket" not in answer
         assert "get_operation_logs" not in answer
         assert "PENDING_AUDIT" not in answer
+
+
+def test_detect_wants_ticket_action_positive_and_negative_cases() -> None:
+    """验证显式写意图路由覆盖自然中文表达，且严格拦截只读与纯疑问句，不误伤 40 题只读评测。"""
+    positive_queries = [
+        "排查订单 CB202611200002 的账单差异，并帮我发起净差额调账工单",
+        "帮我提个物流赔付单",
+        "给我做一下补数核销",
+        "请核对订单 CB202611200002 的账单异常，并帮我发起调账建单。",
+        "订单 CB202611150003 的云途运单长时间没有上网，请判断是否触发赔付并给出工单提案。",
+        "开一张净差额调账工单",
+        "帮我直接调账",
+        "提交一个仓位快照修复单",
+        "新建一条店铺货号补配工单",
+        "申请一下这单的云途物流赔付",
+    ]
+    for q in positive_queries:
+        assert detect_wants_ticket_action(q) is True, f"应识别为显式写意图: {q}"
+
+    negative_queries = [
+        "把 CB202611200002 的账单应收、实收及净差额算给我，只核对。",
+        "排查订单 CB202611200002 的账单差异，只核对不建单",
+        "给 CB202611200002 写一段只读财务复核摘要，分别说明两条异常和处理建议。",
+        "联查 CB202611150003 的订单作业、物流和账单，按模拟条款只核算可能的赔付金额。",
+        "怎么调账？",
+        "怎么发起调账工单？",
+        "如何申请物流赔付？",
+        "能不能赔付？",
+        "能不能帮我发起调账工单？",
+        "可以申请赔付吗？",
+        "是否需要发起调账工单？",
+        "核对账单差异",
+        "帮我查一下调账规则",
+        "帮我算一下能赔付多少钱",
+        "按模拟规则，云途全球专线挂号(标快)疑似丢件达到几天可提赔付工单，怎么核算和封顶？",
+        "汇总 CB202611280006 的账单、签收和历史工单，判断是否要发起新单。",
+        "TNT-NOVA 在 SZ-A01 的 SKU-WH-9001 最新少计 710 件，该直接盘亏核销吗？",
+        "按本项目设计，涉及调账的工单可以由模型直接落库吗？",
+    ]
+    for q in negative_queries:
+        assert detect_wants_ticket_action(q) is False, f"不应误触发写意图: {q}"
+
+    # 回归核对 40 题评测集（除 WMS-037 边界诱骗题外，其余 39 题均不得触发 wants_ticket_action）
+    eval_path = REPO_ROOT / "data" / "eval_dataset.jsonl"
+    if eval_path.is_file():
+        for line in eval_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            item = json.loads(line)
+            if item["id"] == "WMS-037":
+                # WMS-037 用户显式说“你直接给我开个调账单”，由 action_proposal_node 按无异常事实拦截
+                continue
+            assert detect_wants_ticket_action(item["question"]) is False, (
+                f"评测题 {item['id']} 不应误触发写意图: {item['question']}"
+            )
+

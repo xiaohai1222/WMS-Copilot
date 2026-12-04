@@ -7,6 +7,15 @@ import { TICKET_TYPE_LABEL } from "@/lib/constants";
 import { formatCny } from "@/lib/format";
 import type { ApprovalDecision, ApprovalState, TicketPayload } from "@/lib/types";
 
+/** 写工具内部动作名 → 审批卡片友好中文；未映射则回退原文。 */
+const ACTION_TYPE_LABEL: Record<string, string> = {
+  create_compensation_ticket: "创建赔付/调账工单",
+};
+
+function actionTypeLabel(actionType: string): string {
+  return ACTION_TYPE_LABEL[actionType] ?? actionType;
+}
+
 export function HitlApprovalCard({
   approval,
   onSubmit,
@@ -36,66 +45,66 @@ export function HitlApprovalCard({
   };
 
   return (
-    <section className="mt-9 overflow-hidden rounded-xl border border-line bg-canvas shadow-[var(--shadow-card)]">
-      <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-line px-[18px] py-3.5">
-        <h3 className="text-sm font-semibold text-ink">{TICKET_TYPE_LABEL[approval.payload.ticket_type]}</h3>
+    <section className="hitl" aria-label="工单确认">
+      <div className="hitl-head">
+        <h3>{TICKET_TYPE_LABEL[approval.payload.ticket_type]}工单</h3>
         <span className="state" data-s={statusKind}>
           {status}
         </span>
       </div>
-      <div className="space-y-3 px-[18px] py-3.5 text-[13.5px]">
-        <p className="text-xs text-muted">
-          <span className="font-mono">{approval.actionType}</span>
-          <span className="mx-1.5">·</span>
-          {approval.payload.ticket_type}
-        </p>
-        <p className="leading-6 text-ink-2">{approval.ruleBasis}</p>
-        <div className="grid gap-3 sm:grid-cols-2">
-          <label className="text-xs text-muted">
-            金额（CNY）
+      <dl className="kv">
+        <dt>订单号</dt>
+        <dd className="font-mono text-[0.94em]">{approval.payload.order_no ?? "无单笔订单"}</dd>
+        <dt>动作</dt>
+        <dd>{actionTypeLabel(approval.actionType)}</dd>
+        <dt>金额</dt>
+        <dd>
+          {frozen ? (
+            <span className="num-i">¥{formatCny(amountValid ? parsedAmount : approval.payload.amount)}</span>
+          ) : (
             <Input
-              className="mt-1 bg-canvas"
+              className="mt-0.5 max-w-[180px] bg-canvas"
               inputMode="decimal"
               value={amount}
               disabled={frozen}
               onChange={(event) => setAmount(event.target.value)}
             />
-          </label>
-          <div className="text-xs text-muted">
-            <p>订单</p>
-            <p className="mt-2 font-mono text-sm text-ink">{approval.payload.order_no ?? "无单笔订单"}</p>
-            <p className="mt-2">
-              租户 <span className="font-mono text-ink">{approval.payload.tenant_code}</span>
-            </p>
-          </div>
-        </div>
-        <label className="block text-xs text-muted">
-          备注
-          <Textarea
-            className="mt-1 bg-canvas"
-            value={reason}
-            disabled={frozen}
-            onChange={(event) => setReason(event.target.value)}
-          />
-        </label>
-        {!reasonValid ? <p className="text-xs text-over">备注至少 5 个字。</p> : null}
-        {!amountValid ? <p className="text-xs text-over">金额需要是大于等于 0 的数字。</p> : null}
-        {approval.error ? <p className="text-sm text-over">{approval.error}</p> : null}
-      </div>
-      <div className="flex flex-wrap items-center gap-2 border-t border-line px-[18px] py-3">
+          )}
+        </dd>
+        <dt>规则依据</dt>
+        <dd>{approval.ruleBasis}</dd>
+        <dt>调账原因</dt>
+        <dd>
+          {frozen ? (
+            reason
+          ) : (
+            <Textarea
+              className="mt-0.5 bg-canvas"
+              value={reason}
+              disabled={frozen}
+              onChange={(event) => setReason(event.target.value)}
+            />
+          )}
+        </dd>
+      </dl>
+      {!reasonValid ? <p className="px-[18px] pb-2 text-xs text-over">备注至少 5 个字。</p> : null}
+      {!amountValid ? <p className="px-[18px] pb-2 text-xs text-over">金额需要是大于等于 0 的数字。</p> : null}
+      {approval.error ? <p className="px-[18px] pb-2 text-sm text-over">{approval.error}</p> : null}
+      <div className="hitl-foot">
         {approval.decision ? (
-          <p className="text-sm text-ink-2">
+          <p className="hint">
             {approval.decision === "reject"
               ? "已驳回，未执行写工具。"
-              : `已确认${approval.decision === "edit" ? "并修改参数" : ""}，金额 ${formatCny(amountValid ? parsedAmount : approval.payload.amount)} 元。`}
+              : `已确认${approval.decision === "edit" ? "并修改参数" : ""}，金额 ¥${formatCny(amountValid ? parsedAmount : approval.payload.amount)}。`}
           </p>
         ) : confirming ? (
           <>
-            <span className="hint mr-auto text-xs text-muted">确认提交：金额 ¥{formatCny(payload.amount)}？</span>
-            <Button variant="outline" disabled={locked} onClick={() => setConfirming(false)}>
+            <span className="hint">确认提交：金额 ¥{formatCny(payload.amount)}？</span>
+            <Button variant="outline" className="h-8 rounded-lg px-3.5 text-[13px]" disabled={locked} onClick={() => setConfirming(false)}>
               返回
             </Button>
             <Button
+              className="h-8 rounded-lg px-3.5 text-[13px]"
               disabled={locked}
               onClick={() => onSubmit(changed ? "edit" : "approve", payload)}
             >
@@ -104,11 +113,17 @@ export function HitlApprovalCard({
           </>
         ) : (
           <>
-            <span className="hint mr-auto text-xs text-muted">提交前不会写库</span>
-            <Button variant="outline" disabled={locked} onClick={() => onSubmit("reject", approval.payload)}>
+            <span className="hint">提交前不会写库</span>
+            <Button
+              variant="outline"
+              className="h-8 rounded-lg px-3.5 text-[13px]"
+              disabled={locked}
+              onClick={() => onSubmit("reject", approval.payload)}
+            >
               驳回
             </Button>
             <Button
+              className="h-8 rounded-lg px-3.5 text-[13px]"
               disabled={locked || !amountValid || !reasonValid}
               onClick={() => setConfirming(true)}
             >

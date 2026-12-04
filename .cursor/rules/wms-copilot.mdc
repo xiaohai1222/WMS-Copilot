@@ -1,17 +1,18 @@
 ---
-description: WMS-Copilot 前端协作规则（Cursor 专属职责边界与 SSE 协议约束）
+description: WMS-Copilot 多智能体协作与前端开发规范（对齐 .agent-hub/PROTOCOL.md）
 globs:
   - "apps/web/**"
 alwaysApply: true
 ---
 
-# Cursor 在 WMS-Copilot 项目中的协作边界
+# Cursor 在 WMS-Copilot 项目中的协作规范
 
-本项目采用 **Antigravity + Cursor + Codex 三端协同开发**，为避免并发修改冲突，请严格遵守以下分工：
+本项目采用 **`.agent-hub/` 去中心化多智能体调度机制**，请先读取根目录 `AGENTS.md` 与 `.agent-hub/PROTOCOL.md`：
 
-1. **只修改你的专属目录**：仅在 `apps/web/**` 下创建和修改代码（Next.js App Router + TypeScript + Tailwind CSS + shadcn/ui）。
-   - **禁止修改**：`apps/agent/**`、`apps/mcp-server/**`、`infra/**`、`evals/**`、`docs/02_AI执行大纲与阶段任务清单.md`。
-2. **先读架构与协议再写代码**：开工前必须先读取 `AGENTS.md` 与 `docs/architecture.md`，严格遵守其中定义的 **SSE 流式事件协议**（`node_status`、`tool_start`、`tool_end`、`citations`、`token`、`interrupt_approval`、`done`、`error`）与端口规范（前端 `3001`，后端网关 `8100`）。
-3. **支持 Mock / Real 一键切换**：后端 Phase 4 未完成前，通过 `NEXT_PUBLIC_MOCK_MODE=true` 在前端模拟完整 SSE 流（含工具调用卡片、原文引用高亮、HITL 审批暂停与恢复），后续切 `false` 即可直连 FastAPI `http://127.0.0.1:8100`。
-4. **中文与脱敏**：全部界面文案、注释使用简体中文，测试数据严格遵循 `infra/init_sql/02_seed_data.sql` 中的 6 个脱敏业务场景。
+1. **按运行模式遵守目录边界**：
+   - **被派单 Worker 模式（默认 `frontend` 角色）**：严格只在派单指定的目录边界（默认 `apps/web/**`）内修改代码，禁止越界修改后端、评测或 `docs/02_AI执行大纲与阶段任务清单.md`。
+   - **总控 Commander 模式（当用户直接将 Cursor 作为唯一总控对话时）**：先运行 `python .agent-hub/bin/hub.py plan --host cursor`，按 `.agent-hub/routing.json` 动态派单或兜底执行，验收后统一回写进度大纲。
+2. **前端协议契约（`apps/web/**`）**：开工前必须核对 `docs/architecture.md`，严格遵守 **SSE 流式事件协议**（`node_status`、`tool_start`、`tool_end`、`citations`、`token`、`interrupt_approval`、`done`、`error`）与端口规范（前端 `3001`，后端网关 `8100`）。
+3. **Mock / Real 一键切换**：保留前端 Mock 模式与直连 FastAPI `http://127.0.0.1:8100` 的切换能力。
+4. **中文与脱敏**：全部界面文案、注释使用简体中文，测试数据严格遵循 `infra/init_sql/02_seed_data.sql` 中的脱敏业务场景。
 5. **切换为总控模式时**：如用户明确指示当前仅使用 Cursor 担任项目总控，请读取 `.agent-hub/PROTOCOL.md` 并运行 `python .agent-hub/bin/hub.py plan --host cursor` 按本机可用工具接管任务并自动降级兜底。

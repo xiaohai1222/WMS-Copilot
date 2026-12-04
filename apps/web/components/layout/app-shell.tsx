@@ -45,7 +45,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   );
 
   return (
-    <div className="flex h-full min-h-0 bg-white">
+    <div className="flex h-full min-h-0 overflow-hidden bg-white">
       <aside
         className={cn(
           "hidden h-full shrink-0 overflow-hidden border-r border-line bg-surface transition-[width] duration-200 lg:block",
@@ -62,9 +62,9 @@ export function AppShell({ children }: { children: ReactNode }) {
           onDelete={desk.deleteSession}
         />
       </aside>
-      <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-canvas">
+      <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-canvas">
         <CanvasControls showTrace={pathname === "/"} />
-        <div className="min-h-0 flex-1">{children}</div>
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{children}</div>
       </div>
       <Sheet open={shell.mobileNavOpen} onOpenChange={shell.setMobileNavOpen} title="会话">
         {sidebar}

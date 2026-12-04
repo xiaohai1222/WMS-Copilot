@@ -21,6 +21,9 @@ class ModelScorers:
         self.judge = None
         self.metrics = {}
         self.model = model
+        self.disable_thinking = os.getenv("WMS_EVAL_DISABLE_THINKING", "1").strip().lower() not in {
+            "0", "false", "no", "off",
+        }
         if "judge" in names:
             from openai import AsyncOpenAI
 
@@ -45,7 +48,7 @@ class ModelScorers:
             }
             if embedding_model := os.getenv("WMS_EVAL_EMBEDDING_MODEL"):
                 embeddings = LangchainEmbeddingsWrapper(OpenAIEmbeddings(
-                    model=embedding_model, api_key=key,
+                    model=embedding_model, api_key=os.getenv("WMS_EVAL_EMBEDDING_API_KEY") or key,
                     base_url=os.getenv("WMS_EVAL_EMBEDDING_BASE_URL") or base_url,
                     request_timeout=60, max_retries=0,
                     check_embedding_ctx_length=False,
@@ -55,7 +58,8 @@ class ModelScorers:
                 metric.init(config)
 
     async def judge_answer(self, case: dict, observation: Observation) -> tuple[float, str]:
-        response = await self.judge.chat.completions.create(
+        create = self.judge.chat.completions.create
+        request = dict(
             model=self.model,
             response_format={"type": "json_object"},
             messages=[
@@ -79,6 +83,20 @@ class ModelScorers:
                 },
             ],
         )
+        if self.disable_thinking:
+            try:
+                response = await create(**request, extra_body={"enable_thinking": False})
+            except Exception as exc:
+                rejected_request = getattr(exc, "status_code", None) in (400, 422)
+                unsupported_keyword = (
+                    isinstance(exc, TypeError) and "unexpected keyword argument 'extra_body'" in str(exc)
+                )
+                if not (rejected_request or unsupported_keyword):
+                    raise
+                response = await create(**request)
+                self.disable_thinking = False
+        else:
+            response = await create(**request)
         result = json.loads(response.choices[0].message.content or "")
         score, reason = result["score"], result["reason"]
         if type(score) is not int or score not in (0, 1, 2) or not isinstance(reason, str) or not reason.strip():

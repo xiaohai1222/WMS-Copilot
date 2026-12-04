@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from time import perf_counter
 from typing import Any
 
 import anyio
@@ -27,33 +29,26 @@ from wms_agent.config import settings
 from wms_agent.db import db
 from wms_agent.graph.builder import get_compiled_graph
 from wms_agent.graph.checkpointer import checkpointer_manager
+from wms_agent.graph.nodes import close_llm_http_client
 from wms_agent.mcp_client import mcp_client
+from wms_agent.observability import (
+    bind_log_context,
+    configure_structured_logging,
+    langfuse_tracker,
+    log_event,
+    reset_log_context,
+)
+from wms_agent.rag.clients import embedding_client, rerank_client
+from wms_agent.rag.retriever import retriever
 from wms_agent.rag.store import get_chunk_detail
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-)
+configure_structured_logging()
 logger = logging.getLogger("wms_agent.api")
 
 
 def _format_sse(event: str, data: dict[str, Any]) -> str:
     """编码标准 SSE 帧（严格对齐 apps/web 与 evals/run_eval.py 解析器）。"""
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
-
-
-def _build_langfuse_callbacks(thread_id: str, trace_id: str) -> list[Any]:
-    """若本地 .env 已配置有效 Langfuse 密钥，尝试挂载观测 CallbackHandler（失败静默降级）。"""
-    pub = settings.langfuse_public_key.strip()
-    sec = settings.langfuse_secret_key.strip()
-    if not pub or not sec or "placeholder" in pub or "placeholder" in sec:
-        return []
-    try:
-        from langfuse.langchain import CallbackHandler  # type: ignore[import-untyped]
-
-        return [CallbackHandler()]
-    except Exception:
-        return []
 
 
 def _extract_interrupt_payload(updates_chunk: dict[str, Any]) -> dict[str, Any] | None:
@@ -70,17 +65,35 @@ def _extract_interrupt_payload(updates_chunk: dict[str, Any]) -> dict[str, Any] 
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    logger.info(
-        "WMS-Copilot Agent 网关启动 -> http://%s:%s (MCP=%s)",
-        settings.agent_api_host,
-        settings.agent_api_port,
-        settings.mcp_server_url,
+    log_event(
+        logger,
+        "gateway.startup",
+        host=settings.agent_api_host,
+        port=settings.agent_api_port,
+        mcp_url=settings.mcp_server_url,
+        llm_model=settings.llm_model,
+        log_format=settings.log_format,
     )
-    # 预热 Checkpointer 建表与编译图
+    # 预热 Checkpointer 建表、编译图、Langfuse 状态、BM25 内存索引与只读 MCP 工具 Schema
     get_compiled_graph()
+    await anyio.to_thread.run_sync(langfuse_tracker.check_health)
+    try:
+        await asyncio.gather(
+            retriever._ensure_bm25_index(),
+            mcp_client.list_read_only_tool_schemas(),
+            return_exceptions=True,
+        )
+    except Exception:
+        pass
     try:
         yield
     finally:
+        await retriever.aclose()
+        await mcp_client.aclose()
+        await embedding_client.aclose()
+        await rerank_client.aclose()
+        await close_llm_http_client()
+        langfuse_tracker.flush()
         checkpointer_manager.close()
         db.close()
 
@@ -105,6 +118,39 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
+    @app.middleware("http")
+    async def _structured_access_log(request: Request, call_next: Any) -> Any:
+        started = perf_counter()
+        request_id = request.headers.get("x-request-id") or f"req-{uuid.uuid4().hex[:10]}"
+        token = bind_log_context(request_id=request_id)
+        try:
+            response = await call_next(request)
+            duration_ms = int(round((perf_counter() - started) * 1000))
+            log_event(
+                logger,
+                "http.request",
+                method=request.method,
+                path=request.url.path,
+                status_code=response.status_code,
+                duration_ms=duration_ms,
+            )
+            response.headers["X-Request-Id"] = request_id
+            return response
+        except Exception as exc:
+            duration_ms = int(round((perf_counter() - started) * 1000))
+            log_event(
+                logger,
+                "http.request_error",
+                level=logging.ERROR,
+                method=request.method,
+                path=request.url.path,
+                duration_ms=duration_ms,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            raise
+        finally:
+            reset_log_context(token)
+
     @app.exception_handler(HTTPException)
     async def _http_exc_handler(_request: Request, exc: HTTPException) -> JSONResponse:
         if isinstance(exc.detail, dict):
@@ -128,15 +174,21 @@ def create_app() -> FastAPI:
     async def health() -> dict[str, Any]:
         db_ok = await db.check_health()
         mcp_status = await mcp_client.check_health()
+        langfuse_status = await anyio.to_thread.run_sync(langfuse_tracker.check_health)
         overall_ok = db_ok and bool(mcp_status.get("ok"))
         return {
             "status": "ok" if overall_ok else "degraded",
             "service": "wms-copilot-agent",
             "database": "connected" if db_ok else "disconnected",
             "mcp_server": mcp_status,
+            "langfuse": langfuse_status,
             "llm_model": settings.llm_model,
             "embedding_model": settings.embedding_model,
             "rerank_model": settings.rerank_model,
+            "timeouts": {
+                "llm_seconds": settings.llm_timeout_seconds,
+                "request_seconds": settings.request_timeout_seconds,
+            },
         }
 
     # ============================================================
@@ -198,12 +250,46 @@ def create_app() -> FastAPI:
         retrieval_mode = req.resolved_retrieval_mode()
 
         async def _event_generator() -> AsyncIterator[str]:
+            started = perf_counter()
+            log_token = bind_log_context(
+                thread_id=thread_id,
+                trace_id=trace_id,
+                operator_id=operator.operator_id,
+                retrieval_mode=retrieval_mode,
+            )
+            log_event(
+                logger,
+                "chat.stream.start",
+                query_len=len(req.message),
+                retrieval_mode=retrieval_mode,
+            )
             graph = get_compiled_graph()
+            lf_trace, callbacks = langfuse_tracker.start_trace(
+                trace_id=trace_id,
+                name="wms_copilot.chat_stream",
+                thread_id=thread_id,
+                operator_id=operator.operator_id,
+                input_payload={
+                    "message": req.message,
+                    "retrieval_mode": retrieval_mode,
+                },
+                tags=["chat_stream", retrieval_mode],
+                metadata={
+                    "thread_id": thread_id,
+                    "trace_id": trace_id,
+                    "retrieval_mode": retrieval_mode,
+                    "llm_model": settings.llm_model,
+                },
+            )
             config: dict[str, Any] = {
                 "configurable": {"thread_id": thread_id},
-                "metadata": {"thread_id": thread_id, "trace_id": trace_id},
+                "run_name": "wms_copilot_chat_stream",
+                "metadata": {
+                    "thread_id": thread_id,
+                    "trace_id": trace_id,
+                    "retrieval_mode": retrieval_mode,
+                },
             }
-            callbacks = _build_langfuse_callbacks(thread_id, trace_id)
             if callbacks:
                 config["callbacks"] = callbacks
 
@@ -217,22 +303,30 @@ def create_app() -> FastAPI:
             }
 
             interrupted = False
+            final_output_for_trace: dict[str, Any] | None = None
+            trace_level = "DEFAULT"
+            trace_status_msg: str | None = None
             try:
-                async for mode_name, payload in graph.astream(
-                    initial_state,
-                    config=config,
-                    stream_mode=["custom", "updates"],
-                ):
-                    if mode_name == "custom" and isinstance(payload, dict):
-                        ev = payload.get("event")
-                        dt = payload.get("data")
-                        if isinstance(ev, str) and isinstance(dt, dict):
-                            yield _format_sse(ev, dt)
-                    elif mode_name == "updates" and isinstance(payload, dict):
-                        intr = _extract_interrupt_payload(payload)
-                        if intr is not None and not interrupted:
-                            interrupted = True
-                            yield _format_sse("interrupt_approval", intr)
+                async with asyncio.timeout(settings.request_timeout_seconds):
+                    async for mode_name, payload in graph.astream(
+                        initial_state,
+                        config=config,
+                        stream_mode=["custom", "updates"],
+                    ):
+                        if mode_name == "custom" and isinstance(payload, dict):
+                            ev = payload.get("event")
+                            dt = payload.get("data")
+                            if isinstance(ev, str) and isinstance(dt, dict):
+                                yield _format_sse(ev, dt)
+                        elif mode_name == "updates" and isinstance(payload, dict):
+                            intr = _extract_interrupt_payload(payload)
+                            if intr is not None and not interrupted:
+                                interrupted = True
+                                final_output_for_trace = {
+                                    "status": "interrupted_for_approval",
+                                    "action_type": intr.get("action_type"),
+                                }
+                                yield _format_sse("interrupt_approval", intr)
 
                 if not interrupted:
                     final_state = await graph.aget_state(config)
@@ -241,19 +335,59 @@ def create_app() -> FastAPI:
                         "prompt_tokens": 0,
                         "completion_tokens": 0,
                     }
+                    usage_clean = {
+                        "prompt_tokens": int(usage.get("prompt_tokens", 0)),
+                        "completion_tokens": int(usage.get("completion_tokens", 0)),
+                    }
+                    final_output_for_trace = {
+                        "status": "completed",
+                        "route_intent": values.get("route_intent"),
+                        "citations_count": len(values.get("citations") or []),
+                        "answer_preview": str(values.get("final_answer") or "")[:400],
+                        "usage": usage_clean,
+                    }
                     yield _format_sse(
                         "done",
                         {
                             "thread_id": thread_id,
                             "trace_id": trace_id,
-                            "usage": {
-                                "prompt_tokens": int(usage.get("prompt_tokens", 0)),
-                                "completion_tokens": int(usage.get("completion_tokens", 0)),
-                            },
+                            "usage": usage_clean,
                         },
                     )
+                log_event(
+                    logger,
+                    "chat.stream.finish",
+                    interrupted=interrupted,
+                    duration_ms=int(round((perf_counter() - started) * 1000)),
+                )
+            except TimeoutError:
+                trace_level = "ERROR"
+                trace_status_msg = f"request_timeout>{settings.request_timeout_seconds}s"
+                log_event(
+                    logger,
+                    "chat.stream.timeout",
+                    level=logging.WARNING,
+                    timeout_seconds=settings.request_timeout_seconds,
+                    duration_ms=int(round((perf_counter() - started) * 1000)),
+                )
+                yield _format_sse(
+                    "error",
+                    {
+                        "code": "REQUEST_TIMEOUT",
+                        "message": f"本次排查耗时超过 {int(settings.request_timeout_seconds)} 秒已触发超时保护，请精简单号或稍后重试。",
+                    },
+                )
             except Exception as exc:
-                logger.exception("SSE /api/chat/stream 执行异常 (thread_id=%s)", thread_id)
+                trace_level = "ERROR"
+                trace_status_msg = f"{type(exc).__name__}: {exc}"
+                log_event(
+                    logger,
+                    "chat.stream.error",
+                    level=logging.ERROR,
+                    error_type=type(exc).__name__,
+                    error=str(exc),
+                    duration_ms=int(round((perf_counter() - started) * 1000)),
+                )
                 yield _format_sse(
                     "error",
                     {
@@ -261,6 +395,16 @@ def create_app() -> FastAPI:
                         "message": f"编排执行异常：{type(exc).__name__}: {exc}",
                     },
                 )
+            finally:
+                await anyio.to_thread.run_sync(
+                    lambda: langfuse_tracker.finish_trace(
+                        lf_trace,
+                        output_payload=final_output_for_trace,
+                        level=trace_level,
+                        status_message=trace_status_msg,
+                    )
+                )
+                reset_log_context(log_token)
 
         return StreamingResponse(
             _event_generator(),
@@ -282,16 +426,14 @@ def create_app() -> FastAPI:
     ) -> StreamingResponse:
         trace_id = f"trace-{uuid.uuid4().hex[:12]}"
         graph = get_compiled_graph()
-        config: dict[str, Any] = {
+        base_config: dict[str, Any] = {
             "configurable": {"thread_id": req.thread_id},
-            "metadata": {"thread_id": req.thread_id, "trace_id": trace_id},
+            "run_name": "wms_copilot_chat_resume",
+            "metadata": {"thread_id": req.thread_id, "trace_id": trace_id, "decision": req.decision},
         }
-        callbacks = _build_langfuse_callbacks(req.thread_id, trace_id)
-        if callbacks:
-            config["callbacks"] = callbacks
 
         # 前置核验 Checkpointer 中的权威挂起提案与操作人权限（P1-#1 收口）
-        snapshot = await graph.aget_state(config)
+        snapshot = await graph.aget_state(base_config)
         values = dict(snapshot.values or {}) if snapshot else {}
         pending_action = values.get("pending_action")
         has_interrupt = bool(
@@ -307,6 +449,14 @@ def create_app() -> FastAPI:
             operator=operator,
         )
         if not ok:
+            log_event(
+                logger,
+                "chat.resume.denied",
+                level=logging.WARNING,
+                thread_id=req.thread_id,
+                operator_id=operator.operator_id,
+                error_code=err_code,
+            )
             status_code = 403 if err_code in {"TENANT_ACCESS_DENIED", "TENANT_TAMPERED", "ORDER_TAMPERED"} else 409
             raise HTTPException(
                 status_code=status_code,
@@ -331,37 +481,112 @@ def create_app() -> FastAPI:
         )
 
         async def _resume_generator() -> AsyncIterator[str]:
-            try:
-                async for mode_name, payload in graph.astream(
-                    resume_command,
-                    config=config,
-                    stream_mode=["custom", "updates"],
-                ):
-                    if mode_name == "custom" and isinstance(payload, dict):
-                        ev = payload.get("event")
-                        dt = payload.get("data")
-                        if isinstance(ev, str) and isinstance(dt, dict):
-                            yield _format_sse(ev, dt)
+            started = perf_counter()
+            log_token = bind_log_context(
+                thread_id=req.thread_id,
+                trace_id=trace_id,
+                operator_id=operator.operator_id,
+                decision=req.decision,
+            )
+            log_event(
+                logger,
+                "chat.resume.start",
+                decision=req.decision,
+                ticket_type=auth_ticket_type,
+            )
+            lf_trace, callbacks = langfuse_tracker.start_trace(
+                trace_id=trace_id,
+                name="wms_copilot.chat_resume",
+                thread_id=req.thread_id,
+                operator_id=operator.operator_id,
+                input_payload={
+                    "decision": req.decision,
+                    "ticket_type": auth_ticket_type,
+                    "payload": sanitized_payload,
+                },
+                tags=["chat_resume", req.decision],
+                metadata={
+                    "thread_id": req.thread_id,
+                    "trace_id": trace_id,
+                    "decision": req.decision,
+                },
+            )
+            run_config = dict(base_config)
+            if callbacks:
+                run_config["callbacks"] = callbacks
 
-                final_state = await graph.aget_state(config)
+            final_output_for_trace: dict[str, Any] | None = None
+            trace_level = "DEFAULT"
+            trace_status_msg: str | None = None
+            try:
+                async with asyncio.timeout(settings.request_timeout_seconds):
+                    async for mode_name, payload in graph.astream(
+                        resume_command,
+                        config=run_config,
+                        stream_mode=["custom", "updates"],
+                    ):
+                        if mode_name == "custom" and isinstance(payload, dict):
+                            ev = payload.get("event")
+                            dt = payload.get("data")
+                            if isinstance(ev, str) and isinstance(dt, dict):
+                                yield _format_sse(ev, dt)
+
+                final_state = await graph.aget_state(run_config)
                 final_vals = dict(final_state.values or {}) if final_state else {}
                 usage = final_vals.get("usage") or {
                     "prompt_tokens": 0,
                     "completion_tokens": 0,
+                }
+                usage_clean = {
+                    "prompt_tokens": int(usage.get("prompt_tokens", 0)),
+                    "completion_tokens": int(usage.get("completion_tokens", 0)),
+                }
+                final_output_for_trace = {
+                    "status": "resumed",
+                    "decision": req.decision,
+                    "execution_result": final_vals.get("execution_result"),
+                    "usage": usage_clean,
                 }
                 yield _format_sse(
                     "done",
                     {
                         "thread_id": req.thread_id,
                         "trace_id": trace_id,
-                        "usage": {
-                            "prompt_tokens": int(usage.get("prompt_tokens", 0)),
-                            "completion_tokens": int(usage.get("completion_tokens", 0)),
-                        },
+                        "usage": usage_clean,
+                    },
+                )
+                log_event(
+                    logger,
+                    "chat.resume.finish",
+                    decision=req.decision,
+                    duration_ms=int(round((perf_counter() - started) * 1000)),
+                )
+            except TimeoutError:
+                trace_level = "ERROR"
+                trace_status_msg = f"resume_timeout>{settings.request_timeout_seconds}s"
+                log_event(
+                    logger,
+                    "chat.resume.timeout",
+                    level=logging.WARNING,
+                    timeout_seconds=settings.request_timeout_seconds,
+                )
+                yield _format_sse(
+                    "error",
+                    {
+                        "code": "REQUEST_TIMEOUT",
+                        "message": f"审批恢复耗时超过 {int(settings.request_timeout_seconds)} 秒，请刷新工单状态后再核对。",
                     },
                 )
             except Exception as exc:
-                logger.exception("SSE /api/chat/resume 执行异常 (thread_id=%s)", req.thread_id)
+                trace_level = "ERROR"
+                trace_status_msg = f"{type(exc).__name__}: {exc}"
+                log_event(
+                    logger,
+                    "chat.resume.error",
+                    level=logging.ERROR,
+                    error_type=type(exc).__name__,
+                    error=str(exc),
+                )
                 yield _format_sse(
                     "error",
                     {
@@ -369,6 +594,16 @@ def create_app() -> FastAPI:
                         "message": f"审批恢复执行异常：{type(exc).__name__}: {exc}",
                     },
                 )
+            finally:
+                await anyio.to_thread.run_sync(
+                    lambda: langfuse_tracker.finish_trace(
+                        lf_trace,
+                        output_payload=final_output_for_trace,
+                        level=trace_level,
+                        status_message=trace_status_msg,
+                    )
+                )
+                reset_log_context(log_token)
 
         return StreamingResponse(
             _resume_generator(),

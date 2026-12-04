@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -9,7 +10,9 @@ import uuid
 from decimal import Decimal
 from typing import Any
 
+import httpx
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
 from langchain_openai import ChatOpenAI
 from langgraph.config import get_stream_writer
 from langgraph.types import interrupt
@@ -17,6 +20,7 @@ from langgraph.types import interrupt
 from wms_agent.config import settings
 from wms_agent.graph.state import AgentState
 from wms_agent.mcp_client import mcp_client
+from wms_agent.observability import log_event
 from wms_agent.rag.retriever import RetrievalMode, retriever
 
 logger = logging.getLogger("wms_agent.graph.nodes")
@@ -27,6 +31,7 @@ logger = logging.getLogger("wms_agent.graph.nodes")
 _READ_ONLY_DENY_PATTERNS = (
     "只读",
     "只核对",
+    "只核算",
     "只查不写",
     "只查",
     "不要建单",
@@ -34,6 +39,7 @@ _READ_ONLY_DENY_PATTERNS = (
     "别建单",
     "无需建单",
     "仅核对",
+    "仅核算",
     "仅查询",
     "不要误报",
     "复核摘要",
@@ -55,6 +61,25 @@ _EXPLICIT_ACTION_PATTERNS = (
     "提交工单",
     "帮我调账",
     "帮我赔付",
+)
+
+# 兼容自然中文表达（如“发起净差额调账工单”“帮我提个物流赔付单”“给我做一下补数核销”“开一张调账单”）
+_STRONG_ACTION_RE = re.compile(
+    r"(发起|创建|提交|生成|申请|新建|开一张|开个|开具|提一张|提个|办理|走一下|做一下)"
+    r"[^，,。；;！？?!\n]{0,12}"
+    r"(工单|调账|赔付|补数|核销|修复)"
+)
+
+# 委托式口语写意图（避免“帮我查一下赔付规则”“帮我核对调账差异”等只读查询被误触发）
+_DELEGATE_ACTION_RE = re.compile(
+    r"(帮我|帮忙|给我)(直接|马上|立刻|顺手|顺便|先|再|去|来|一下){0,2}"
+    r"(建单|调账|赔付|补数|核销|修复|开单|提单)"
+)
+
+# 疑问/咨询式句式门控（避免“怎么发起调账”“能不能赔付”“是否需要发起工单”“可以申请赔付吗”误判为建单）
+_QUESTION_ACTION_GUARD_RE = re.compile(
+    r"(怎么|如何|能否|能不能|可否|可不可以|是否需要|是否要|需不需要|要不要|该不该|可提|"
+    r"可以[^，,。；;！？?!\n]{0,12}(?:吗|么))"
 )
 
 # 业务单据/实体标识符正则（用于高精度路由 ops_diagnose vs rule_only）
@@ -105,25 +130,95 @@ def _extract_usage(message: Any) -> dict[str, int]:
     return {"prompt_tokens": prompt_t, "completion_tokens": completion_t}
 
 
-def _build_llm(*, streaming: bool = False, temperature: float | None = None) -> ChatOpenAI:
-    return ChatOpenAI(
-        base_url=settings.llm_base_url,
-        api_key=settings.llm_api_key,
-        model=settings.llm_model,
-        temperature=settings.llm_temperature if temperature is None else temperature,
-        streaming=streaming,
-        timeout=settings.http_timeout_seconds,
-        max_retries=2,
-        stream_usage=streaming,
-    )
+_llm_http_client: httpx.AsyncClient | None = None
+_llm_http_client_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _get_llm_http_client() -> httpx.AsyncClient | None:
+    """获取按事件循环隔离的 LLM 持久 HTTPS 连接池（复用 Keep-Alive 减少 TLS 握手耗时）。"""
+    global _llm_http_client, _llm_http_client_loop
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    if (
+        _llm_http_client is None
+        or _llm_http_client.is_closed
+        or _llm_http_client_loop is not loop
+    ):
+        _llm_http_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(settings.llm_timeout_seconds, connect=10.0),
+            limits=httpx.Limits(
+                max_connections=32,
+                max_keepalive_connections=16,
+                keepalive_expiry=60.0,
+            ),
+        )
+        _llm_http_client_loop = loop
+    return _llm_http_client
+
+
+async def close_llm_http_client() -> None:
+    """优雅关闭当前事件循环下复用的 LLM HTTP 连接池。"""
+    global _llm_http_client, _llm_http_client_loop
+    client = _llm_http_client
+    loop = _llm_http_client_loop
+    _llm_http_client = None
+    _llm_http_client_loop = None
+    if client is not None and not client.is_closed:
+        try:
+            if loop is asyncio.get_running_loop():
+                await client.aclose()
+        except Exception:
+            pass
+
+
+def _build_llm(
+    *,
+    streaming: bool = False,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+) -> ChatOpenAI:
+    extra_body: dict[str, Any] = {}
+    if not settings.llm_enable_thinking:
+        extra_body["enable_thinking"] = False
+    kwargs: dict[str, Any] = {
+        "base_url": settings.llm_base_url,
+        "api_key": settings.llm_api_key,
+        "model": settings.llm_model,
+        "temperature": settings.llm_temperature if temperature is None else temperature,
+        "streaming": streaming,
+        "timeout": settings.llm_timeout_seconds,
+        "max_retries": 1,
+        "stream_usage": streaming,
+    }
+    http_async_client = _get_llm_http_client()
+    if http_async_client is not None:
+        kwargs["http_async_client"] = http_async_client
+    if extra_body:
+        kwargs["extra_body"] = extra_body
+    if max_tokens is not None:
+        kwargs["max_tokens"] = max_tokens
+    return ChatOpenAI(**kwargs)
 
 
 def detect_wants_ticket_action(query: str) -> bool:
-    """判定用户是否明确要求建单/调账/赔付/修复提案（含只读否定词硬拦截）。"""
+    """判定用户是否明确要求建单/调账/赔付/修复提案（含只读否定词与纯疑问句门控）。"""
     text = query.strip()
+    if not text:
+        return False
     if any(deny in text for deny in _READ_ONLY_DENY_PATTERNS):
         return False
-    return any(trigger in text for trigger in _EXPLICIT_ACTION_PATTERNS)
+
+    clauses = [c.strip() for c in re.split(r"[，,。；;！？?!\n]+", text) if c.strip()]
+    for clause in clauses:
+        if _QUESTION_ACTION_GUARD_RE.search(clause):
+            continue
+        if any(trigger in clause for trigger in _EXPLICIT_ACTION_PATTERNS):
+            return True
+        if _STRONG_ACTION_RE.search(clause) or _DELEGATE_ACTION_RE.search(clause):
+            return True
+    return False
 
 
 def detect_route_intent(query: str) -> str:
@@ -216,17 +311,20 @@ _DIAGNOSE_SYSTEM_PROMPT = """你是跨境云仓智能运维 Copilot（WMS-Copilo
    - 问仓库进销存快照、仓位体积差、截断、组合 SKU 拆分 -> 调 get_inventory_ledger(sku=..., warehouse_code=..., tenant_code=...)
    - 问历史工单或用户明确要求建单/提案前需防重 -> 调 list_related_tickets(...)
    - 【按需查日志】get_operation_logs(order_no=... 或 sku_code=...)：仅在排查具体订单或货号异常原因、卡点经过、或需要操作日志时间线佐证时按需调用；若用户仅问纯数字/单纯映射对比则无需多调。
-4. 当你已经拿到回答问题所需的全部数据后，立刻停止调用工具，输出一段简短的客观数据事实小结即可。"""
+4. 当你已经拿到回答问题所需的全部数据后，立刻停止调用工具，仅回复 `DONE` 两个英文字符即可，严禁展开写长段总结（最终答复将由下游节点基于工具原始 JSON 统一生成）。"""
 
 
-async def diagnose_agent_node(state: AgentState) -> dict[str, Any]:
+async def diagnose_agent_node(
+    state: AgentState,
+    config: RunnableConfig = {},
+) -> dict[str, Any]:
     _emit(
         "node_status",
         {"node": "diagnose_agent_node", "status": "running", "label": "正在通过 MCP 只读工具排查业务数据..."},
     )
 
     read_schemas = await mcp_client.list_read_only_tool_schemas()
-    llm = _build_llm(streaming=False, temperature=0.0).bind_tools(read_schemas)
+    llm = _build_llm(streaming=False, temperature=0.0, max_tokens=256).bind_tools(read_schemas)
 
     query = state["user_query"]
     allowed_tenants = list(state.get("allowed_tenants") or [])
@@ -238,10 +336,56 @@ async def diagnose_agent_node(state: AgentState) -> dict[str, Any]:
     tool_traces: list[dict[str, Any]] = []
     order_context: dict[str, Any] = dict(state.get("order_context") or {})
     total_usage = {"prompt_tokens": 0, "completion_tokens": 0}
+    degraded_reason: str | None = None
 
-    # 最多 4 轮工具推理循环，避免失控
+    mode_raw = state.get("retrieval_mode") or "hybrid_rerank"
+    rag_mode: RetrievalMode = (
+        mode_raw if mode_raw in ("vector_only", "hybrid", "hybrid_rerank") else "hybrid_rerank"
+    )
+    should_prefetch_rag = bool(state.get("needs_rag", True)) and settings.rag_prefetch_enabled
+    last_prefetch_query: str | None = None
+    last_prefetch_key: Any = None
+
+    async def _exec_read_tool(
+        tool_name: str, tool_args: dict[str, Any]
+    ) -> tuple[dict[str, Any], int]:
+        try:
+            summary, duration_ms = await mcp_client.call_tool(
+                tool_name, tool_args, allow_write=False
+            )
+            summary = _check_tenant_allowed(summary, allowed_tenants)
+            return summary, duration_ms
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error_code": "TOOL_EXECUTION_ERROR",
+                "message": str(exc),
+            }, 1
+
+    # 最多 4 轮工具推理循环，避免失控；每轮受 LLM 超时约束，异常时优雅降级保留已查事实
     for _step in range(4):
-        ai_msg = await llm.ainvoke(convo)
+        try:
+            ai_msg = await asyncio.wait_for(
+                llm.ainvoke(convo, config=config),
+                timeout=settings.llm_timeout_seconds,
+            )
+        except Exception as exc:
+            degraded_reason = f"{type(exc).__name__}: {exc}"
+            log_event(
+                logger,
+                "diagnose.llm_degraded",
+                level=logging.WARNING,
+                step=_step + 1,
+                collected_tools=len(tool_traces),
+                error=degraded_reason,
+            )
+            order_context["_diagnose_degraded"] = {
+                "degraded": True,
+                "reason": degraded_reason,
+                "collected_tools": len(tool_traces),
+            }
+            break
+
         step_usage = _extract_usage(ai_msg)
         total_usage["prompt_tokens"] += step_usage["prompt_tokens"]
         total_usage["completion_tokens"] += step_usage["completion_tokens"]
@@ -251,29 +395,27 @@ async def diagnose_agent_node(state: AgentState) -> dict[str, Any]:
         if not tool_calls:
             break
 
+        # 1. 按模型返回顺序登记并发送所有 tool_start 事件（确保 SSE 成对契约）
+        prepared_calls: list[tuple[str, str, dict[str, Any]]] = []
         for tc in tool_calls:
             tool_name = str(tc.get("name", ""))
             tool_args = dict(tc.get("args") or {})
             call_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:10]}")
-
+            prepared_calls.append((call_id, tool_name, tool_args))
             _emit(
                 "tool_start",
                 {"call_id": call_id, "tool": tool_name, "args": tool_args},
             )
 
-            try:
-                summary, duration_ms = await mcp_client.call_tool(
-                    tool_name, tool_args, allow_write=False
-                )
-                summary = _check_tenant_allowed(summary, allowed_tenants)
-            except Exception as exc:
-                duration_ms = 1
-                summary = {
-                    "ok": False,
-                    "error_code": "TOOL_EXECUTION_ERROR",
-                    "message": str(exc),
-                }
+        # 2. 并发执行本轮所有只读 MCP 工具调用，消除多工具串行 RTT 叠加
+        results = await asyncio.gather(
+            *(_exec_read_tool(tool_name, tool_args) for _, tool_name, tool_args in prepared_calls)
+        )
 
+        # 3. 严格按原始 tool_calls 顺序回发 tool_end、记录轨迹并追加 ToolMessage
+        for (call_id, tool_name, tool_args), (summary, duration_ms) in zip(
+            prepared_calls, results, strict=True
+        ):
             _emit(
                 "tool_end",
                 {
@@ -302,6 +444,19 @@ async def diagnose_agent_node(state: AgentState) -> dict[str, Any]:
                     content=json.dumps(summary, ensure_ascii=False),
                 )
             )
+
+        # 4. 利用下一轮 LLM 收尾推理的等待窗口在后台预热 RAG 检索（不发任何 SSE 事件，不改变节点顺序）
+        if should_prefetch_rag and _step < 3:
+            candidate_rag_query = _build_rag_query(query, order_context)
+            if candidate_rag_query != last_prefetch_query:
+                if last_prefetch_key is not None:
+                    retriever.cancel_inflight(last_prefetch_key)
+                last_prefetch_query = candidate_rag_query
+                last_prefetch_key = retriever.prefetch(
+                    query=candidate_rag_query,
+                    mode=rag_mode,
+                    top_n=4,
+                )
 
     _emit(
         "node_status",
@@ -367,7 +522,20 @@ async def rag_node(state: AgentState) -> dict[str, Any]:
     )
 
     rag_query = _build_rag_query(state["user_query"], state.get("order_context") or {})
-    chunks = await retriever.search(query=rag_query, mode=mode, top_n=4)
+    try:
+        chunks = await asyncio.wait_for(
+            retriever.search(query=rag_query, mode=mode, top_n=4),
+            timeout=settings.http_timeout_seconds,
+        )
+    except Exception as exc:
+        log_event(
+            logger,
+            "rag.search_degraded",
+            level=logging.WARNING,
+            mode=mode,
+            error=f"{type(exc).__name__}: {exc}",
+        )
+        chunks = []
 
     citations: list[dict[str, Any]] = [
         {
@@ -824,27 +992,92 @@ async def execute_action_node(state: AgentState) -> dict[str, Any]:
 # ============================================================
 # Node 7: synthesize_node（对齐前端极简 UI 的纯 GFM Markdown 排版流式汇总）
 # ============================================================
-_SYNTHESIZE_SYSTEM_PROMPT = """你是「跨境云仓智能运维 Copilot（WMS-Copilot）」，直接面向仓库操作员、客服专员与云仓运营人员汇报排查结论。
-请严格基于下方提供的【MCP 只读工具事实】、【知识库检索条款】与【审批执行结果】，输出清晰克制、纯标准 GFM Markdown 格式的回复。
+_SYNTHESIZE_SYSTEM_PROMPT = """你是「跨境云仓智能运维 Copilot（WMS-Copilot）」，直接面向**云仓客服专员与运营人员**（他们常直接参考你的回答回复卖家客户）。
+请严格基于下方提供的【MCP 只读工具事实】、【知识库检索条款】与【审批执行结果】，输出清晰克制、业务通俗、纯标准 GFM Markdown 格式的回复。
 
-【语言与事实红线】
-1. 严禁输出任何内部函数名（绝不出现 create_compensation_ticket、trigger_track_resync、get_order_detail、get_billing_diff、get_logistics_tracking、get_inventory_ledger、list_related_tickets、get_operation_logs）。
-2. 禁止裸甩未解释的英文状态/工单枚举，统一译成中文主语（如“待审核”“未绑定仓内货号”“账单调账工单”“物流赔付工单”“仓位快照补数核销工单”“延误停滞”“已妥投签收”）。
-3. 业务单号、货号、承运商、仓库号、后台模块名（`wms-api` / `wms-exe` / `wms-run`）及精确金额、件数、体积、天数必须严格按事实原文保留，绝不编造；若未真正落库工单，严禁宣称“已创建工单”或“已退款”。
+【受众视角与语言红线（最高优先级）】
+1. **全程业务人话，严禁开发黑话**：正文主句必须让云仓客服和客户一眼看懂，**严禁在正文主句出现数据库表名/字段名或研发术语**（绝不出现 `charge_count`、`raw_bin_detail`、`orders_archive`、`TRUNCATED`、“热表/冷表/归档表”、“幂等键”、“异步重试缺少幂等键”、“JSON 截断”等开发词汇）：
+   - 重复扣费请说：“系统重复扣了 2 次包材费”（不要写 `charge_count = 2` 或“缺少幂等键”）；
+   - 半年老单请说：“超过 6 个月的历史订单已自动归档，常规订单列表默认不展示”（不要写“热表/冷表/归档表”）；
+   - 仓位快照少计请说：“历史仓位明细记录不完整，导致系统快照少计了部分库存与体积”（不要写 `raw_bin_detail` 截断）；
+   - （仅当用户明确追问表名、数据来源或后台模块归属时，才可在对应说明中据实给出。）
+2. **严禁泄露内部函数名**：绝不出现 `create_compensation_ticket`、`trigger_track_resync`、`get_order_detail`、`get_billing_diff`、`get_logistics_tracking`、`get_inventory_ledger`、`list_related_tickets`、`get_operation_logs`。
+3. **英文枚举全译中文**：禁止裸甩未解释的英文状态/工单枚举，统一译成中文主语（如“待审核”“未绑定仓内货号”“账单调账工单”“物流赔付工单”“仓位快照补数核销工单”“延误停滞”“已妥投签收”）。
+4. **客观事实零编造**：业务单号、货号、承运商、仓库号及精确金额、件数、体积、天数必须严格按事实原文保留，绝不编造；若未真正落库工单，严禁宣称“已创建工单”或“已退款”。
 
 【严格 GFM 排版规范（必须逐条遵守）】
 1. **严禁任何原生 HTML 标签**：绝不允许输出 `<div>`、`<span>`、`<table>`、`<br>`、`<b>` 等任何 HTML 标签，全部严格使用标准 GFM Markdown，样式交由前端统一渲染。
 2. **首段核心结论摘要条**：整篇回复的第一段必须固定使用 Markdown 引用块 `>` 输出核心结论，控制在 **2 句以内**，必须把**最终判断、核心金额/净差额、当前是否已建单或待审批**用 `**加粗**` 标出（例如：> 订单 `CB202611200002` 存在计费偏差，**应净退还租户 ¥1.50**。当前**调账工单尚未创建**，需**待人工审批**后方可处理。）。前面不要加任何标题。
-3. **同一事实只说一次（强制 GFM 表格）**：涉及账单费用核对（多扣、漏扣、正常项、合计）或多 SKU / 多期快照对比时，必须用标准 GFM Markdown 表格展示明细（账单表头固定包含 `费用项 | 应扣 | 实扣 | 差异 | 原因`，差异列明确标注 `多扣` 或 `漏扣`，最后一行给 `合计`）；表格已经呈现的数字，正文不再大段重复复述。
+3. **费用明细 / 对比表格简洁紧凑**：涉及账单费用核对（多扣、漏扣、正常项、合计）或多 SKU / 多期快照对比时，必须用标准 GFM Markdown 表格展示明细：
+   - 账单表头固定包含：`费用项 | 应扣 | 实扣 | 差异 | 原因`；
+   - 差异列必须简洁紧凑（统一写作 `多扣 ¥4.50`、`漏扣 ¥3.00`、`正常`，最后一行给 `合计`）；
+   - 原因列只写一句通俗业务原因（如“系统重复扣款 2 次”“已完成贴标但回传超时漏扣”“计费正常”），**禁止塞入技术堆栈、字段名或错误码**；
+   - 表格已经呈现的数字，正文不再大段重复复述。
 4. **章节克制、无 Emoji 无噪音**：使用标准 `##` 二级标题分段（按实际需要选用：`## 费用明细`、`## 快照对比`、`## 关键日志`、`## 根因定位`、`## 下一步`），**所有标题严禁带 Emoji 图标**；每段不超过 3 行；没有具体订单日志或无相关内容时**直接省略该章节**，绝不写“本次未查日志故省略”之类废话。
-5. **根因定位与有序引用角标**：在 `## 根因定位` 中用无序列表 `-` 简洁写清业务规则依据及后台模块校验点（`wms-api` / `wms-exe` / `wms-run`）；引用知识库条款时严格按 `citations` 编号在对应句末标注 `[1]`、`[2]` 等角标。
+5. **根因定位前缀强制加粗 + 研发线索收口进括号**：
+   - `## 根因定位` 下的**每一条**无序列表 `-` **必须以加粗的业务主题词开头**（例如：`- **包材费重复扣费**：……`、`- **MES 贴标费漏扣**：……`、`- **合并净差额规则**：……`），让客服一眼抓住重点；
+   - **严禁单列一条“后台校验点：`wms-api` / `wms-exe` / `wms-run`”的开发汇报**；若确有技术原因或后台模块线索需要方便客服转研发核查，**必须统一收口在该条业务说明末尾的括号里**，格式为：`（如需转研发排查，建议优先核查：……）`，括号外全部是客服和客户一眼看懂的大白话；
+   - 引用知识库条款时严格按 `citations` 编号在对应句末标注 `[1]`、`[2]` 等角标。
 6. **「下一步」强制分点独立成行**：在 `## 下一步` 中必须按「运营操作」「人工审批」「客服话术」分点独立成行（严禁把 ①②③ 挤在同一个自然段里）：
    - **运营操作**：具体核对点或后台操作路径；
    - **人工审批**：说明是否需要提交审批、已驳回或无需建单；
    - **客服话术**：另起一段，把可直接发给卖家的回复单独放进一段 `>` 引用块中，方便前端一键复制。"""
 
 
-async def synthesize_node(state: AgentState) -> dict[str, Any]:
+def _build_degraded_answer(
+    *,
+    user_query: str,
+    order_context: dict[str, Any],
+    citations: list[dict[str, Any]],
+    execution_result: dict[str, Any] | None,
+    error_reason: str,
+) -> str:
+    """当上游 LLM 汇总超时或异常时，基于已查实的 MCP 事实与规则条款生成安全降级答复。"""
+    lines: list[str] = [
+        f"> 上游大模型汇总服务暂时不可用（`{error_reason}`），系统已自动切换为**结构化事实降级输出**；请结合下方已查证数据人工复核，**请勿凭推测直接退款或建单**。",
+        "",
+        "## 已查证客观事实",
+    ]
+    fact_keys = [k for k in order_context if not k.startswith("_")]
+    if fact_keys:
+        for k in fact_keys:
+            val = order_context.get(k)
+            brief = json.dumps(val, ensure_ascii=False)[:320]
+            lines.append(f"- 业务查证项（`{len(brief)} 字符`）：{brief}")
+    else:
+        lines.append(f"- 提问内容：{user_query}")
+        lines.append("- 本次尚未采集到可展示的业务查证记录，建议稍后重试或直接进入后台核对。")
+
+    if execution_result:
+        lines.extend(
+            [
+                "",
+                "## 工单执行回执",
+                f"- 执行结果：`{json.dumps(execution_result, ensure_ascii=False)[:320]}`",
+            ]
+        )
+
+    if citations:
+        lines.extend(["", "## 命中规则条款摘要"])
+        for c in citations[:3]:
+            snippet = str(c.get("highlight") or c.get("snippet") or "").strip().replace("\n", " ")[:180]
+            lines.append(f"- 《{c.get('doc_title', '规则文档')}》- {c.get('section', '')}：{snippet} [{c.get('index', 1)}]")
+
+    lines.extend(
+        [
+            "",
+            "## 下一步",
+            "- **运营操作**：请稍后点击重试获取完整 AI 汇总，或根据上方已查实数据及引用条款直接核对后台记录。",
+            "- **人工审批**：降级模式下不会自动发起任何写操作。",
+        ]
+    )
+    return "\n".join(lines)
+
+
+async def synthesize_node(
+    state: AgentState,
+    config: RunnableConfig = {},
+) -> dict[str, Any]:
     _emit(
         "node_status",
         {"node": "synthesize_node", "status": "running", "label": "正在汇总排查证据与规则条款生成答复..."},
@@ -876,25 +1109,58 @@ async def synthesize_node(state: AgentState) -> dict[str, Any]:
     llm = _build_llm(streaming=True, temperature=0.1)
     chunks: list[str] = []
     usage = {"prompt_tokens": 0, "completion_tokens": 0}
+    degraded = False
 
-    async for chunk in llm.astream(
-        [
-            SystemMessage(content=_SYNTHESIZE_SYSTEM_PROMPT),
-            HumanMessage(content=user_prompt),
-        ]
-    ):
-        text = getattr(chunk, "content", "")
-        if isinstance(text, str) and text:
-            chunks.append(text)
-            _emit("token", {"content": text})
-        c_usage = _extract_usage(chunk)
-        if c_usage["prompt_tokens"] or c_usage["completion_tokens"]:
-            usage = c_usage
+    try:
+        async with asyncio.timeout(settings.llm_timeout_seconds):
+            async for chunk in llm.astream(
+                [
+                    SystemMessage(content=_SYNTHESIZE_SYSTEM_PROMPT),
+                    HumanMessage(content=user_prompt),
+                ],
+                config=config,
+            ):
+                text = getattr(chunk, "content", "")
+                if isinstance(text, str) and text:
+                    chunks.append(text)
+                    _emit("token", {"content": text})
+                c_usage = _extract_usage(chunk)
+                if c_usage["prompt_tokens"] or c_usage["completion_tokens"]:
+                    usage = c_usage
+    except Exception as exc:
+        degraded = True
+        err_reason = "LLM_TIMEOUT" if isinstance(exc, TimeoutError) else type(exc).__name__
+        log_event(
+            logger,
+            "synthesize.llm_degraded",
+            level=logging.WARNING,
+            error_type=type(exc).__name__,
+            error=str(exc),
+            partial_chunks=len(chunks),
+        )
+        if not chunks:
+            fallback_text = _build_degraded_answer(
+                user_query=state["user_query"],
+                order_context=state.get("order_context") or {},
+                citations=citations,
+                execution_result=state.get("execution_result"),
+                error_reason=err_reason,
+            )
+            chunks.append(fallback_text)
+            _emit("token", {"content": fallback_text})
+        else:
+            suffix = f"\n\n> 提示：上游模型流式响应中断（`{err_reason}`），以上为已生成的局部内容，请核实后重试。"
+            chunks.append(suffix)
+            _emit("token", {"content": suffix})
 
     final_answer = "".join(chunks).strip()
     _emit(
         "node_status",
-        {"node": "synthesize_node", "status": "done", "label": "答复生成完毕"},
+        {
+            "node": "synthesize_node",
+            "status": "done",
+            "label": "答复已降级输出（上游模型异常）" if degraded else "答复生成完毕",
+        },
     )
 
     return {

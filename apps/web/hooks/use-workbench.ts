@@ -83,13 +83,18 @@ export function useWorkbench() {
   const [hydrated, setHydrated] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const modeRef = useRef(mode);
-  modeRef.current = mode;
+
+  useEffect(() => {
+    modeRef.current = mode;
+  }, [mode]);
 
   useEffect(() => {
     const restored = restoreSessions(window.localStorage.getItem(SESSION_STORAGE_KEY));
-    setSessions(restored);
-    setActiveId(restored[0]?.id ?? null);
-    setHydrated(true);
+    queueMicrotask(() => {
+      setSessions(restored);
+      setActiveId(restored[0]?.id ?? null);
+      setHydrated(true);
+    });
   }, []);
 
   useEffect(() => {

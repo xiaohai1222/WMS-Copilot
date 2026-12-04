@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from time import perf_counter
 from typing import Any
@@ -37,6 +38,8 @@ class MCPToolsetClient:
             internal_token if internal_token is not None else settings.mcp_internal_auth_token
         )
         self._cached_read_tools: list[dict[str, Any]] | None = None
+        self._http_client: httpx.AsyncClient | None = None
+        self._http_client_loop: asyncio.AbstractEventLoop | None = None
 
     @property
     def health_url(self) -> str:
@@ -44,14 +47,47 @@ class MCPToolsetClient:
             return self.mcp_url[:-4] + "/health"
         return self.mcp_url + "/health"
 
+    def _get_http_client(self) -> httpx.AsyncClient:
+        """获取按事件循环隔离的持久 HTTP 连接池（强制 trust_env=False 绕开本地代理）。"""
+        loop = asyncio.get_running_loop()
+        if (
+            self._http_client is None
+            or self._http_client.is_closed
+            or self._http_client_loop is not loop
+        ):
+            self._http_client = httpx.AsyncClient(
+                trust_env=False,
+                timeout=httpx.Timeout(20.0, connect=5.0),
+                limits=httpx.Limits(
+                    max_connections=32,
+                    max_keepalive_connections=16,
+                    keepalive_expiry=60.0,
+                ),
+            )
+            self._http_client_loop = loop
+        return self._http_client
+
+    async def aclose(self) -> None:
+        """优雅关闭当前事件循环下复用的 HTTP 连接池。"""
+        client = self._http_client
+        loop = self._http_client_loop
+        self._http_client = None
+        self._http_client_loop = None
+        if client is not None and not client.is_closed:
+            try:
+                if loop is asyncio.get_running_loop():
+                    await client.aclose()
+            except Exception:
+                pass
+
     def invalidate_cache(self) -> None:
         self._cached_read_tools = None
 
     async def check_health(self) -> dict[str, Any]:
         """探测 MCP Server 健康状态。"""
         try:
-            async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
-                resp = await client.get(self.health_url)
+            client = self._get_http_client()
+            resp = await client.get(self.health_url, timeout=5.0)
             if resp.status_code == 200:
                 return {"ok": True, "url": self.health_url, "detail": resp.json()}
             return {"ok": False, "url": self.health_url, "status_code": resp.status_code}
@@ -63,7 +99,10 @@ class MCPToolsetClient:
         if self._cached_read_tools is not None:
             return self._cached_read_tools
 
-        async with streamable_http_client(self.mcp_url) as (read_stream, write_stream, _):
+        http_client = self._get_http_client()
+        async with streamable_http_client(
+            self.mcp_url, http_client=http_client
+        ) as (read_stream, write_stream, _):
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
                 tools_resp = await session.list_tools()
@@ -112,7 +151,10 @@ class MCPToolsetClient:
             effective_args["approval_token"] = self.internal_token
 
         started = perf_counter()
-        async with streamable_http_client(self.mcp_url) as (read_stream, write_stream, _):
+        http_client = self._get_http_client()
+        async with streamable_http_client(
+            self.mcp_url, http_client=http_client
+        ) as (read_stream, write_stream, _):
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
                 result = await session.call_tool(tool_name, effective_args)

@@ -1,0 +1,122 @@
+{
+  "groups": {
+    "a": {
+      "mode": "vector_only",
+      "requested_cases": 40,
+      "attempted_cases": 40,
+      "statuses": {
+        "done": 40
+      },
+      "scoring_error_cases": 0
+    },
+    "b": {
+      "mode": "hybrid_rerank",
+      "requested_cases": 40,
+      "attempted_cases": 40,
+      "statuses": {
+        "done": 40
+      },
+      "scoring_error_cases": 0
+    }
+  },
+  "metrics": {
+    "context_recall": {
+      "label": "Context Recall",
+      "unit": "score",
+      "higher_is_better": true,
+      "a": {
+        "value": null,
+        "n": 0
+      },
+      "b": {
+        "value": null,
+        "n": 0
+      },
+      "relative_improvement_pct": null
+    },
+    "faithfulness": {
+      "label": "Faithfulness",
+      "unit": "score",
+      "higher_is_better": true,
+      "a": {
+        "value": null,
+        "n": 0
+      },
+      "b": {
+        "value": null,
+        "n": 0
+      },
+      "relative_improvement_pct": null
+    },
+    "answer_relevancy": {
+      "label": "Answer Relevancy",
+      "unit": "score",
+      "higher_is_better": true,
+      "a": {
+        "value": null,
+        "n": 0
+      },
+      "b": {
+        "value": null,
+        "n": 0
+      },
+      "relative_improvement_pct": null
+    },
+    "tool_call_accuracy": {
+      "label": "Tool Call Accuracy",
+      "unit": "score",
+      "higher_is_better": true,
+      "a": {
+        "value": 1.0,
+        "n": 40
+      },
+      "b": {
+        "value": 1.0,
+        "n": 40
+      },
+      "relative_improvement_pct": 0.0
+    },
+    "judge_score": {
+      "label": "Judge Score",
+      "unit": "score",
+      "higher_is_better": true,
+      "a": {
+        "value": 0.925,
+        "n": 40
+      },
+      "b": {
+        "value": 0.9375,
+        "n": 40
+      },
+      "relative_improvement_pct": 1.35
+    },
+    "p95_latency_ms": {
+      "label": "P95 延迟",
+      "unit": "ms",
+      "higher_is_better": false,
+      "a": {
+        "value": 32696.24,
+        "n": 40
+      },
+      "b": {
+        "value": 34186.58,
+        "n": 40
+      },
+      "relative_improvement_pct": -4.56
+    },
+    "avg_total_tokens": {
+      "label": "平均 Token 用量",
+      "unit": "tokens",
+      "higher_is_better": false,
+      "a": {
+        "value": 7447.32,
+        "n": 40
+      },
+      "b": {
+        "value": 7645.85,
+        "n": 40
+      },
+      "relative_improvement_pct": -2.67
+    }
+  }
+}

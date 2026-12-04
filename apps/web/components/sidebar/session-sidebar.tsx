@@ -5,7 +5,15 @@ import { usePathname } from "next/navigation";
 import { ChartNoAxesColumn, PanelLeftClose, PanelLeftOpen, SquarePen, Trash2, UserRound } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { BrandMark } from "@/components/layout/brand-mark";
+import { SCENARIOS } from "@/lib/mock/scenarios";
 import type { Session } from "@/lib/types";
+
+function sessionSubtitle(session: Session): string {
+  const scenario = SCENARIOS.find((item) => item.id === session.scenarioId);
+  if (scenario?.orderLabel) return scenario.orderLabel;
+  const match = session.title.match(/(CB\d{12}|SKU-WH-\d+|YT\d+|YW\d+)/);
+  return match?.[1] ?? "未输入单号";
+}
 
 function isToday(timestamp: number): boolean {
   const date = new Date(timestamp);
@@ -148,11 +156,21 @@ function SessionGroup({
               type="button"
               onClick={() => onSelect(session.id)}
               className={cn(
-                "flex h-[34px] w-full items-center rounded-lg px-2 pr-8 text-left text-[13.5px] text-ink-2 hover:bg-fill",
-                session.id === activeId && "bg-fill font-medium text-ink",
+                "w-full rounded-lg px-2.5 py-1.5 pr-8 text-left leading-[1.45] hover:bg-fill",
+                session.id === activeId && "bg-fill",
               )}
             >
-              <span className="truncate">{session.title}</span>
+              <span
+                className={cn(
+                  "block truncate text-[13px] text-ink-2",
+                  session.id === activeId && "font-medium text-ink",
+                )}
+              >
+                {session.title}
+              </span>
+              <small className="block truncate font-mono text-[11px] leading-[1.5] text-faint">
+                {sessionSubtitle(session)}
+              </small>
             </button>
             <button
               type="button"

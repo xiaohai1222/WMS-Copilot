@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     llm_api_key: str = Field(default="", alias="LLM_API_KEY")
     llm_model: str = Field(default="deepseek-chat", alias="LLM_MODEL")
     llm_temperature: float = Field(default=0.1, alias="LLM_TEMPERATURE")
+    llm_enable_thinking: bool = Field(default=False, alias="LLM_ENABLE_THINKING")
 
     # ---------- Embedding ----------
     embedding_provider: str = Field(default="api", alias="EMBEDDING_PROVIDER")
@@ -87,7 +88,17 @@ class Settings(BaseSettings):
     rag_bm25_top_k: int = Field(default=12, alias="RAG_BM25_TOP_K")
     rag_rrf_k: int = Field(default=60, alias="RAG_RRF_K")
     rag_rerank_top_n: int = Field(default=5, alias="RAG_RERANK_TOP_N")
+    rag_cache_ttl_seconds: float = Field(default=120.0, alias="RAG_CACHE_TTL_SECONDS")
+    rag_cache_max_size: int = Field(default=128, alias="RAG_CACHE_MAX_SIZE")
+    rag_prefetch_enabled: bool = Field(default=True, alias="RAG_PREFETCH_ENABLED")
     http_timeout_seconds: float = Field(default=30.0, alias="RAG_HTTP_TIMEOUT_SECONDS")
+
+    # ---------- 生产防护与可观测 ----------
+    llm_timeout_seconds: float = Field(default=45.0, alias="LLM_TIMEOUT_SECONDS")
+    request_timeout_seconds: float = Field(default=120.0, alias="AGENT_REQUEST_TIMEOUT_SECONDS")
+    log_format: str = Field(default="json", alias="LOG_FORMAT")
+    log_level: str = Field(default="INFO", alias="LOG_LEVEL")
+    langfuse_enabled: bool = Field(default=True, alias="LANGFUSE_ENABLED")
 
 
 settings = Settings()
