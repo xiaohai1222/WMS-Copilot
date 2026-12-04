@@ -5,6 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { TabGroup, TabPanel } from "@/components/ui/tabs";
 import { useDataMode } from "@/components/providers/data-mode";
+import { RuleContent, resolveRuleBody } from "@/components/inspector/rule-content";
 import { fetchChunkDetail, type ChunkDetail } from "@/lib/api";
 import { TICKET_TYPE_LABEL } from "@/lib/constants";
 import { displayValue, formatCny } from "@/lib/format";
@@ -51,33 +52,21 @@ function FieldList({
   );
 }
 
-function HighlightedSnippet({ text, highlight }: { text: string; highlight?: string }) {
-  if (!highlight) return <>{text}</>;
-  const index = text.indexOf(highlight);
-  if (index < 0) return <>{text}</>;
-  return (
-    <>
-      {text.slice(0, index)}
-      <mark className="rounded bg-fill px-0.5 text-ink">{highlight}</mark>
-      {text.slice(index + highlight.length)}
-    </>
-  );
-}
-
 function FullChunkView({ detail }: { detail: ChunkDetail }) {
-  const before = detail.raw_content.slice(Math.max(0, detail.char_start - 80), detail.char_start);
-  const hit = detail.raw_content.slice(detail.char_start, detail.char_end) || detail.child_content;
-  const after = detail.raw_content.slice(detail.char_end, detail.char_end + 120);
+  const { body, highlight } = resolveRuleBody(detail);
+  const title = detail.doc_title?.trim();
+  const section = detail.section_title?.trim();
   return (
-    <div className="mt-3 rounded-lg bg-fill p-3 text-[13px] leading-relaxed text-ink-2">
-      <p className="mb-2 font-mono text-[11px] text-faint">{detail.chunk_uid}</p>
-      <p>
-        <span className="text-muted">{before}</span>
-        <mark className="rounded bg-white px-0.5 text-ink">{hit}</mark>
-        <span className="text-muted">{after}</span>
-      </p>
+    <div className="mt-3 rounded-lg border border-line bg-white p-3">
+      {title || section ? (
+        <div className="mb-3 space-y-0.5 border-b border-line pb-2">
+          {title ? <p className="text-[13px] font-semibold text-ink">{title}</p> : null}
+          {section ? <p className="text-[12px] text-muted">{section}</p> : null}
+        </div>
+      ) : null}
+      <RuleContent content={body} highlight={highlight} />
       {!detail.highlight_verified ? (
-        <p className="mt-2 text-[11px] text-under">偏移校验未通过，已回退到子切片原文。</p>
+        <p className="mt-2 text-[11px] text-under">偏移校验未通过，已按完整上下文回退展示。</p>
       ) : null}
     </div>
   );
@@ -189,16 +178,24 @@ export function InspectorPanel({
                         <span>{item.index}</span>
                         {item.doc_title}
                       </b>
-                      <p>
-                        <HighlightedSnippet text={item.snippet} highlight={hit ? item.highlight : undefined} />
-                      </p>
+                      {item.section ? (
+                        <p className="mt-1 ml-[15px] text-[11.5px] text-faint">{item.section}</p>
+                      ) : null}
+                      <div className="mt-1 ml-[15px]">
+                        <RuleContent
+                          content={item.snippet}
+                          highlight={hit ? item.highlight : undefined}
+                          className="space-y-1.5 text-[12.5px] text-muted"
+                        />
+                      </div>
                     </button>
                   );
                 })}
                 {active ? (
                   <div className="mt-2 px-2">
                     <p className="text-[11.5px] text-faint">
-                      {active.section} · {active.chunk_id}
+                      {active.doc_title}
+                      {active.section ? ` · ${active.section}` : ""}
                     </p>
                     {mode === "real" ? (
                       chunkView.status === "loading" ? (

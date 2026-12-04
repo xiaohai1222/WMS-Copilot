@@ -69,41 +69,35 @@ export function Workbench() {
   return (
     <div className="flex h-full min-h-0 overflow-hidden bg-canvas">
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-        {desk.hydrated ? (
-          empty ? (
-            <WelcomePanel
-              scenarios={desk.scenarios}
-              disabled={Boolean(streaming || waitingApproval)}
-              onScenario={startScenario}
-            />
-          ) : (
-            <MessageList
-              messages={messages}
-              onCite={openCitation}
-              onCiteHover={hoverCitation}
-              onCiteLeave={leaveCitation}
-              activeCite={shell.inspectorOpen ? liveCite : null}
-              onRetry={() => {
-                if (desk.activeSession) desk.retry(desk.activeSession.id);
-              }}
-              onApproval={(messageId, decision, payload) => {
-                if (!desk.activeSession) return;
-                desk.submitApproval(desk.activeSession.id, messageId, decision, payload);
-              }}
-            />
-          )
-        ) : (
-          <div className="flex min-h-0 flex-1 items-center justify-center text-sm text-muted">
-            正在恢复本地会话…
-          </div>
-        )}
-        {desk.hydrated ? (
-          <Composer
-            disabled={Boolean(streaming || waitingApproval)}
-            hint={waitingApproval ? "请先处理审批卡片，再继续提问。" : undefined}
-            onSend={desk.sendMessage}
+        {/* 首屏与 SSR 统一渲染 WelcomePanel，避免「正在恢复本地会话…」白屏；
+            hydrated 前后均为空会话态，不会触发 Hydration Mismatch。 */}
+        {!desk.hydrated || empty ? (
+          <WelcomePanel
+            scenarios={desk.scenarios}
+            disabled={Boolean(!desk.hydrated || streaming || waitingApproval)}
+            onScenario={startScenario}
           />
-        ) : null}
+        ) : (
+          <MessageList
+            messages={messages}
+            onCite={openCitation}
+            onCiteHover={hoverCitation}
+            onCiteLeave={leaveCitation}
+            activeCite={shell.inspectorOpen ? liveCite : null}
+            onRetry={() => {
+              if (desk.activeSession) desk.retry(desk.activeSession.id);
+            }}
+            onApproval={(messageId, decision, payload) => {
+              if (!desk.activeSession) return;
+              desk.submitApproval(desk.activeSession.id, messageId, decision, payload);
+            }}
+          />
+        )}
+        <Composer
+          disabled={Boolean(!desk.hydrated || streaming || waitingApproval)}
+          hint={waitingApproval ? "请先处理审批卡片，再继续提问。" : undefined}
+          onSend={desk.sendMessage}
+        />
       </div>
       <aside
         className={cn(
