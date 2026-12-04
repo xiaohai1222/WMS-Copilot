@@ -72,7 +72,7 @@ function createServer(manager = new Manager()) {
       if (req.method === 'GET' && url.pathname === '/api/agent-feed') {
         return json(manager.agentFeed());
       }
-      if (req.method === 'POST' && ['/api/action', '/api/events/clear', '/api/terminal'].includes(url.pathname)) {
+      if (req.method === 'POST' && ['/api/action', '/api/events/clear', '/api/terminal', '/api/sync-env'].includes(url.pathname)) {
         if (!String(req.headers['content-type'] || '').startsWith('application/json')) {
           return json({ error: '需要 JSON 请求' }, 415);
         }
@@ -90,6 +90,9 @@ function createServer(manager = new Manager()) {
         }
         if (url.pathname === '/api/terminal') {
           return json(await manager.openAgentTerminal(body.mode || 'both'));
+        }
+        if (url.pathname === '/api/sync-env') {
+          return json(manager.syncEnv({ reindexKb: Boolean(body.reindexKb) }), 202);
         }
         return json({ operation: manager.action(body.verb, body.target || 'all') }, 202);
       }

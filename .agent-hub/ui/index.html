@@ -57,7 +57,7 @@
       padding: 5px 10px; border-radius: 8px;
     }
     .ctrl-group label { font-size: 12px; color: var(--muted); white-space: nowrap; }
-    select, input[type="text"], textarea {
+    select, input[type="text"], input[type="number"], textarea {
       background: var(--panel-2);
       color: var(--text);
       border: 1px solid var(--border);
@@ -67,7 +67,7 @@
       font-family: inherit;
       outline: none;
     }
-    select:focus, input[type="text"]:focus, textarea:focus { border-color: var(--primary); }
+    select:focus, input[type="text"]:focus, input[type="number"]:focus, textarea:focus { border-color: var(--primary); }
     button {
       background: var(--primary);
       color: #fff;
@@ -128,6 +128,167 @@
     .badge.gui { background: rgba(245, 158, 11, 0.16); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.45); }
     .badge.disabled { background: rgba(239, 68, 68, 0.14); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35); }
     .badge.offline { background: rgba(100, 116, 139, 0.2); color: #cbd5e1; border: 1px solid rgba(100, 116, 139, 0.4); }
+    .badge.running { background: rgba(34, 197, 94, 0.2); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.6); }
+    .badge.failed { background: rgba(239, 68, 68, 0.2); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.55); }
+    .badge.failover { background: rgba(245, 158, 11, 0.2); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.55); }
+    .badge.pending { background: rgba(79, 140, 255, 0.16); color: #93c5fd; border: 1px solid rgba(79, 140, 255, 0.45); }
+
+    @keyframes hubPulse {
+      0%, 100% { opacity: 1; transform: scale(1); box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.7); }
+      50% { opacity: 0.75; transform: scale(1.12); box-shadow: 0 0 0 6px rgba(34, 197, 94, 0); }
+    }
+    .pulse-dot {
+      display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+      background: var(--green); animation: hubPulse 1.6s infinite;
+    }
+    .slot-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    }
+    .slot-badge {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+      background: rgba(100, 116, 139, 0.16); color: #cbd5e1; border: 1px solid rgba(100, 116, 139, 0.35);
+    }
+    .slot-badge.busy {
+      background: rgba(34, 197, 94, 0.18); color: #86efac; border-color: rgba(34, 197, 94, 0.6);
+      box-shadow: 0 0 10px rgba(34, 197, 94, 0.16);
+    }
+    .conc-box {
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+      padding-top: 9px;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    }
+    .conc-ctrl {
+      display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    }
+    .conc-ctrl input[type="number"] {
+      width: 58px; padding: 3px 6px; text-align: center; font-family: Consolas, monospace; font-size: 12.5px;
+    }
+
+    /* 动态并发任务泳道 + DAG 预演器 */
+    .sub-block {
+      background: #0e1427;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+    }
+    .sub-block + .sub-block { margin-top: 14px; }
+    .sub-head {
+      display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    .sub-title { font-size: 13.5px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+    .poll-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-size: 11.5px; color: var(--muted);
+      background: var(--panel-2); border: 1px solid var(--border);
+      padding: 3px 9px; border-radius: 999px;
+    }
+    .poll-pill.active { color: #86efac; border-color: rgba(34, 197, 94, 0.5); background: rgba(34, 197, 94, 0.12); }
+
+    .swimlane-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+      gap: 12px;
+    }
+    .run-card {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 13px;
+      display: flex; flex-direction: column; gap: 8px;
+      cursor: pointer;
+      transition: border-color 0.15s, box-shadow 0.15s;
+    }
+    .run-card:hover { border-color: var(--primary); }
+    .run-card.is-running {
+      border-color: rgba(34, 197, 94, 0.6);
+      box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.2) inset;
+    }
+    .run-card.has-violation {
+      border-color: rgba(239, 68, 68, 0.85);
+      box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.3) inset;
+    }
+    .run-card-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+    .run-card-title { font-weight: 700; font-size: 13.5px; }
+    .run-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: 12px; color: var(--muted); }
+    .file-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+    .file-tag {
+      font-family: Consolas, Monaco, monospace; font-size: 11.5px;
+      background: rgba(79, 140, 255, 0.1); color: #bfdbfe;
+      border: 1px solid rgba(79, 140, 255, 0.28);
+      padding: 1px 6px; border-radius: 5px; word-break: break-all;
+    }
+    .violation-alert {
+      background: rgba(239, 68, 68, 0.14);
+      border: 1px solid rgba(239, 68, 68, 0.55);
+      color: #fecaca; border-radius: 6px; padding: 6px 9px; font-size: 12px;
+    }
+    .failover-box {
+      background: rgba(245, 158, 11, 0.12);
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      color: #fde68a; border-radius: 6px; padding: 6px 9px; font-size: 12px;
+    }
+    .run-log-inline {
+      margin-top: 4px;
+      background: #070b16; border: 1px solid var(--border); border-radius: 6px;
+      padding: 10px; font-family: Consolas, Monaco, monospace; font-size: 11.5px; color: #cbd5e1;
+      max-height: 240px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+      cursor: text;
+    }
+
+    .dag-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+    .dag-editor {
+      width: 100%; font-family: Consolas, Monaco, monospace; font-size: 12.5px;
+      line-height: 1.5; resize: vertical;
+    }
+    .dag-summary {
+      margin-top: 12px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .summary-bar {
+      display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center;
+      background: var(--panel-2); border: 1px solid var(--border);
+      border-radius: 8px; padding: 9px 12px; font-size: 12.5px;
+    }
+    .load-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+    .load-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      background: rgba(79, 140, 255, 0.12); border: 1px solid rgba(79, 140, 255, 0.35);
+      color: #dbeafe; padding: 3px 9px; border-radius: 999px; font-size: 12px;
+    }
+    .conflict-banner {
+      background: rgba(245, 158, 11, 0.12);
+      border: 1px solid rgba(245, 158, 11, 0.5);
+      border-radius: 8px; padding: 10px 12px; font-size: 12.5px; color: #fde68a;
+    }
+    .conflict-banner ul { margin: 6px 0 0 18px; }
+    .conflict-banner li { margin-bottom: 3px; }
+    .ok-banner {
+      background: rgba(34, 197, 94, 0.1); border: 1px solid rgba(34, 197, 94, 0.35);
+      border-radius: 8px; padding: 8px 12px; font-size: 12.5px; color: #86efac;
+    }
+    .err-banner {
+      background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.5);
+      border-radius: 8px; padding: 10px 12px; font-size: 12.5px; color: #fecaca;
+    }
+    .waves-wrap { display: flex; flex-direction: column; gap: 10px; }
+    .wave-lane {
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 10px; padding: 12px;
+    }
+    .wave-head {
+      display: flex; justify-content: space-between; align-items: center;
+      margin-bottom: 10px; gap: 8px; flex-wrap: wrap;
+    }
+    .wave-title { font-weight: 700; font-size: 13.5px; color: #93c5fd; }
+    .wave-tasks {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 10px;
+    }
+    .wave-task-card {
+      background: var(--panel-2); border: 1px solid var(--border);
+      border-radius: 8px; padding: 10px 12px;
+      display: flex; flex-direction: column; gap: 6px;
+    }
 
     .reason { font-size: 12px; color: var(--muted); word-break: break-all; }
     .cap-box {
@@ -305,12 +466,60 @@
       <div class="role-table" id="rolesList"></div>
     </section>
 
-    <!-- 模块 3：调度台 + 日志 & 下班交接 -->
+    <!-- 模块 3：动态并发任务泳道（实时监控 + DAG 预演） -->
+    <section class="section" id="concurrencySection">
+      <div class="section-head">
+        <div>
+          <div class="section-title">3. 动态并发任务泳道（实时监控 + DAG 预演）</div>
+          <div class="section-sub">实时追踪多智能体并发槽位、独占文件越界检测与 Failover 轨迹，并支持提交 DAG 任务包进行无成本波次预演与后台并发执行。</div>
+        </div>
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+          <span class="poll-pill" id="pollStatusBadge">空闲 · 已暂停自动轮询</span>
+          <button class="small secondary" id="refreshSwimlaneBtn">刷新泳道</button>
+        </div>
+      </div>
+
+      <!-- 子区 A：实时并发泳道 -->
+      <div class="sub-block">
+        <div class="sub-head">
+          <div class="sub-title">
+            <span>实时并发泳道</span>
+            <span class="section-sub" id="activeRunsMeta">暂无活跃记录</span>
+          </div>
+          <span class="section-sub">点击任意任务卡片可展开 / 收起独立执行日志</span>
+        </div>
+        <div class="swimlane-grid" id="activeRunsGrid">
+          <div class="section-sub">正在加载并发任务状态...</div>
+        </div>
+      </div>
+
+      <!-- 子区 B：DAG 动态拆包调度预演器 -->
+      <div class="sub-block">
+        <div class="sub-head">
+          <div>
+            <div class="sub-title">DAG 动态拆包调度预演器</div>
+            <div class="section-sub">自动拓扑分波（Wave 1 / Wave 2）、检测文件冲突并自动串行化、动态均衡负载并可一键并发执行外部任务。</div>
+          </div>
+        </div>
+        <div class="dag-actions">
+          <button class="secondary" id="loadSampleDagBtn">载入 4 任务并发示例（含文件冲突自动串行演示）</button>
+          <button class="small secondary" id="formatDagBtn">格式化 JSON</button>
+          <button id="previewDagBtn">预演动态调度（不消耗额度）</button>
+          <button class="success" id="runDagBtn">并发执行外部任务</button>
+        </div>
+        <textarea class="dag-editor" id="dagPlanInput" rows="10" placeholder='粘贴或载入 DAG 计划 JSON，例如：{"name": "...", "tasks": [...]}'></textarea>
+        <div class="dag-summary" id="dagPreviewResult">
+          <div class="section-sub">点击「载入 4 任务并发示例」或输入自定义 DAG JSON 后，点击「预演动态调度」查看 Wave 分波泳道与文件冲突检测。</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 模块 4：调度台 + 日志 & 下班交接 -->
     <div class="two-col">
       <section class="section">
         <div class="section-head">
           <div>
-            <div class="section-title">3. 调度派单台</div>
+            <div class="section-title">4. 单任务调度派单台</div>
             <div class="section-sub">默认按上方路由自动选择智能体；如果路由落到总控自身，会生成带目录锁的标准化提示词。</div>
           </div>
         </div>
@@ -338,7 +547,7 @@
       <section class="section" style="display:flex; flex-direction:column; gap:14px;">
         <div>
           <div class="section-head" style="margin-bottom:8px;">
-            <div class="section-title">4. 跨电脑无缝交接（HANDOFF.md）</div>
+            <div class="section-title">5. 跨电脑无缝交接（HANDOFF.md）</div>
           </div>
           <div class="section-sub" style="margin-bottom:8px;">下班前写一句说明保存，再 `git push` 到 VPS；晚上回家 `git pull`，任何新总控打开即可接班。</div>
           <textarea id="handoffNote" rows="3" style="width:100%;" placeholder="例如：今天 Phase 2 RAG 与前端 Mock 已验完，晚上回家在家里电脑继续 Phase 3 LangGraph。"></textarea>
@@ -349,7 +558,7 @@
         </div>
 
         <div>
-          <div class="section-title" style="margin-bottom:8px;">5. 最近派单执行日志（.agent-hub/runs/）</div>
+          <div class="section-title" style="margin-bottom:8px;">6. 最近派单执行日志（.agent-hub/runs/）</div>
           <div class="runs-list" id="runsList"></div>
           <pre class="output" id="runLogViewer" style="max-height:130px; display:none;"></pre>
         </div>
@@ -361,6 +570,46 @@
 
   <script>
     let STATE = null;
+    let POLL_TIMER = null;
+    const OPEN_RUN_LOGS = new Map(); // runKey -> { logName, content, loading }
+
+    const SAMPLE_DAG_PLAN = {
+      name: "WMS-Copilot 4任务并发与文件冲突自动串行演示",
+      tasks: [
+        {
+          id: "t1_kb_sop",
+          title: "补齐异常单 SOP 规则知识库文档",
+          capability: "backend",
+          depends_on: [],
+          owned_files: ["data/kb_docs/demo_exception_sop.md"],
+          prompt: "（演示任务）完善异常单 SOP 规则说明文档。"
+        },
+        {
+          id: "t2_ui_badge",
+          title: "前端新增风险状态徽章组件",
+          capability: "frontend",
+          depends_on: [],
+          owned_files: ["apps/web/src/components/DemoRiskBadge.tsx"],
+          prompt: "（演示任务）实现风险状态徽章组件并对齐暗色样式。"
+        },
+        {
+          id: "t3_kb_cross_check",
+          title: "同步更新 SOP 索引与 Prompt 引用",
+          capability: "backend",
+          depends_on: [],
+          owned_files: ["data/kb_docs/demo_exception_sop.md", "apps/agent/prompts/demo_sop_prompt.py"],
+          prompt: "（演示任务）由于与 t1_kb_sop 独占文件重叠，调度器会自动串行到下一 Wave。"
+        },
+        {
+          id: "t4_eval_review",
+          title: "验收双端联动与回归评测报告",
+          capability: "reviewer",
+          depends_on: ["t1_kb_sop", "t2_ui_badge"],
+          owned_files: ["docs/review_demo_concurrency.md"],
+          prompt: "（演示任务）待 t1 与 t2 完成后进行代码审查与结论落盘。"
+        }
+      ]
+    };
 
     function showToast(msg) {
       const el = document.getElementById("toast");
@@ -390,12 +639,247 @@
       }[m]));
     }
 
+    function basenameOf(filePath) {
+      if (!filePath) return "";
+      const parts = String(filePath).split(/[\\/]/).filter(Boolean);
+      return parts.length ? parts[parts.length - 1] : "";
+    }
+
     function badgeFor(info) {
       if (info.is_host) return `<span class="badge host">总控主体</span>`;
       if (info.disabled) return `<span class="badge disabled">已设为暂不使用</span>`;
       if (info.status === "available_cli") return `<span class="badge online">CLI 在线可派单</span>`;
       if (info.status === "gui_only") return `<span class="badge gui">仅桌面 GUI</span>`;
       return `<span class="badge offline">本机未安装</span>`;
+    }
+
+    function slotBadgeHtml(info) {
+      const active = Number(info.active_slots ?? 0);
+      const maxConc = Number(info.max_concurrency ?? info.default_max_concurrency ?? 2);
+      const isBusy = active > 0;
+      return `<span class="slot-badge ${isBusy ? "busy" : ""}">${isBusy ? '<span class="pulse-dot"></span>' : ""}并发槽位: ${active} / ${maxConc}</span>`;
+    }
+
+    function runStatusBadge(status) {
+      const st = String(status || "unknown").toLowerCase();
+      if (st === "running") {
+        return `<span class="badge running"><span class="pulse-dot"></span>运行中</span>`;
+      }
+      if (["completed", "succeeded", "success", "done", "ok"].includes(st)) {
+        return `<span class="badge online">已完成</span>`;
+      }
+      if (["failed", "error", "timeout", "crashed"].includes(st)) {
+        return `<span class="badge failed">失败</span>`;
+      }
+      if (["pending_host", "host_required", "manual_host", "awaiting_host", "host_subagent", "host_fallback"].includes(st)) {
+        return `<span class="badge host">待总控执行</span>`;
+      }
+      if (["failed_over", "failover", "retried"].includes(st)) {
+        return `<span class="badge failover">已故障转移</span>`;
+      }
+      if (["dry_run", "planned", "pending", "queued"].includes(st)) {
+        return `<span class="badge pending">${st === "dry_run" ? "预演" : "排队中"}</span>`;
+      }
+      return `<span class="badge offline">${escapeHtml(status || "未知")}</span>`;
+    }
+
+    function formatFailoverItem(item) {
+      if (typeof item === "string") return item;
+      if (!item || typeof item !== "object") return String(item ?? "");
+      const from = item.from || item.from_agent || item.failed_agent || item.agent || "?";
+      const to = item.to || item.to_agent || item.fallback_agent || item.next_agent || "";
+      const reason = item.reason || item.error || item.message || "";
+      const head = to ? `${from} → ${to}` : `${from}`;
+      return reason ? `${head}（${reason}）` : head;
+    }
+
+    function renderRunsList(runs) {
+      const runsList = document.getElementById("runsList");
+      if (!runs || !runs.length) {
+        runsList.innerHTML = `<div class="section-sub">暂无外部派单执行记录</div>`;
+      } else {
+        runsList.innerHTML = runs.map(r => `
+          <div class="run-item" onclick="openRunLog('${escapeHtml(r.name)}')">
+            <span class="mono">${escapeHtml(r.name)}</span>
+            <span class="section-sub">${escapeHtml(r.mtime)} (${r.size}B)</span>
+          </div>
+        `).join("");
+      }
+    }
+
+    function renderActiveRuns(state) {
+      const activeRuns = (state && state.active_runs) || { updated_at: "", plan_id: null, runs: [] };
+      const runs = Array.isArray(activeRuns.runs) ? activeRuns.runs : [];
+      const runningCount = runs.filter(r => String(r.status || "").toLowerCase() === "running").length;
+
+      const metaEl = document.getElementById("activeRunsMeta");
+      const metaParts = [`共 ${runs.length} 条`, `运行中 ${runningCount} 条`];
+      if (activeRuns.plan_id) metaParts.push(`Plan: ${activeRuns.plan_id}`);
+      if (activeRuns.updated_at) metaParts.push(`更新于 ${activeRuns.updated_at}`);
+      metaEl.textContent = metaParts.join(" ｜ ");
+
+      const pollBadge = document.getElementById("pollStatusBadge");
+      if (runningCount > 0) {
+        pollBadge.className = "poll-pill active";
+        pollBadge.innerHTML = `<span class="pulse-dot"></span>检测到 ${runningCount} 个运行中任务 · 每 3 秒自动刷新`;
+      } else {
+        pollBadge.className = "poll-pill";
+        pollBadge.textContent = "空闲 · 已暂停自动轮询";
+      }
+
+      const grid = document.getElementById("activeRunsGrid");
+      if (!runs.length) {
+        grid.innerHTML = `<div class="section-sub">暂无并发任务运行记录，可在下方「DAG 动态拆包调度预演器」载入示例体验，或通过 CLI 执行 plan-run。</div>`;
+        return;
+      }
+
+      grid.innerHTML = runs.map((r, idx) => {
+        const runKey = String(r.run_id || `${r.plan_id || "p"}_${r.task_id || idx}`);
+        const stLower = String(r.status || "").toLowerCase();
+        const isRunning = stLower === "running";
+        const violations = Array.isArray(r.boundary_violations) ? r.boundary_violations.filter(Boolean) : [];
+        const hasViolation = violations.length > 0;
+        const failovers = Array.isArray(r.failover_history) ? r.failover_history.filter(Boolean) : [];
+        const ownedFiles = Array.isArray(r.owned_files) ? r.owned_files.filter(Boolean) : [];
+        const dependsOn = Array.isArray(r.depends_on) ? r.depends_on.filter(Boolean) : [];
+        const logName = basenameOf(r.log_file);
+        const durText = (r.duration_seconds !== undefined && r.duration_seconds !== null && r.duration_seconds !== "")
+          ? `${Number(r.duration_seconds).toFixed(1)}s`
+          : (isRunning ? "计时中..." : "-");
+        const rcText = (r.returncode !== undefined && r.returncode !== null) ? `exit=${r.returncode}` : "";
+        const openState = OPEN_RUN_LOGS.get(runKey);
+
+        const filesHtml = ownedFiles.length
+          ? ownedFiles.map(f => `<span class="file-tag">${escapeHtml(f)}</span>`).join("")
+          : `<span class="section-sub">未声明独占文件</span>`;
+
+        const violationHtml = hasViolation
+          ? `<div class="violation-alert"><strong>⚠ 越界文件修改告警：</strong>${violations.map(v => `<span class="mono" style="color:#fecaca;">${escapeHtml(v)}</span>`).join("、")}</div>`
+          : "";
+
+        const failoverHtml = failovers.length
+          ? `<div class="failover-box"><strong>⇄ Failover 切换轨迹：</strong>${failovers.map(f => escapeHtml(formatFailoverItem(f))).join(" → ")}</div>`
+          : "";
+
+        const logPanelHtml = openState
+          ? `<pre class="run-log-inline" onclick="event.stopPropagation()">${escapeHtml(openState.loading ? "正在读取独立日志..." : openState.content)}</pre>`
+          : "";
+
+        return `
+          <div class="run-card ${isRunning ? "is-running" : ""} ${hasViolation ? "has-violation" : ""}"
+               onclick="toggleActiveRunLog('${encodeURIComponent(runKey)}', '${encodeURIComponent(logName)}')">
+            <div class="run-card-top">
+              <div>
+                <div class="run-card-title">${escapeHtml(r.title || r.task_id || runKey)}</div>
+                <div class="agent-id">任务 ID: ${escapeHtml(r.task_id || "-")} ${r.plan_id ? `· ${escapeHtml(r.plan_id)}` : ""}</div>
+              </div>
+              ${runStatusBadge(r.status)}
+            </div>
+            <div class="run-meta">
+              <span>分配 Agent: <strong style="color:#e5ecff;">${escapeHtml(r.agent || "未分配")}</strong></span>
+              <span>能力: <span class="mono">${escapeHtml(r.capability || "-")}</span></span>
+              <span>模式: ${escapeHtml(r.execution_mode || "-")}</span>
+              <span>耗时: ${escapeHtml(durText)} ${rcText ? `(${escapeHtml(rcText)})` : ""}</span>
+              ${r.pid ? `<span>PID: ${escapeHtml(r.pid)}</span>` : ""}
+            </div>
+            ${dependsOn.length ? `<div class="section-sub">依赖前置：${dependsOn.map(d => `<span class="mono">${escapeHtml(d)}</span>`).join(", ")}</div>` : ""}
+            <div>
+              <div class="section-sub" style="margin-bottom:4px;">独占文件清单：</div>
+              <div class="file-tags">${filesHtml}</div>
+            </div>
+            ${violationHtml}
+            ${failoverHtml}
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-top:2px;">
+              <span class="section-sub">${r.started_at ? `开始: ${escapeHtml(r.started_at)}` : ""}</span>
+              <span class="mono" style="font-size:11.5px;">${logName ? (openState ? "▲ 收起日志" : "▼ 点击查看日志") : "暂无日志文件"}</span>
+            </div>
+            ${logPanelHtml}
+          </div>
+        `;
+      }).join("");
+    }
+
+    async function toggleActiveRunLog(encodedKey, encodedLogName) {
+      const runKey = decodeURIComponent(encodedKey);
+      const logName = decodeURIComponent(encodedLogName);
+      if (OPEN_RUN_LOGS.has(runKey)) {
+        OPEN_RUN_LOGS.delete(runKey);
+        if (STATE) renderActiveRuns(STATE);
+        return;
+      }
+      if (!logName) {
+        showToast("该任务暂未生成独立日志文件");
+        return;
+      }
+      OPEN_RUN_LOGS.set(runKey, { logName, content: "", loading: true });
+      if (STATE) renderActiveRuns(STATE);
+      try {
+        const data = await apiGet(`/api/runs/${encodeURIComponent(logName)}`);
+        OPEN_RUN_LOGS.set(runKey, {
+          logName,
+          content: data.ok ? (data.content || "(日志内容为空)") : (data.error || "读取日志失败"),
+          loading: false,
+        });
+      } catch (err) {
+        OPEN_RUN_LOGS.set(runKey, { logName, content: `读取日志异常: ${err}`, loading: false });
+      }
+      if (STATE) renderActiveRuns(STATE);
+    }
+
+    function updateAgentSlotBadges(probe) {
+      const agents = (probe && probe.agents) || {};
+      Object.entries(agents).forEach(([id, info]) => {
+        const safeId = (typeof CSS !== "undefined" && CSS.escape) ? CSS.escape(id) : String(id).replace(/"/g, '\\"');
+        const holder = document.querySelector(`[data-slot-agent="${safeId}"]`);
+        if (holder) {
+          holder.innerHTML = slotBadgeHtml(info);
+        }
+      });
+    }
+
+    function syncPolling(state) {
+      const runs = (state && state.active_runs && Array.isArray(state.active_runs.runs)) ? state.active_runs.runs : [];
+      const hasRunning = runs.some(r => String(r.status || "").toLowerCase() === "running");
+      if (hasRunning && !POLL_TIMER) {
+        POLL_TIMER = setInterval(lightRefreshState, 3000);
+      } else if (!hasRunning && POLL_TIMER) {
+        clearInterval(POLL_TIMER);
+        POLL_TIMER = null;
+      }
+    }
+
+    async function lightRefreshState() {
+      try {
+        const hostSel = document.getElementById("hostSelect");
+        const hostParam = hostSel ? hostSel.value : "";
+        const q = hostParam ? `?host=${encodeURIComponent(hostParam)}` : "";
+        const data = await apiGet(`/api/state${q}`);
+        if (!data.ok) return;
+        STATE = data;
+        updateAgentSlotBadges(data.probe);
+        // 若用户有展开运行中任务日志，同步刷新其日志尾部内容
+        const runs = (data.active_runs && Array.isArray(data.active_runs.runs)) ? data.active_runs.runs : [];
+        for (let idx = 0; idx < runs.length; idx++) {
+          const r = runs[idx];
+          const runKey = String(r.run_id || `${r.plan_id || "p"}_${r.task_id || idx}`);
+          if (OPEN_RUN_LOGS.has(runKey)) {
+            const logName = basenameOf(r.log_file);
+            if (logName) {
+              try {
+                const logData = await apiGet(`/api/runs/${encodeURIComponent(logName)}`);
+                if (logData.ok) {
+                  OPEN_RUN_LOGS.set(runKey, { logName, content: logData.content || "(日志内容为空)", loading: false });
+                }
+              } catch (_) {}
+            }
+          }
+        }
+        renderActiveRuns(data);
+        renderRunsList(data.runs);
+        syncPolling(data);
+      } catch (_) {
+        // 静默忽略偶发网络抖动，下个周期重试
+      }
     }
 
     function renderAll(state) {
@@ -423,6 +907,9 @@
           return `<label class="chip"><input type="checkbox" data-cap-agent="${escapeHtml(id)}" value="${escapeHtml(r)}" ${checked} />${escapeHtml(roleTitle)} (${escapeHtml(r)})</label>`;
         }).join("");
 
+        const maxConc = Number(info.max_concurrency ?? info.default_max_concurrency ?? 2);
+        const defConc = Number(info.default_max_concurrency ?? maxConc);
+
         const toggleBtn = info.is_host
           ? `<span class="section-sub">当前正在担任总控主体</span>`
           : (info.disabled
@@ -438,7 +925,19 @@
               </div>
               ${badgeFor(info)}
             </div>
+            <div class="slot-row">
+              <span data-slot-agent="${escapeHtml(id)}">${slotBadgeHtml(info)}</span>
+              <span class="section-sub">默认上限: ${defConc}</span>
+            </div>
             <div class="reason">${escapeHtml(info.reason)}</div>
+            <div class="conc-box">
+              <span class="cap-label">最大并发数 (1~8)：</span>
+              <div class="conc-ctrl">
+                <input type="number" min="1" max="8" id="conc_${escapeHtml(id)}" value="${maxConc}" />
+                <button class="small secondary" onclick="saveAgentConcurrency('${escapeHtml(id)}', 'local')">仅本机</button>
+                <button class="small" onclick="saveAgentConcurrency('${escapeHtml(id)}', 'repo')">同步仓库</button>
+              </div>
+            </div>
             <div class="cap-box">
               <div class="cap-label">配置它能干啥（勾选允许承接的角色）：</div>
               <div class="cap-chips">${capChips}</div>
@@ -480,7 +979,11 @@
         `;
       }).join("");
 
-      // 3. 派单下拉框
+      // 3. 实时并发任务泳道 + 轮询同步
+      renderActiveRuns(state);
+      syncPolling(state);
+
+      // 4. 派单下拉框
       const dRole = document.getElementById("dispatchRole");
       const prevRole = dRole.value;
       dRole.innerHTML = roles.map(r => `<option value="${escapeHtml(r)}">${escapeHtml(routing.roles[r].title)} [${escapeHtml(r)}]</option>`).join("");
@@ -490,25 +993,187 @@
       dAgent.innerHTML = `<option value="">自动按上方路由智能调度（推荐）</option>` +
         Object.entries(agents).map(([id, a]) => `<option value="${escapeHtml(id)}">强制指定：${escapeHtml(a.display_name)} (${escapeHtml(id)})</option>`).join("");
 
-      // 4. 交接预览 & 日志列表
+      // 5. 交接预览 & 日志列表
       document.getElementById("handoffPreview").textContent = handoff || "暂无交接记录，下班前可写一条保存。";
-      const runsList = document.getElementById("runsList");
-      if (!runs || !runs.length) {
-        runsList.innerHTML = `<div class="section-sub">暂无外部派单执行记录</div>`;
-      } else {
-        runsList.innerHTML = runs.map(r => `
-          <div class="run-item" onclick="openRunLog('${escapeHtml(r.name)}')">
-            <span class="mono">${escapeHtml(r.name)}</span>
-            <span class="section-sub">${escapeHtml(r.mtime)} (${r.size}B)</span>
-          </div>
-        `).join("");
+      renderRunsList(runs);
+    }
+
+    function renderDagScheduleResult(data) {
+      const box = document.getElementById("dagPreviewResult");
+      if (!data || data.ok === false) {
+        box.innerHTML = `<div class="err-banner"><strong>调度预演失败：</strong>${escapeHtml((data && data.error) || "未知错误")}</div>`;
+        return;
       }
+
+      const waves = Array.isArray(data.waves) ? data.waves : [];
+      const conflicts = Array.isArray(data.auto_serialized_conflicts) ? data.auto_serialized_conflicts : [];
+      const loadSummary = data.agent_load_summary && typeof data.agent_load_summary === "object" ? data.agent_load_summary : {};
+      const totalTasks = waves.reduce((sum, w) => sum + ((w.tasks && w.tasks.length) || 0), 0);
+
+      const loadPills = Object.entries(loadSummary).map(([agentId, val]) => {
+        let label = "";
+        if (typeof val === "number" || typeof val === "string") {
+          label = `${val} 项任务`;
+        } else if (val && typeof val === "object") {
+          const assigned = val.assigned ?? val.tasks ?? val.count ?? val.planned ?? 0;
+          const cap = val.max_concurrency ?? val.capacity;
+          label = cap !== undefined ? `${assigned} 项 (并发上限 ${cap})` : `${assigned} 项`;
+        } else {
+          label = String(val ?? "-");
+        }
+        return `<span class="load-pill"><strong>${escapeHtml(agentId)}</strong><span>${escapeHtml(label)}</span></span>`;
+      }).join("");
+
+      const conflictHtml = conflicts.length
+        ? `<div class="conflict-banner">
+            <strong>⚠ 检测到 ${conflicts.length} 处独占文件冲突，已自动串行化分波：</strong>
+            <ul>
+              ${conflicts.map(c => {
+                const overlap = Array.isArray(c.overlap) ? c.overlap.join(", ") : String(c.overlap || "");
+                return `<li><span class="mono">${escapeHtml(c.task_a)}</span> 与 <span class="mono">${escapeHtml(c.task_b)}</span> 文件重叠：<span class="mono" style="color:#fde68a;">${escapeHtml(overlap)}</span> → ${escapeHtml(c.action || "自动串行推入后续 Wave")}</li>`;
+              }).join("")}
+            </ul>
+          </div>`
+        : `<div class="ok-banner">✓ 未检测到独占文件冲突，所有同波次任务均可安全并行写入。</div>`;
+
+      const wavesHtml = waves.length
+        ? `<div class="waves-wrap">
+            ${waves.map(w => {
+              const tasks = Array.isArray(w.tasks) ? w.tasks : [];
+              return `
+                <div class="wave-lane">
+                  <div class="wave-head">
+                    <span class="wave-title">Wave ${escapeHtml(w.wave)}</span>
+                    <span class="section-sub">本波次并行任务数：${tasks.length}</span>
+                  </div>
+                  <div class="wave-tasks">
+                    ${tasks.map(t => {
+                      const isCli = t.execution_mode === "dispatch_cli";
+                      const modeBadge = isCli
+                        ? `<span class="badge online">CLI 并发 → ${escapeHtml(t.assigned_to)}</span>`
+                        : `<span class="badge host">总控接手 → ${escapeHtml(t.assigned_to)}</span>`;
+                      const fallbacks = Array.isArray(t.fallback_candidates) ? t.fallback_candidates : [];
+                      const owned = Array.isArray(t.owned_files) ? t.owned_files : [];
+                      const deps = Array.isArray(t.depends_on) ? t.depends_on : [];
+                      return `
+                        <div class="wave-task-card">
+                          <div class="run-card-top">
+                            <div>
+                              <div class="run-card-title">${escapeHtml(t.title || t.id)}</div>
+                              <div class="agent-id">${escapeHtml(t.id)} · 能力 [${escapeHtml(t.capability || "-")}]</div>
+                            </div>
+                            ${modeBadge}
+                          </div>
+                          ${deps.length ? `<div class="section-sub">依赖：${deps.map(d => `<span class="mono">${escapeHtml(d)}</span>`).join(", ")}</div>` : ""}
+                          <div class="file-tags">
+                            ${owned.length ? owned.map(f => `<span class="file-tag">${escapeHtml(f)}</span>`).join("") : `<span class="section-sub">未声明独占文件</span>`}
+                          </div>
+                          ${fallbacks.length ? `<div class="section-sub">候选降级链：<span class="mono">${escapeHtml(fallbacks.join(" → "))}</span></div>` : ""}
+                          ${t.decision_reason ? `<div class="trace-line">调度理由：${escapeHtml(t.decision_reason)}</div>` : ""}
+                        </div>
+                      `;
+                    }).join("")}
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>`
+        : `<div class="section-sub">调度结果中未包含任何 Wave。</div>`;
+
+      box.innerHTML = `
+        <div class="summary-bar">
+          <span><strong>计划：</strong>${escapeHtml(data.name || "未命名计划")}</span>
+          <span><strong>Plan ID：</strong><span class="mono">${escapeHtml(data.plan_id || "-")}</span></span>
+          <span><strong>总控：</strong><span class="mono">${escapeHtml(data.host || "-")}</span></span>
+          <span><strong>分波：</strong>${waves.length} 波 / ${totalTasks} 任务</span>
+          ${loadPills ? `<div class="load-pills">${loadPills}</div>` : ""}
+        </div>
+        ${conflictHtml}
+        ${wavesHtml}
+      `;
+    }
+
+    function parseDagInputOrToast() {
+      const raw = document.getElementById("dagPlanInput").value.trim();
+      if (!raw) {
+        showToast("请先载入示例或输入 DAG 计划 JSON");
+        return null;
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          showToast("DAG 计划必须为 JSON 对象");
+          return null;
+        }
+        return parsed;
+      } catch (err) {
+        showToast(`JSON 格式有误：${err.message}`);
+        document.getElementById("dagPreviewResult").innerHTML =
+          `<div class="err-banner"><strong>JSON 解析失败：</strong>${escapeHtml(err.message)}</div>`;
+        return null;
+      }
+    }
+
+    async function previewDagSchedule() {
+      const plan = parseDagInputOrToast();
+      if (!plan) return;
+      const host = document.getElementById("hostSelect").value;
+      const box = document.getElementById("dagPreviewResult");
+      box.innerHTML = `<div class="section-sub">正在计算动态拓扑分波与文件冲突检测...</div>`;
+      const data = await apiPost("/api/plan/schedule", { plan, host });
+      renderDagScheduleResult(data);
+      if (data.ok) {
+        showToast(`预演完成：共 ${(data.waves || []).length} 个波次`);
+      }
+    }
+
+    async function runDagPlan() {
+      const plan = parseDagInputOrToast();
+      if (!plan) return;
+      const host = document.getElementById("hostSelect").value;
+      const okConfirm = window.confirm(
+        "确认启动后台并发执行吗？\n\n系统将按 DAG 波次并发调用外部 CLI 智能体执行（会消耗对应 CLI 额度）；分配给总控自身的任务会标记为待总控执行。是否继续？"
+      );
+      if (!okConfirm) return;
+      const data = await apiPost("/api/plan/run", { plan, host, dry_run: false });
+      if (!data.ok) {
+        renderDagScheduleResult(data.schedule || data);
+        showToast(data.error || "启动并发执行失败");
+        return;
+      }
+      if (data.schedule) {
+        renderDagScheduleResult(data.schedule);
+      }
+      showToast(`已后台启动并发计划 ${data.plan_id || ""}，实时泳道自动追踪中`);
+      await loadState(host);
     }
 
     async function loadState(hostParam) {
       const q = hostParam ? `?host=${encodeURIComponent(hostParam)}` : "";
       const data = await apiGet(`/api/state${q}`);
       if (data.ok) renderAll(data);
+    }
+
+    async function saveAgentConcurrency(agentId, saveScope) {
+      const host = document.getElementById("hostSelect").value;
+      const inputEl = document.getElementById(`conc_${agentId}`);
+      const val = parseInt(inputEl ? inputEl.value : "", 10);
+      if (!Number.isInteger(val) || val < 1 || val > 8) {
+        showToast("最大并发数必须为 1~8 之间的整数");
+        return;
+      }
+      const data = await apiPost("/api/config/agent-concurrency", {
+        agent_id: agentId,
+        max_concurrency: val,
+        save_scope: saveScope,
+        host,
+      });
+      if (data.ok) {
+        renderAll(data);
+        showToast(`已将 ${agentId} 最大并发数设为 ${val}（${saveScope === "repo" ? "同步仓库" : "仅本机"}）`);
+      } else {
+        showToast(data.error || "保存并发数失败");
+      }
     }
 
     async function toggleAgent(agentId, disabled) {
@@ -631,6 +1296,23 @@
 
     document.getElementById("dryRunBtn").addEventListener("click", () => runDispatch(true));
     document.getElementById("realDispatchBtn").addEventListener("click", () => runDispatch(false));
+    document.getElementById("refreshSwimlaneBtn").addEventListener("click", async () => {
+      await lightRefreshState();
+      showToast("已刷新实时并发任务泳道");
+    });
+    document.getElementById("loadSampleDagBtn").addEventListener("click", async () => {
+      document.getElementById("dagPlanInput").value = JSON.stringify(SAMPLE_DAG_PLAN, null, 2);
+      showToast("已载入 4 任务并发示例，正在自动预演...");
+      await previewDagSchedule();
+    });
+    document.getElementById("formatDagBtn").addEventListener("click", () => {
+      const plan = parseDagInputOrToast();
+      if (!plan) return;
+      document.getElementById("dagPlanInput").value = JSON.stringify(plan, null, 2);
+      showToast("JSON 已格式化");
+    });
+    document.getElementById("previewDagBtn").addEventListener("click", previewDagSchedule);
+    document.getElementById("runDagBtn").addEventListener("click", runDagPlan);
     document.getElementById("saveHandoffBtn").addEventListener("click", async () => {
       const note = document.getElementById("handoffNote").value.trim();
       const host = document.getElementById("hostSelect").value;

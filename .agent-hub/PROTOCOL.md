@@ -30,4 +30,20 @@
 - **新增未来智能体（如 Gemini CLI / Qwen Code / Aider）**：
   - 只需在 `.agent-hub/registry.json` 新增一段工具定义，并在 `.agent-hub/routing.json` 里把它排进对应角色的 `prefer` 列表即可，**零 Python 代码改动**。
 - **单机个性化配置（不污染 Git）**：
-  - 使用 `python .agent-hub/bin/hub.py config ...` 修改当前电脑的启用/禁用开关或角色首选，自动写入被 `.gitignore` 忽略的 `.agent-hub/local.override.json`。
+  - 使用 `python .agent-hub/bin/hub.py config ...` 修改当前电脑的启用/禁用开关、并发槽位上限（`set-concurrency`）或角色首选，自动写入被 `.gitignore` 忽略的 `.agent-hub/local.override.json`。
+
+---
+
+## 三、动态 DAG 分片并行协作规范（多任务提速与防冲突）
+
+当需求可拆分为多个相对独立的子任务（无论全后端、全前端还是跨栈）时，总控不再按固定工具硬绑角色，而是使用动态 DAG 并发调度内核提速交付：
+
+1. **DAG 拆片与文件级互斥锁（`owned_files`）**：
+   - 每个子任务在计划 JSON 中显式声明 `id`、`capability`、`depends_on` 与独占修改范围 `owned_files`（支持精确文件、目录前缀 `dir/` 或 `dir/**`、通配符）。
+   - 先执行 `python .agent-hub/bin/hub.py schedule --plan-file <plan.json> --host <host>` 预演：若同波次内两个任务存在 `owned_files` 重叠，调度器会**自动串行延后**并记录 `auto_serialized_conflicts`；存在循环依赖则直接拦截。
+2. **动态能力选将、并发槽位与 Auto-Failover**：
+   - 调度器彻底解耦工具与角色：凡未禁用且在线具备对应 `capability`（如在网页或 `config set-caps` 给 Cursor 勾上 `backend`）的 Agent 均纳入候选池，并按 `max_concurrency`（默认 Antigravity 3、其余 2，可用 `config set-concurrency` 调整至 1~8）自动负载均衡溢出。
+   - 执行 `python .agent-hub/bin/hub.py run-plan --plan-file <plan.json> --host <host>`：波次内 `dispatch_cli` 任务多线程并行派发，任一 CLI 失败自动 Failover 至下一可用 CLI，全失败则降级给总控兜底；`host_self` 任务登记为 `pending_host`，由总控拉起内部子 Agent 同步并行。
+3. **波次越界核查与 Fan-in 统一构建验收**：
+   - 每个波次结束后，调度器对比波次前后 `git status --porcelain`，若出现超出本波次 `owned_files` 的变动文件即输出 `boundary_violations` 告警。
+   - 全部波次收口后，必须由总控执行 **Fan-in 统一构建、静态检查与端到端/单测验收**，确认无跨文件契约断裂后再统一回写大纲并向用户汇报。

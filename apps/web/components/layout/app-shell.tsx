@@ -15,6 +15,10 @@ export function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
 
+  if (pathname.startsWith("/login") || pathname.startsWith("/admin")) {
+    return <div className="h-full min-h-0 overflow-hidden bg-white">{children}</div>;
+  }
+
   function openDesk() {
     if (pathname !== "/") router.push("/");
   }
@@ -40,7 +44,10 @@ export function AppShell({ children }: { children: ReactNode }) {
       onToggle={() => shell.setMobileNavOpen(false)}
       onNewChat={newChat}
       onSelect={selectSession}
-      onDelete={desk.deleteSession}
+      onDelete={(id) => void desk.deleteSession(id)}
+      onRename={(id, title) => void desk.renameSession(id, title)}
+      onTogglePin={(id) => void desk.togglePinSession(id)}
+      onToggleArchive={(id) => void desk.toggleArchiveSession(id)}
     />
   );
 
@@ -59,7 +66,10 @@ export function AppShell({ children }: { children: ReactNode }) {
           onToggle={shell.toggleSidebar}
           onNewChat={newChat}
           onSelect={selectSession}
-          onDelete={desk.deleteSession}
+          onDelete={(id) => void desk.deleteSession(id)}
+          onRename={(id, title) => void desk.renameSession(id, title)}
+          onTogglePin={(id) => void desk.togglePinSession(id)}
+          onToggleArchive={(id) => void desk.toggleArchiveSession(id)}
         />
       </aside>
       <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-canvas">

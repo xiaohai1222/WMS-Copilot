@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import { AppShell } from "@/components/layout/app-shell";
+import { AuthProvider } from "@/components/providers/auth-provider";
 import { DataModeProvider } from "@/components/providers/data-mode";
 import { ShellChromeProvider } from "@/components/providers/shell-chrome";
 import { WorkbenchProvider } from "@/components/providers/workbench-state";
@@ -26,11 +27,13 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
     <html lang="zh-CN" className={`${geistSans.variable} ${geistMono.variable} h-full h-dvh antialiased`}>
       <body className="h-full h-dvh min-h-0 overflow-hidden bg-white">
         <DataModeProvider>
-          <ShellChromeProvider>
-            <WorkbenchProvider>
-              <AppShell>{children}</AppShell>
-            </WorkbenchProvider>
-          </ShellChromeProvider>
+          <AuthProvider>
+            <ShellChromeProvider>
+              <WorkbenchProvider>
+                <AppShell>{children}</AppShell>
+              </WorkbenchProvider>
+            </ShellChromeProvider>
+          </AuthProvider>
         </DataModeProvider>
       </body>
     </html>

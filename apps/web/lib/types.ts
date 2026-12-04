@@ -163,6 +163,66 @@ export interface AssistantMessage {
 
 export type ChatMessage = UserMessage | AssistantMessage;
 
+export type UserRole = "operator" | "developer" | "admin";
+
+export interface UserOut {
+  id: number;
+  username: string;
+  display_name: string;
+  role: UserRole;
+  is_active: boolean;
+  allowed_tenants: string[];
+  created_at: string;
+}
+
+export interface WorkspaceOut {
+  id: number;
+  slug: string;
+  name: string;
+  description: string;
+  is_default: boolean;
+  repo_count: number;
+  datasource_count: number;
+  created_at: string;
+}
+
+export interface ThreadMetaOut {
+  thread_id: string;
+  workspace_id: number;
+  title: string;
+  is_pinned: boolean;
+  is_archived: boolean;
+  last_message_preview: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ThreadStateMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface AdminSettings {
+  llm_model: string;
+  llm_temperature: number;
+  llm_enable_thinking: boolean;
+  default_retrieval_mode: "vector_only" | "hybrid" | "hybrid_rerank";
+  llm_timeout_seconds: number;
+  request_timeout_seconds: number;
+  llm_base_url: string;
+  embedding_model: string;
+  rerank_model: string;
+  api_key_configured: boolean;
+}
+
+export interface KbDocMeta {
+  filename: string;
+  title: string;
+  size_bytes: number;
+  updated_at: string;
+  chunk_count: number;
+}
+
 export interface Session {
   id: string;
   title: string;
@@ -170,6 +230,13 @@ export interface Session {
   messages: ChatMessage[];
   snapshot: OpsSnapshot;
   updatedAt: number;
+  workspaceId?: number;
+  isPinned?: boolean;
+  isArchived?: boolean;
+  lastMessagePreview?: string;
+  createdAt?: number;
+  /** 是否已从网关拉取过完整历史消息 */
+  historyLoaded?: boolean;
 }
 
 export interface Scenario {
@@ -185,6 +252,7 @@ export interface ChatStreamRequest {
   message: string;
   threadId: string;
   scenarioId?: string;
+  workspaceId?: number;
 }
 
 export interface ResumeStreamRequest {

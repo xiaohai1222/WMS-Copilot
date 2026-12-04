@@ -1,8 +1,28 @@
+import { authHeaders, notifyAuthUnauthorized } from "@/lib/auth";
 import { AGENT_API_URL } from "@/lib/constants";
 import { buildChatEvents, buildResumeEvents } from "@/lib/mock/scripts";
 import { encodeSseFrame, readSseStream } from "@/lib/sse/parse";
 import type { DataMode } from "@/lib/constants";
 import type { SseEvent, StreamRequest } from "@/lib/types";
+
+function readHttpErrorPayload(payload: {
+  message?: unknown;
+  code?: unknown;
+  detail?: unknown;
+}): { code?: string; message?: string } {
+  let code = typeof payload.code === "string" && payload.code ? payload.code : undefined;
+  let message = typeof payload.message === "string" && payload.message ? payload.message : undefined;
+
+  if (typeof payload.detail === "string" && payload.detail) {
+    message = message ?? payload.detail;
+  } else if (payload.detail && typeof payload.detail === "object" && !Array.isArray(payload.detail)) {
+    const nested = payload.detail as { code?: unknown; message?: unknown };
+    if (typeof nested.code === "string" && nested.code) code = code ?? nested.code;
+    if (typeof nested.message === "string" && nested.message) message = message ?? nested.message;
+  }
+
+  return { code, message };
+}
 
 function delayOf(eventName: SseEvent["event"]): number {
   switch (eventName) {
@@ -60,7 +80,11 @@ async function* streamReal(
   const path = request.kind === "chat" ? "/api/chat/stream" : "/api/chat/resume";
   const body =
     request.kind === "chat"
-      ? { message: request.message, thread_id: request.threadId }
+      ? {
+          message: request.message,
+          thread_id: request.threadId,
+          ...(request.workspaceId != null ? { workspace_id: request.workspaceId } : {}),
+        }
       : {
           thread_id: request.threadId,
           decision: request.decision,
@@ -74,10 +98,10 @@ async function* streamReal(
   try {
     response = await fetch(`${AGENT_API_URL}${path}`, {
       method: "POST",
-      headers: {
+      headers: authHeaders({
         "Content-Type": "application/json",
         Accept: "text/event-stream",
-      },
+      }),
       body: JSON.stringify(body),
       signal,
     });
@@ -94,17 +118,33 @@ async function* streamReal(
     return;
   }
 
+  if (response.status === 401) {
+    // 与 REST authFetch 一致：清令牌 + React 态并跳转 /login
+    notifyAuthUnauthorized();
+    yield {
+      event: "error",
+      data: { code: "UNAUTHORIZED", message: "登录已过期，请重新登录。" },
+    };
+    return;
+  }
+
   if (!response.ok || !response.body) {
     let message = `网关返回 HTTP ${response.status}`;
+    let code = `HTTP_${response.status}`;
     try {
-      const payload = (await response.json()) as { message?: unknown };
-      if (typeof payload.message === "string" && payload.message) {
-        message = payload.message;
-      }
+      const payload = (await response.json()) as {
+        message?: unknown;
+        code?: unknown;
+        detail?: unknown;
+      };
+      const parsed = readHttpErrorPayload(payload);
+      if (parsed.code) code = parsed.code;
+      if (parsed.message) message = parsed.message;
     } catch {
       message = `网关返回 HTTP ${response.status}，响应体不是事件流。`;
     }
-    yield { event: "error", data: { code: `HTTP_${response.status}`, message } };
+    // 403：保留登录态，只展示拒绝原因；409：透传业务 code/message
+    yield { event: "error", data: { code, message } };
     return;
   }
 

@@ -86,7 +86,8 @@ services:
       LANGFUSE_HOST: http://langfuse:3000
       CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-http://127.0.0.1:3001,http://localhost:3001}
     volumes:
-      - ../data/kb_docs:/app/data/kb_docs:ro
+      - ../data/kb_docs:/app/data/kb_docs
+      - ../infra/migrations:/app/infra/migrations:ro
     ports:
       - "${AGENT_API_PORT:-8100}:8100"
     healthcheck:

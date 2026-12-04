@@ -1,4 +1,4 @@
-"""网关层可信操作人身份与租户范围校验（P1-#1 收口：绝不信任请求体伪造的 approved_by）。"""
+"""网关层多账号 JWT 鉴权（严格拒绝失效凭证 + token_version 撤销）与 V1.0 可信操作人向后兼容模块。"""
 
 from __future__ import annotations
 
@@ -6,29 +6,216 @@ import hmac
 from dataclasses import dataclass, field
 from typing import Any
 
-from fastapi import HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 
 from wms_agent.config import settings
+from wms_agent.db import db
+from wms_agent.security import decode_access_token
+
+ACCESS_TOKEN_COOKIE_NAME = "wms_access_token"
+
+
+@dataclass(slots=True)
+class AuthenticatedUser:
+    """已通过 JWT 验签、token_version 核验并经数据库确认活跃的登录账号。"""
+
+    id: int
+    username: str
+    display_name: str
+    role: str
+    is_active: bool
+    allowed_tenants: list[str] = field(default_factory=list)
+    created_at: str = ""
+    token_version: int = 1
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "username": self.username,
+            "display_name": self.display_name,
+            "role": self.role,
+            "is_active": self.is_active,
+            "allowed_tenants": list(self.allowed_tenants),
+            "created_at": self.created_at,
+        }
 
 
 @dataclass(slots=True)
 class VerifiedOperator:
-    """经网关鉴权解析后的可信操作主体。"""
+    """经网关鉴权解析后的可信操作主体（兼容 V1.0 网关头与 V2.1 多账号登录态）。"""
 
     operator_id: str
     allowed_tenants: list[str] = field(default_factory=list)
     auth_source: str = "default_local"
+    user_id: int | None = None
+    role: str = "operator"
+
+
+def normalize_tenants(raw: Any) -> list[str]:
+    """将数据库 JSONB 或列表形式的租户白名单规范化为大写去重列表。"""
+    if not isinstance(raw, list):
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        val = str(item or "").strip().upper()
+        if val and val not in seen:
+            seen.add(val)
+            result.append(val)
+    return result
+
+
+def row_to_authenticated_user(row: dict[str, Any]) -> AuthenticatedUser:
+    return AuthenticatedUser(
+        id=int(row["id"]),
+        username=str(row["username"]),
+        display_name=str(row["display_name"]),
+        role=str(row["role"]),
+        is_active=bool(row["is_active"]),
+        allowed_tenants=normalize_tenants(row.get("allowed_tenants")),
+        created_at=str(row.get("created_at") or ""),
+        token_version=int(row.get("token_version", 1) or 1),
+    )
+
+
+def _inspect_request_credentials(request: Request) -> tuple[bool, str | None]:
+    """检测请求是否携带认证凭证（Authorization 头或 wms_access_token Cookie）。
+
+    返回 (has_any_credential, extracted_token)。
+    只要请求携带了任意认证头/Cookie（哪怕格式损坏），has_any_credential 即为 True，
+    严禁静默降级为匿名主体。
+    """
+    raw_auth = (request.headers.get("Authorization") or "").strip()
+    if raw_auth:
+        scheme, _, token = raw_auth.partition(" ")
+        if scheme.lower() == "bearer" and token.strip():
+            return True, token.strip()
+        return True, None
+
+    raw_cookie = (request.cookies.get(ACCESS_TOKEN_COOKIE_NAME) or "").strip()
+    if raw_cookie:
+        return True, raw_cookie
+
+    return False, None
+
+
+async def _resolve_user_from_token(token: str | None) -> AuthenticatedUser | None:
+    """验签 JWT 并查库核验账号存在、处于活跃态且 token_version 匹配。"""
+    if not token:
+        return None
+    payload = decode_access_token(token)
+    if not payload or not payload.get("sub"):
+        return None
+    try:
+        user_id = int(payload["sub"])
+        token_tv = int(payload.get("tv", -1))
+    except (ValueError, TypeError):
+        return None
+    if user_id <= 0 or token_tv <= 0:
+        return None
+
+    row = await db.fetch_one(
+        """
+        SELECT id, username, display_name, role, is_active, allowed_tenants, created_at, token_version
+        FROM users
+        WHERE id = %s
+        LIMIT 1
+        """,
+        (user_id,),
+    )
+    if not row or not bool(row.get("is_active")):
+        return None
+    db_tv = int(row.get("token_version", 1) or 1)
+    if token_tv != db_tv:
+        return None
+    return row_to_authenticated_user(row)
+
+
+async def get_optional_current_user(request: Request) -> AuthenticatedUser | None:
+    """解析当前登录用户。
+
+    P0-01 安全红线：
+    - 若请求完全未携带 Authorization 头且未携带 wms_access_token Cookie -> 返回 None；
+    - 只要请求携带了任意认证凭证，但验签失败/过期/账号被停用/token_version 已被撤销 ->
+      立即抛出 HTTP 401，绝不静默降级为匿名/默认操作人！
+    """
+    cached = getattr(request.state, "_wms_current_user_loaded", False)
+    if cached:
+        err = getattr(request.state, "_wms_auth_error", None)
+        if err is not None:
+            raise err
+        return getattr(request.state, "_wms_current_user", None)
+
+    has_cred, token = _inspect_request_credentials(request)
+    if not has_cred:
+        request.state._wms_current_user_loaded = True
+        request.state._wms_current_user = None
+        request.state._wms_auth_error = None
+        return None
+
+    user = await _resolve_user_from_token(token)
+    if user is None:
+        exc = HTTPException(
+            status_code=401,
+            detail={
+                "code": "INVALID_OR_EXPIRED_TOKEN",
+                "message": "登录凭证无效、已过期或已撤销，请重新登录。",
+            },
+        )
+        request.state._wms_current_user_loaded = True
+        request.state._wms_current_user = None
+        request.state._wms_auth_error = exc
+        raise exc
+
+    request.state._wms_current_user_loaded = True
+    request.state._wms_current_user = user
+    request.state._wms_auth_error = None
+    return user
+
+
+async def try_resolve_user_without_raising(request: Request) -> AuthenticatedUser | None:
+    """仅用于 /api/auth/logout：尝试识别当前有效用户以便撤销 token_version，凭证已失效时不阻断清 Cookie。"""
+    has_cred, token = _inspect_request_credentials(request)
+    if not has_cred or not token:
+        return None
+    return await _resolve_user_from_token(token)
+
+
+async def require_current_user(request: Request) -> AuthenticatedUser:
+    """强制要求有效活跃登录用户，否则返回 401。"""
+    user = await get_optional_current_user(request)
+    if user is None:
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "UNAUTHORIZED", "message": "未登录或登录凭证已失效，请重新登录。"},
+        )
+    return user
+
+
+async def require_admin_user(
+    user: AuthenticatedUser = Depends(require_current_user),
+) -> AuthenticatedUser:
+    """强制要求系统管理员角色（role == 'admin'），否则返回 403。"""
+    if user.role != "admin":
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "ADMIN_REQUIRED", "message": "仅系统管理员（admin）有权访问管理后台接口。"},
+        )
+    return user
 
 
 async def get_verified_operator(request: Request) -> VerifiedOperator:
-    """从受信任请求头或服务端默认配置解析操作人身份与租户白名单。
+    """解析可信操作主体：优先采信有效 JWT 登录账号；携带失效凭证直接 401 绝不降级；未带凭证时退回 V1.0 兼容逻辑。"""
+    user = await get_optional_current_user(request)
+    if user is not None:
+        return VerifiedOperator(
+            operator_id=user.username,
+            allowed_tenants=list(user.allowed_tenants),
+            auth_source="jwt_user",
+            user_id=user.id,
+            role=user.role,
+        )
 
-    安全规则：
-    - 彻底忽略客户端 JSON Body 中的 approved_by；
-    - 当服务端配置了 MCP_INTERNAL_AUTH_TOKEN 且调用方试图通过 X-WMS-Operator-Id /
-      X-WMS-Allowed-Tenants 声明自定义身份时，必须携带匹配的 X-WMS-Gateway-Token，否则 401 拦截；
-    - 本地单机演示未传自定义头时，返回服务端受控的默认演示主体。
-    """
     hdr_operator = (request.headers.get("X-WMS-Operator-Id") or "").strip()
     hdr_tenants = (request.headers.get("X-WMS-Allowed-Tenants") or "").strip()
     hdr_token = (request.headers.get("X-WMS-Gateway-Token") or "").strip()
@@ -52,6 +239,8 @@ async def get_verified_operator(request: Request) -> VerifiedOperator:
         operator_id=operator_id,
         allowed_tenants=allowed_tenants,
         auth_source=auth_source,
+        user_id=None,
+        role="operator",
     )
 
 
@@ -61,10 +250,7 @@ def verify_resume_authorization(
     submitted_payload: dict[str, Any] | None,
     operator: VerifiedOperator,
 ) -> tuple[bool, str, str]:
-    """核验人工审批恢复请求的合法性（防篡改租户/单号、防越权审批）。
-
-    返回 (ok, error_code, error_message)。
-    """
+    """核验人工审批恢复请求的合法性（防篡改租户/单号、防越权审批）。"""
     if not pending_action or not isinstance(pending_action.get("payload"), dict):
         return (
             False,

@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -22,6 +23,18 @@ if str(BIN_DIR) not in sys.path:
 import hub  # noqa: E402
 
 UI_INDEX_PATH = hub.HUB_DIR / "ui" / "index.html"
+
+
+def _get_active_runs(limit: int = 30) -> dict[str, Any]:
+    loader = getattr(hub, "load_active_runs", None)
+    if callable(loader):
+        try:
+            data = loader(limit=limit)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {"updated_at": "", "plan_id": None, "runs": []}
 
 
 def _build_full_state(host_override: str | None = None) -> dict[str, Any]:
@@ -38,6 +51,7 @@ def _build_full_state(host_override: str | None = None) -> dict[str, Any]:
         "local_override": override,
         "handoff": hub.read_handoff(),
         "runs": hub.list_recent_runs(limit=25),
+        "active_runs": _get_active_runs(limit=30),
     }
 
 
@@ -175,6 +189,120 @@ class HubUIHandler(BaseHTTPRequestHandler):
                     override["agent_capabilities_overrides"] = cap_map
                     hub.save_local_override(override)
                 self._send_json(200, _build_full_state(body.get("host")))
+                return
+
+            if path == "/api/config/agent-concurrency":
+                agent_id = str(body.get("agent_id") or "").strip()
+                raw_mc = body.get("max_concurrency")
+                scope_mode = str(body.get("save_scope") or "local").strip()  # local | repo
+                if not agent_id:
+                    self._send_json(400, {"ok": False, "error": "缺少 agent_id"})
+                    return
+                if isinstance(raw_mc, bool):
+                    self._send_json(400, {"ok": False, "error": "max_concurrency 必须为 1~8 的整数"})
+                    return
+                try:
+                    max_concurrency = int(raw_mc)
+                except (TypeError, ValueError):
+                    self._send_json(400, {"ok": False, "error": "max_concurrency 必须为 1~8 的整数"})
+                    return
+                if max_concurrency < 1 or max_concurrency > 8:
+                    self._send_json(400, {"ok": False, "error": "max_concurrency 必须在 1~8 之间"})
+                    return
+                if scope_mode == "repo":
+                    registry = hub.load_registry()
+                    if agent_id not in (registry.get("agents") or {}):
+                        self._send_json(404, {"ok": False, "error": f"未找到智能体: {agent_id}"})
+                        return
+                    registry["agents"][agent_id]["max_concurrency"] = max_concurrency
+                    hub.save_registry(registry)
+                    override = hub.load_local_override()
+                    conc_map = dict(override.get("agent_concurrency_overrides") or {})
+                    conc_map.pop(agent_id, None)
+                    override["agent_concurrency_overrides"] = conc_map
+                    hub.save_local_override(override)
+                else:
+                    override = hub.load_local_override()
+                    conc_map = dict(override.get("agent_concurrency_overrides") or {})
+                    conc_map[agent_id] = max_concurrency
+                    override["agent_concurrency_overrides"] = conc_map
+                    hub.save_local_override(override)
+                self._send_json(200, _build_full_state(body.get("host")))
+                return
+
+            if path == "/api/plan/schedule":
+                plan_spec = body.get("plan")
+                if not isinstance(plan_spec, dict) or not plan_spec:
+                    self._send_json(200, {"ok": False, "error": "plan 必须为非空 JSON 对象"})
+                    return
+                schedule_fn = getattr(hub, "schedule_plan", None)
+                if not callable(schedule_fn):
+                    self._send_json(200, {"ok": False, "error": "调度内核 schedule_plan 暂未就绪，请稍后重试"})
+                    return
+                try:
+                    scheduled = schedule_fn(plan_spec, host=body.get("host"))
+                except Exception as exc:
+                    self._send_json(200, {"ok": False, "error": f"DAG 调度预演失败: {exc}"})
+                    return
+                if isinstance(scheduled, dict):
+                    payload = dict(scheduled)
+                    payload.setdefault("ok", True)
+                    self._send_json(200, payload)
+                else:
+                    self._send_json(200, {"ok": False, "error": "schedule_plan 返回格式异常"})
+                return
+
+            if path == "/api/plan/run":
+                plan_spec = body.get("plan")
+                host_val = body.get("host")
+                dry_run = bool(body.get("dry_run", False))
+                if not isinstance(plan_spec, dict) or not plan_spec:
+                    self._send_json(200, {"ok": False, "error": "plan 必须为非空 JSON 对象"})
+                    return
+                schedule_fn = getattr(hub, "schedule_plan", None)
+                run_plan_fn = getattr(hub, "run_plan", None)
+                if not callable(run_plan_fn) or not callable(schedule_fn):
+                    self._send_json(200, {"ok": False, "error": "调度内核 run_plan / schedule_plan 暂未就绪，请稍后重试"})
+                    return
+                if dry_run:
+                    try:
+                        exit_code, res = run_plan_fn(plan_spec, host=host_val, dry_run=True)
+                    except Exception as exc:
+                        self._send_json(200, {"ok": False, "error": f"预演执行失败: {exc}"})
+                        return
+                    self._send_json(200, {"ok": True, "exit_code": exit_code, "result": res})
+                    return
+
+                try:
+                    scheduled = schedule_fn(plan_spec, host=host_val)
+                except Exception as exc:
+                    self._send_json(200, {"ok": False, "error": f"DAG 校验失败: {exc}"})
+                    return
+                if not isinstance(scheduled, dict) or not scheduled.get("ok", True):
+                    err = scheduled.get("error") if isinstance(scheduled, dict) else "DAG 调度校验失败"
+                    self._send_json(200, {"ok": False, "error": err or "DAG 调度校验失败", "schedule": scheduled})
+                    return
+
+                plan_id = scheduled.get("plan_id")
+
+                def _bg_run_plan() -> None:
+                    try:
+                        run_plan_fn(plan_spec, host=host_val, dry_run=False)
+                    except Exception as bg_exc:
+                        sys.stderr.write(f"[agent-hub-ui] background run_plan error ({plan_id}): {bg_exc}\n")
+
+                worker = threading.Thread(
+                    target=_bg_run_plan,
+                    name=f"agent-hub-plan-{plan_id or 'bg'}",
+                    daemon=True,
+                )
+                worker.start()
+                self._send_json(200, {
+                    "ok": True,
+                    "started": True,
+                    "plan_id": plan_id,
+                    "schedule": scheduled,
+                })
                 return
 
             if path == "/api/agents/add":

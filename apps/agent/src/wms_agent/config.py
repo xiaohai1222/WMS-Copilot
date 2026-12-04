@@ -76,6 +76,14 @@ class Settings(BaseSettings):
         default="ops_reviewer",
         alias="TRUSTED_DEFAULT_OPERATOR",
     )
+    env_mode: str = Field(default="development", alias="ENV_MODE")
+    demo_seed_enabled: bool = Field(default=True, alias="DEMO_SEED_ENABLED")
+    jwt_secret: str = Field(default="", alias="JWT_SECRET")
+    jwt_expire_hours: int = Field(default=72, alias="JWT_EXPIRE_HOURS")
+    default_retrieval_mode: str = Field(
+        default="hybrid_rerank",
+        alias="DEFAULT_RETRIEVAL_MODE",
+    )
     langfuse_host: str = Field(default="http://127.0.0.1:3100", alias="LANGFUSE_HOST")
     langfuse_public_key: str = Field(default="", alias="LANGFUSE_PUBLIC_KEY")
     langfuse_secret_key: str = Field(default="", alias="LANGFUSE_SECRET_KEY")

@@ -1,4 +1,4 @@
-"""FastAPI 网关请求与响应契约模型（严格对齐 apps/web 与 evals/run_eval.py）。"""
+"""FastAPI 网关请求与响应契约模型（严格对齐 docs/architecture.md 与 evals/run_eval.py）。"""
 
 from __future__ import annotations
 
@@ -6,6 +6,11 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from wms_agent.config import settings
+
+UserRole = Literal["operator", "developer", "admin"]
+RetrievalModeLiteral = Literal["vector_only", "hybrid", "hybrid_rerank"]
 
 
 class ChatStreamRequest(BaseModel):
@@ -19,17 +24,29 @@ class ChatStreamRequest(BaseModel):
         max_length=128,
         description="会话线程 ID（可选；evals 评测未传时由服务端自动生成）",
     )
-    mode: Literal["vector_only", "hybrid", "hybrid_rerank"] | None = Field(
+    workspace_id: int | None = Field(
+        default=None,
+        ge=1,
+        description="可选：会话所属工作区 ID（登录态下默认使用默认工作区）",
+    )
+    mode: RetrievalModeLiteral | None = Field(
         default=None,
         description="可选：RAG 检索模式覆盖（供 evals/run_eval.py A/B 实验使用）",
     )
-    retrieval_mode: Literal["vector_only", "hybrid", "hybrid_rerank"] | None = Field(
+    retrieval_mode: RetrievalModeLiteral | None = Field(
         default=None,
         description="可选：RAG 检索模式别名",
     )
 
     def resolved_retrieval_mode(self) -> str:
-        return self.mode or self.retrieval_mode or "hybrid_rerank"
+        if self.mode:
+            return self.mode
+        if self.retrieval_mode:
+            return self.retrieval_mode
+        default_mode = settings.default_retrieval_mode
+        if default_mode in ("vector_only", "hybrid", "hybrid_rerank"):
+            return default_mode
+        return "hybrid_rerank"
 
 
 class ResumeTicketPayload(BaseModel):
@@ -72,3 +89,77 @@ class ChatResumeRequest(BaseModel):
     thread_id: str = Field(min_length=1, max_length=128)
     decision: Literal["approve", "reject", "edit"]
     payload: ResumeTicketPayload | None = None
+
+
+# ============================================================
+# V2.1 认证、工作区、会话管理与 /api/admin/** 契约模型
+# ============================================================
+
+
+class LoginRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class ThreadUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    is_pinned: bool | None = None
+    is_archived: bool | None = None
+
+
+class AdminCreateUserRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    username: str = Field(min_length=2, max_length=64, pattern=r"^[A-Za-z0-9_.\-]+$")
+    display_name: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=6, max_length=128)
+    role: UserRole
+    allowed_tenants: list[str] = Field(default_factory=list)
+
+
+class AdminUpdateUserRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    display_name: str | None = Field(default=None, min_length=1, max_length=64)
+    role: UserRole | None = None
+    is_active: bool | None = None
+    password: str | None = Field(default=None, min_length=6, max_length=128)
+    allowed_tenants: list[str] | None = None
+
+
+class AdminCreateWorkspaceRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    slug: str = Field(min_length=2, max_length=64, pattern=r"^[a-z0-9][a-z0-9_\-]*$")
+    name: str = Field(min_length=1, max_length=100)
+    description: str = Field(default="", max_length=500)
+    is_default: bool = False
+
+
+class AdminUpdateWorkspaceRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    description: str | None = Field(default=None, max_length=500)
+    is_default: bool | None = None
+
+
+class AdminUpdateSettingsRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    llm_model: str | None = Field(default=None, min_length=1, max_length=128)
+    llm_temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    llm_enable_thinking: bool | None = None
+    default_retrieval_mode: RetrievalModeLiteral | None = None
+    llm_timeout_seconds: float | None = Field(default=None, ge=5.0, le=300.0)
+    request_timeout_seconds: float | None = Field(default=None, ge=10.0, le=600.0)
+
+
+class AdminUpdateKbDocRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    content: str = Field(description="Markdown 文档完整正文")

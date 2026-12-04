@@ -124,3 +124,94 @@ data: <json_payload>
 | FastAPI Agent 网关 | `8100` | 对前端提供 REST + SSE 接口（避开 8000 冲突） |
 | FastMCP 业务工具服务端 | `8101` | 独立进程 MCP Server（Streamable HTTP） |
 | Next.js 前端工作台 | `3001` | Agentic UI 演示前端 |
+
+---
+
+## 七、V2.1 多账号鉴权、会话管理与 `/admin` 后台接口契约
+
+> 供 `[backend]` 与 `[frontend]` 并行开发严格对齐，所有字段名与路径必须一字不差。
+
+### 1. 认证与角色体系（`/api/auth/*`）
+
+- 凭证传递：登录返回 `access_token`（HMAC-SHA256 签名 JWT），前端保存并在后续所有 HTTP/SSE 请求中携带 `Authorization: Bearer <token>`（后端同时兼容 `wms_access_token` HttpOnly Cookie）。
+- 角色枚举：`operator`（客服/运营）、`developer`（研发）、`admin`（超管）。
+- 演示种子账号（自动迁移幂等写入，默认密码统一 `Demo1234!`）：
+  - `admin`（系统管理员 / `admin`）
+  - `dev_li`（李研发 / `developer`）
+  - `ops_alice`（客服 Alice / `operator`）
+  - `ops_bob`（客服 Bob / `operator`）
+- 端点列表：
+  - `POST /api/auth/login`：Req `{ "username": string, "password": string }` → Res `{ "access_token": string, "token_type": "bearer", "user": UserOut }`
+  - `POST /api/auth/logout` → Res `{ "ok": true }`
+  - `GET /api/auth/me`（需登录）→ Res `{ "user": UserOut, "workspaces": WorkspaceOut[] }`
+
+```ts
+interface UserOut {
+  id: number;
+  username: string;
+  display_name: string;
+  role: "operator" | "developer" | "admin";
+  is_active: boolean;
+  allowed_tenants: string[];
+  created_at: string;
+}
+
+interface WorkspaceOut {
+  id: number;
+  slug: string;
+  name: string;
+  description: string;
+  is_default: boolean;
+  repo_count: number;
+  datasource_count: number;
+  created_at: string;
+}
+```
+
+### 2. 工作区与会话隔离管理（`/api/workspaces` & `/api/threads*`）
+
+- `GET /api/workspaces`（需登录）→ `{ "workspaces": WorkspaceOut[] }`
+- `POST /api/chat/stream` 请求体新增可选 `workspace_id?: number`；带登录态时自动绑定 `chat_threads.user_id = current_user.id`，若请求操作已归属他人的 `thread_id` 返回 `403`。
+- `GET /api/threads?workspace_id=&include_archived=false&limit=50`
+  - 仅返回当前登录用户未软删的会话，排序 `is_pinned DESC, updated_at DESC`。
+  - Res：`{ "threads": ThreadMetaOut[], "count": number }`
+- `PATCH /api/threads/{thread_id}`（需登录且为本人会话，否则 `403`）
+  - Req：`{ "title"?: string, "is_pinned"?: boolean, "is_archived"?: boolean }`
+  - Res：`ThreadMetaOut`
+- `DELETE /api/threads/{thread_id}`（需登录且为本人会话，否则 `403`，软删除）
+  - Res：`{ "ok": true, "thread_id": string }`
+- `GET /api/threads/{thread_id}/state`（若会话已有归属人且非本人则返回 `403`）
+  - 保留 V1.0 全部返回字段，额外补充 `title`、`workspace_id`、`messages: Array<{ role: "user" | "assistant"; content: string }>` 便于点击左侧历史会话恢复对话。
+
+```ts
+interface ThreadMetaOut {
+  thread_id: string;
+  workspace_id: number;
+  title: string;
+  is_pinned: boolean;
+  is_archived: boolean;
+  last_message_preview: string;
+  created_at: string;
+  updated_at: string;
+}
+```
+
+### 3. 独立管理后台（`/api/admin/**`，强校验 `role === "admin"`，否则 `403`）
+
+- **账号管理**：
+  - `GET /api/admin/users` → `{ "users": UserOut[] }`
+  - `POST /api/admin/users` → Req `{ "username", "display_name", "password", "role", "allowed_tenants"?: string[] }` → Res `UserOut`
+  - `PATCH /api/admin/users/{user_id}` → Req `{ "display_name"?, "role"?, "is_active"?, "password"?, "allowed_tenants"? }` → Res `UserOut`（禁止停用或降级自己/最后一个活跃超管）
+- **工作区管理**：
+  - `GET /api/admin/workspaces` → `{ "workspaces": WorkspaceOut[] }`
+  - `POST /api/admin/workspaces` → Req `{ "slug", "name", "description"?, "is_default"? }` → Res `WorkspaceOut`
+  - `PATCH /api/admin/workspaces/{workspace_id}` → Req `{ "name"?, "description"?, "is_default"? }` → Res `WorkspaceOut`
+  - `DELETE /api/admin/workspaces/{workspace_id}`（禁止删默认工作区）→ `{ "ok": true }`
+- **模型与策略热配置（永不返回真实 API Key）**：
+  - `GET /api/admin/settings` → `{ "llm_model": string, "llm_temperature": number, "llm_enable_thinking": boolean, "default_retrieval_mode": "vector_only" | "hybrid" | "hybrid_rerank", "llm_timeout_seconds": number, "request_timeout_seconds": number, "llm_base_url": string, "embedding_model": string, "rerank_model": string, "api_key_configured": boolean }`
+  - `PATCH /api/admin/settings` → 热更新并持久化 `llm_model`、`llm_temperature`、`llm_enable_thinking`、`default_retrieval_mode`、`llm_timeout_seconds`、`request_timeout_seconds` → 返回最新配置对象。
+- **知识库管理（严格限制 `data/kb_docs/*.md` 单层文件名防路径穿越）**：
+  - `GET /api/admin/kb/docs` → `{ "docs": Array<{ filename: string; title: string; size_bytes: number; updated_at: string; chunk_count: number }> }`
+  - `GET /api/admin/kb/docs/{filename}` → `{ "filename": string, "content": string }`
+  - `PUT /api/admin/kb/docs/{filename}` → Req `{ "content": string }` → `{ "ok": true, "filename": string, "size_bytes": number }`
+  - `POST /api/admin/kb/reindex` → 触发幂等向量化重新入库并清空 RAG 缓存 → `{ "ok": true, "doc_count": number, "chunk_count": number }`

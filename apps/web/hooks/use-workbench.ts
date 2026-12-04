@@ -2,19 +2,31 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { applyEvent, finishStreaming, markApprovalPending } from "@/lib/chat-reducer";
-import { SESSION_STORAGE_KEY } from "@/lib/constants";
+import { SESSION_STORAGE_KEY, isTicketType } from "@/lib/constants";
 import { SCENARIOS } from "@/lib/mock/scenarios";
 import { openEventStream } from "@/lib/sse/client";
 import {
+  deleteThread,
+  fetchThreadState,
+  fetchThreads,
+  patchThread,
+  type ThreadPendingAction,
+  type ThreadStatePayload,
+} from "@/lib/api";
+import {
   emptySnapshot,
   type ApprovalDecision,
+  type ApprovalState,
   type AssistantMessage,
+  type ChatMessage,
   type Scenario,
   type Session,
+  type ThreadMetaOut,
   type TicketPayload,
   type UserMessage,
 } from "@/lib/types";
 import { useDataMode } from "@/components/providers/data-mode";
+import { useAuth } from "@/components/providers/auth-provider";
 
 /** 非 HTTPS 公网 IP 下 crypto.randomUUID 不可用，按优先级降级生成 ID。 */
 function makeId(prefix: string): string {
@@ -52,14 +64,22 @@ function createUser(content: string): UserMessage {
   return { id: makeId("msg"), role: "user", content, createdAt: Date.now() };
 }
 
-function createSession(title: string, scenarioId?: string): Session {
+function createSession(
+  title: string,
+  options?: { scenarioId?: string; workspaceId?: number | null },
+): Session {
   return {
     id: makeId("thread"),
     title,
-    scenarioId,
+    scenarioId: options?.scenarioId,
     messages: [],
     snapshot: emptySnapshot(),
     updatedAt: Date.now(),
+    createdAt: Date.now(),
+    workspaceId: options?.workspaceId ?? undefined,
+    isPinned: false,
+    isArchived: false,
+    historyLoaded: true,
   };
 }
 
@@ -76,6 +96,9 @@ function restoreSessions(raw: string | null): Session[] {
     if (!Array.isArray(parsed)) return [];
     return parsed.filter(isSession).map((session) => ({
       ...session,
+      isPinned: session.isPinned ?? false,
+      isArchived: session.isArchived ?? false,
+      historyLoaded: true,
       snapshot: { ...emptySnapshot(), ...session.snapshot, tickets: session.snapshot.tickets ?? [] },
       messages: session.messages.map((message) => {
         if (message.role !== "assistant") return message;
@@ -91,31 +114,281 @@ function restoreSessions(raw: string | null): Session[] {
   }
 }
 
+function metaToSession(meta: ThreadMetaOut): Session {
+  return {
+    id: meta.thread_id,
+    title: meta.title || "未命名会话",
+    messages: [],
+    snapshot: emptySnapshot(),
+    updatedAt: Date.parse(meta.updated_at) || Date.now(),
+    createdAt: Date.parse(meta.created_at) || Date.now(),
+    workspaceId: meta.workspace_id,
+    isPinned: meta.is_pinned,
+    isArchived: meta.is_archived,
+    lastMessagePreview: meta.last_message_preview,
+    historyLoaded: false,
+  };
+}
+
+function stateMessagesToChat(raw: Array<{ role: "user" | "assistant"; content: string }>): ChatMessage[] {
+  return raw.map((item) => {
+    if (item.role === "user") {
+      return {
+        id: makeId("msg"),
+        role: "user" as const,
+        content: item.content,
+        createdAt: Date.now(),
+      };
+    }
+    return {
+      id: makeId("msg"),
+      role: "assistant" as const,
+      content: item.content,
+      createdAt: Date.now(),
+      timeline: [],
+      tools: [],
+      citations: [],
+      streaming: false,
+    };
+  });
+}
+
+function normalizeTicketPayload(raw: unknown): TicketPayload | null {
+  if (!raw || typeof raw !== "object") return null;
+  const data = raw as Record<string, unknown>;
+  if (!isTicketType(data.ticket_type)) return null;
+  const amountRaw = data.amount;
+  const amount =
+    typeof amountRaw === "number"
+      ? amountRaw
+      : typeof amountRaw === "string"
+        ? Number.parseFloat(amountRaw)
+        : Number.NaN;
+  if (!Number.isFinite(amount)) return null;
+  return {
+    order_no: data.order_no == null || data.order_no === "" ? null : String(data.order_no),
+    tenant_code: String(data.tenant_code ?? ""),
+    ticket_type: data.ticket_type,
+    amount,
+    reason: String(data.reason ?? ""),
+    rule_citation: String(data.rule_citation ?? ""),
+  };
+}
+
+function pickApprovalSource(state: ThreadStatePayload): ThreadPendingAction | null {
+  if (state.pending_action && typeof state.pending_action === "object") {
+    return state.pending_action;
+  }
+  const first = Array.isArray(state.interrupts) ? state.interrupts[0] : null;
+  if (first && typeof first === "object") return first;
+  return null;
+}
+
+function approvalFromThreadState(threadId: string, state: ThreadStatePayload): ApprovalState | undefined {
+  if (!state.awaiting_approval) return undefined;
+  const source = pickApprovalSource(state);
+  if (!source) return undefined;
+  const payload = normalizeTicketPayload(source.payload);
+  if (!payload) return undefined;
+  return {
+    threadId: typeof source.thread_id === "string" && source.thread_id ? source.thread_id : threadId,
+    actionType: "create_compensation_ticket",
+    payload,
+    ruleBasis: String(source.rule_basis ?? payload.rule_citation ?? ""),
+    submitting: false,
+  };
+}
+
+function applyThreadStateToSession(session: Session, state: ThreadStatePayload): Session {
+  const messages = stateMessagesToChat(state.messages ?? []);
+  const approval = approvalFromThreadState(session.id, state);
+  if (approval) {
+    let attached = false;
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const message = messages[index];
+      if (message?.role === "assistant") {
+        messages[index] = { ...message, approval };
+        attached = true;
+        break;
+      }
+    }
+    if (!attached) {
+      messages.push({
+        id: makeId("msg"),
+        role: "assistant",
+        content: "当前有待审批的工单提案，请核对后继续。",
+        createdAt: Date.now(),
+        timeline: [],
+        tools: [],
+        citations: [],
+        streaming: false,
+        approval,
+      });
+    }
+  }
+
+  return {
+    ...session,
+    title: state.title || session.title,
+    workspaceId: state.workspace_id ?? session.workspaceId,
+    messages,
+    historyLoaded: true,
+    updatedAt: Date.now(),
+  };
+}
+
+function sortSessions(list: Session[]): Session[] {
+  return [...list].sort((a, b) => {
+    const pinDiff = Number(Boolean(b.isPinned)) - Number(Boolean(a.isPinned));
+    if (pinDiff !== 0) return pinDiff;
+    return b.updatedAt - a.updatedAt;
+  });
+}
+
+function pickActiveId(list: Session[], preferred: string | null): string | null {
+  if (preferred && list.some((item) => item.id === preferred)) return preferred;
+  return list.find((item) => !item.isArchived)?.id ?? list[0]?.id ?? null;
+}
+
 export function useWorkbench() {
   const { mode } = useDataMode();
+  const { workspaceId, status: authStatus, token, requireAuth, user } = useAuth();
   const [sessions, setSessions] = useState<Session[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [hydrated, setHydrated] = useState(false);
+  const [mockPersistReady, setMockPersistReady] = useState(false);
+  const [threadsLoading, setThreadsLoading] = useState(false);
+  const [threadsError, setThreadsError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const historyAbortRef = useRef<AbortController | null>(null);
   const modeRef = useRef(mode);
+  const workspaceRef = useRef(workspaceId);
+  const activeIdRef = useRef<string | null>(null);
+  const scopeKey = `${mode}:${user?.id ?? "anon"}:${workspaceId ?? "none"}`;
+  const scopeKeyRef = useRef(scopeKey);
 
   useEffect(() => {
     modeRef.current = mode;
   }, [mode]);
 
   useEffect(() => {
-    const restored = restoreSessions(window.localStorage.getItem(SESSION_STORAGE_KEY));
-    queueMicrotask(() => {
-      setSessions(restored);
-      setActiveId(restored[0]?.id ?? null);
-      setHydrated(true);
-    });
-  }, []);
+    workspaceRef.current = workspaceId;
+  }, [workspaceId]);
 
   useEffect(() => {
-    if (!hydrated) return;
+    activeIdRef.current = activeId;
+  }, [activeId]);
+
+  const loadSessionHistory = useCallback(async (sessionId: string, signal?: AbortSignal) => {
+    try {
+      const state = await fetchThreadState(sessionId, signal);
+      if (signal?.aborted) return;
+      setSessions((prev) => {
+        const target = prev.find((item) => item.id === sessionId);
+        if (!target || target.historyLoaded) return prev;
+        return prev.map((item) =>
+          item.id === sessionId ? applyThreadStateToSession(item, state) : item,
+        );
+      });
+    } catch (error) {
+      if (signal?.aborted) return;
+      setThreadsError(error instanceof Error ? error.message : "历史会话加载失败");
+    }
+  }, []);
+
+  const loadRemoteThreads = useCallback(
+    async (wsId: number, signal?: AbortSignal) => {
+      setThreadsLoading(true);
+      setThreadsError(null);
+      try {
+        const rows = await fetchThreads({ workspaceId: wsId, includeArchived: true, signal });
+        if (signal?.aborted) return;
+        const next = sortSessions(rows.map(metaToSession));
+        const preferred = pickActiveId(next, activeIdRef.current);
+        setSessions(next);
+        setActiveId(preferred);
+        activeIdRef.current = preferred;
+        if (preferred) {
+          historyAbortRef.current?.abort();
+          const historyController = new AbortController();
+          historyAbortRef.current = historyController;
+          if (signal) {
+            const onAbort = () => historyController.abort();
+            if (signal.aborted) historyController.abort();
+            else signal.addEventListener("abort", onAbort, { once: true });
+          }
+          void loadSessionHistory(preferred, historyController.signal);
+        }
+      } catch (error) {
+        if (signal?.aborted) return;
+        setThreadsError(error instanceof Error ? error.message : "会话列表加载失败");
+      } finally {
+        if (!signal?.aborted) setThreadsLoading(false);
+      }
+    },
+    [loadSessionHistory],
+  );
+
+  // 切换模式 / 账号 / 工作区：中止请求、清空内存态，再按作用域重新加载
+  useEffect(() => {
+    abortRef.current?.abort();
+    historyAbortRef.current?.abort();
+    abortRef.current = null;
+    historyAbortRef.current = null;
+    scopeKeyRef.current = scopeKey;
+
+    let cancelled = false;
+    const listController = new AbortController();
+
+    queueMicrotask(() => {
+      if (cancelled || scopeKeyRef.current !== scopeKey) return;
+
+      setSessions([]);
+      setActiveId(null);
+      activeIdRef.current = null;
+      setHydrated(false);
+      setMockPersistReady(false);
+      setThreadsError(null);
+      setThreadsLoading(false);
+
+      if (authStatus !== "ready") return;
+
+      if (mode === "real") {
+        if (!token || workspaceId == null) {
+          setHydrated(true);
+          return;
+        }
+        void loadRemoteThreads(workspaceId, listController.signal).finally(() => {
+          if (!listController.signal.aborted && scopeKeyRef.current === scopeKey) {
+            setHydrated(true);
+          }
+        });
+        return;
+      }
+
+      // Mock：仅在本作用域加载完成后再允许写入 localStorage
+      const restored = restoreSessions(window.localStorage.getItem(SESSION_STORAGE_KEY));
+      const nextActive = pickActiveId(restored, null);
+      setSessions(sortSessions(restored));
+      setActiveId(nextActive);
+      activeIdRef.current = nextActive;
+      setThreadsLoading(false);
+      setThreadsError(null);
+      setMockPersistReady(true);
+      setHydrated(true);
+    });
+
+    return () => {
+      cancelled = true;
+      listController.abort();
+    };
+  }, [authStatus, mode, token, workspaceId, user?.id, scopeKey, loadRemoteThreads]);
+
+  // 仅 Mock 且本作用域 Mock 数据已就绪时才持久化，杜绝 Real 会话污染
+  useEffect(() => {
+    if (!hydrated || mode !== "mock" || !mockPersistReady) return;
     window.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(sessions));
-  }, [hydrated, sessions]);
+  }, [hydrated, sessions, mode, mockPersistReady]);
 
   const consume = useCallback(async (sessionId: string, messageId: string, request: Parameters<typeof openEventStream>[0]) => {
     abortRef.current?.abort();
@@ -125,8 +398,10 @@ export function useWorkbench() {
       for await (const event of openEventStream(request, modeRef.current, controller.signal)) {
         if (controller.signal.aborted) return;
         setSessions((current) =>
-          current.map((session) =>
-            session.id === sessionId ? applyEvent(session, messageId, event) : session,
+          sortSessions(
+            current.map((session) =>
+              session.id === sessionId ? applyEvent(session, messageId, event) : session,
+            ),
           ),
         );
       }
@@ -154,19 +429,22 @@ export function useWorkbench() {
 
   const begin = useCallback(
     (session: Session, content: string, scenarioId?: string) => {
-      const user = createUser(content);
+      const userMessage = createUser(content);
       const assistant = createAssistant();
       const titled = session.messages.length === 0 ? content.slice(0, 24) : session.title;
       const nextSession: Session = {
         ...session,
         title: titled,
         scenarioId: scenarioId ?? session.scenarioId,
-        messages: [...session.messages, user, assistant],
+        messages: [...session.messages, userMessage, assistant],
         updatedAt: Date.now(),
+        isArchived: false,
+        historyLoaded: true,
+        workspaceId: session.workspaceId ?? workspaceRef.current ?? undefined,
       };
       setSessions((current) => {
         const rest = current.filter((item) => item.id !== session.id);
-        return [nextSession, ...rest].slice(0, 30);
+        return sortSessions([nextSession, ...rest]).slice(0, 50);
       });
       setActiveId(session.id);
       void consume(session.id, assistant.id, {
@@ -174,6 +452,7 @@ export function useWorkbench() {
         message: content,
         threadId: session.id,
         scenarioId: scenarioId ?? session.scenarioId,
+        workspaceId: nextSession.workspaceId,
       });
     },
     [consume],
@@ -181,9 +460,9 @@ export function useWorkbench() {
 
   const startScenario = useCallback(
     (scenario: Scenario) => {
-      begin(createSession(scenario.title, scenario.id), scenario.prompt, scenario.id);
+      begin(createSession(scenario.title, { scenarioId: scenario.id, workspaceId }), scenario.prompt, scenario.id);
     },
-    [begin],
+    [begin, workspaceId],
   );
 
   const sendMessage = useCallback(
@@ -191,9 +470,13 @@ export function useWorkbench() {
       const text = content.trim();
       if (!text) return;
       const current = sessions.find((session) => session.id === activeId);
-      begin(current ?? createSession(text.slice(0, 24)), text, current?.scenarioId);
+      begin(
+        current ?? createSession(text.slice(0, 24), { workspaceId }),
+        text,
+        current?.scenarioId,
+      );
     },
-    [activeId, begin, sessions],
+    [activeId, begin, sessions, workspaceId],
   );
 
   const retry = useCallback(
@@ -215,9 +498,10 @@ export function useWorkbench() {
         message: lastUser.content,
         threadId: sessionId,
         scenarioId: session.scenarioId,
+        workspaceId: session.workspaceId ?? workspaceId ?? undefined,
       });
     },
-    [consume, sessions],
+    [consume, sessions, workspaceId],
   );
 
   const submitApproval = useCallback(
@@ -242,18 +526,152 @@ export function useWorkbench() {
 
   const newChat = useCallback(() => {
     abortRef.current?.abort();
-    const session = createSession("新的排查");
-    setSessions((current) => [session, ...current].slice(0, 30));
+    const session = createSession("新的排查", { workspaceId });
+    setSessions((current) => sortSessions([session, ...current]).slice(0, 50));
     setActiveId(session.id);
+  }, [workspaceId]);
+
+  const selectSession = useCallback(
+    (sessionId: string) => {
+      setActiveId(sessionId);
+      if (modeRef.current !== "real") return;
+
+      setSessions((current) => {
+        const target = current.find((item) => item.id === sessionId);
+        if (!target || target.historyLoaded) return current;
+
+        historyAbortRef.current?.abort();
+        const controller = new AbortController();
+        historyAbortRef.current = controller;
+        void loadSessionHistory(sessionId, controller.signal);
+        return current;
+      });
+    },
+    [loadSessionHistory],
+  );
+
+  const renameSession = useCallback(async (sessionId: string, title: string) => {
+    const nextTitle = title.trim() || "未命名会话";
+    let previous: Session | undefined;
+    setSessions((current) => {
+      previous = current.find((item) => item.id === sessionId);
+      return current.map((item) =>
+        item.id === sessionId ? { ...item, title: nextTitle, updatedAt: Date.now() } : item,
+      );
+    });
+    if (modeRef.current === "real") {
+      try {
+        await patchThread(sessionId, { title: nextTitle });
+      } catch (error) {
+        if (previous) {
+          const snapshot = previous;
+          setSessions((current) =>
+            current.map((item) => (item.id === sessionId ? snapshot : item)),
+          );
+        }
+        setThreadsError(error instanceof Error ? error.message : "重命名失败");
+      }
+    }
   }, []);
 
-  const deleteSession = useCallback((sessionId: string) => {
+  const togglePinSession = useCallback(async (sessionId: string) => {
+    let previous: Session | undefined;
+    let nextPinned = false;
     setSessions((current) => {
-      const next = current.filter((session) => session.id !== sessionId);
-      setActiveId((active) => (active === sessionId ? (next[0]?.id ?? null) : active));
-      return next;
+      previous = current.find((item) => item.id === sessionId);
+      const mapped = current.map((item) => {
+        if (item.id !== sessionId) return item;
+        nextPinned = !item.isPinned;
+        return { ...item, isPinned: nextPinned, updatedAt: Date.now() };
+      });
+      return sortSessions(mapped);
     });
+    if (modeRef.current === "real") {
+      try {
+        await patchThread(sessionId, { is_pinned: nextPinned });
+      } catch (error) {
+        if (previous) {
+          const snapshot = previous;
+          setSessions((current) =>
+            sortSessions(current.map((item) => (item.id === sessionId ? snapshot : item))),
+          );
+        }
+        setThreadsError(error instanceof Error ? error.message : "置顶更新失败");
+      }
+    }
   }, []);
+
+  const toggleArchiveSession = useCallback(async (sessionId: string) => {
+    let previous: Session | undefined;
+    let previousActive: string | null = null;
+    let nextArchived = false;
+    setActiveId((active) => {
+      previousActive = active;
+      if (active !== sessionId) return active;
+      return null;
+    });
+    setSessions((current) => {
+      previous = current.find((item) => item.id === sessionId);
+      const mapped = current.map((item) => {
+        if (item.id !== sessionId) return item;
+        nextArchived = !item.isArchived;
+        return {
+          ...item,
+          isArchived: nextArchived,
+          isPinned: nextArchived ? false : item.isPinned,
+          updatedAt: Date.now(),
+        };
+      });
+      return sortSessions(mapped);
+    });
+    if (modeRef.current === "real") {
+      try {
+        await patchThread(sessionId, {
+          is_archived: nextArchived,
+          ...(nextArchived ? { is_pinned: false } : {}),
+        });
+      } catch (error) {
+        if (previous) {
+          const snapshot = previous;
+          setSessions((current) =>
+            sortSessions(current.map((item) => (item.id === sessionId ? snapshot : item))),
+          );
+          setActiveId(previousActive);
+        }
+        setThreadsError(error instanceof Error ? error.message : "归档更新失败");
+      }
+    }
+  }, []);
+
+  const deleteSession = useCallback(
+    async (sessionId: string) => {
+      const wasActive = activeId === sessionId;
+      let removed: Session | undefined;
+      setSessions((current) => {
+        removed = current.find((session) => session.id === sessionId);
+        return current.filter((session) => session.id !== sessionId);
+      });
+      if (modeRef.current === "real") {
+        try {
+          await deleteThread(sessionId);
+        } catch (error) {
+          if (removed) {
+            const snapshot = removed;
+            setSessions((current) => sortSessions([snapshot, ...current]));
+            if (wasActive) setActiveId(sessionId);
+          }
+          setThreadsError(error instanceof Error ? error.message : "删除失败");
+          return;
+        }
+      }
+      if (wasActive) {
+        const session = createSession("新的排查", { workspaceId });
+        setSessions((current) => sortSessions([session, ...current]).slice(0, 50));
+        setActiveId(session.id);
+      }
+    },
+    [activeId, workspaceId],
+  );
 
   const activeSession = sessions.find((session) => session.id === activeId) ?? null;
 
@@ -263,13 +681,21 @@ export function useWorkbench() {
     activeSession,
     activeId,
     hydrated,
-    selectSession: setActiveId,
+    threadsLoading,
+    threadsError,
+    requireAuth,
+    selectSession,
     deleteSession,
+    renameSession,
+    togglePinSession,
+    toggleArchiveSession,
     startScenario,
     sendMessage,
     retry,
     submitApproval,
     newChat,
+    reloadThreads: () => {
+      if (workspaceId != null && mode === "real") void loadRemoteThreads(workspaceId);
+    },
   };
 }
-

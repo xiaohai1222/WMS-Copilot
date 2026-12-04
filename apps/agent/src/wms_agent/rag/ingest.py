@@ -20,6 +20,11 @@ from wms_agent.rag.chunker import (
     parse_markdown_file,
 )
 from wms_agent.rag.clients import EmbeddingClient, embedding_client
+from wms_agent.rag.kb_safety import (
+    MAX_KB_DOC_BYTES,
+    is_symlink_or_reparse_point,
+    list_safe_kb_markdown_files,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -114,14 +119,20 @@ async def ingest_directory(
     if not target_dir.is_dir():
         raise FileNotFoundError(f"知识库目录不存在: {target_dir}")
 
-    md_files = sorted(target_dir.glob("*.md"))
+    md_files = list_safe_kb_markdown_files(target_dir)
     if not md_files:
-        raise FileNotFoundError(f"知识库目录下未发现 .md 文件: {target_dir}")
+        raise FileNotFoundError(f"知识库目录下未发现合规 .md 文件: {target_dir}")
 
     total_chunks = 0
     doc_details: list[dict[str, Any]] = []
 
     for md_path in md_files:
+        if is_symlink_or_reparse_point(md_path):
+            logger.warning("安全拦截：跳过符号链接知识库文件 [%s]", md_path.name)
+            continue
+        if md_path.stat().st_size > MAX_KB_DOC_BYTES:
+            logger.warning("安全拦截：跳过超过 2MB 的知识库文件 [%s]", md_path.name)
+            continue
         doc = parse_markdown_file(md_path)
         chunks = build_parent_child_chunks(
             doc=doc,

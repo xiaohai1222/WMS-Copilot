@@ -16,13 +16,22 @@ import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.types import Command
 
 from wms_agent.api.auth import (
+    AuthenticatedUser,
     VerifiedOperator,
+    get_optional_current_user,
     get_verified_operator,
     verify_resume_authorization,
+)
+from wms_agent.api.routes_v2 import (
+    claim_or_update_user_thread,
+    ensure_thread_access,
+    router as v2_router,
+    serialize_thread_meta,
+    touch_thread_preview,
 )
 from wms_agent.api.schemas import ChatResumeRequest, ChatStreamRequest
 from wms_agent.config import settings
@@ -31,6 +40,7 @@ from wms_agent.graph.builder import get_compiled_graph
 from wms_agent.graph.checkpointer import checkpointer_manager
 from wms_agent.graph.nodes import close_llm_http_client
 from wms_agent.mcp_client import mcp_client
+from wms_agent.migrations import run_pending_migrations
 from wms_agent.observability import (
     bind_log_context,
     configure_structured_logging,
@@ -41,6 +51,8 @@ from wms_agent.observability import (
 from wms_agent.rag.clients import embedding_client, rerank_client
 from wms_agent.rag.retriever import retriever
 from wms_agent.rag.store import get_chunk_detail
+from wms_agent.runtime_settings import load_runtime_settings_from_db
+from wms_agent.security import validate_security_configuration
 
 configure_structured_logging()
 logger = logging.getLogger("wms_agent.api")
@@ -63,8 +75,73 @@ def _extract_interrupt_payload(updates_chunk: dict[str, Any]) -> dict[str, Any] 
     return None
 
 
+def _extract_dialog_messages(raw_messages: Any) -> list[dict[str, str]]:
+    """从 LangGraph Checkpointer 的 messages 列表中提取简洁对话历史（仅 user/assistant 文本）。"""
+    if not isinstance(raw_messages, list):
+        return []
+    result: list[dict[str, str]] = []
+    for msg in raw_messages:
+        role: str | None = None
+        if isinstance(msg, HumanMessage):
+            role = "user"
+        elif isinstance(msg, AIMessage):
+            # 跳过仅发起工具调用、无文本回复的中间态消息
+            if getattr(msg, "tool_calls", None) and not str(getattr(msg, "content", "") or "").strip():
+                continue
+            role = "assistant"
+        elif isinstance(msg, dict):
+            msg_type = str(msg.get("type") or msg.get("role") or "").lower()
+            if msg_type in {"human", "user"}:
+                role = "user"
+            elif msg_type in {"ai", "assistant"}:
+                role = "assistant"
+        if role is None:
+            continue
+
+        raw_content = getattr(msg, "content", None) if not isinstance(msg, dict) else msg.get("content")
+        if isinstance(raw_content, str):
+            text = raw_content.strip()
+        elif isinstance(raw_content, list):
+            parts = [
+                str(block.get("text") or "")
+                if isinstance(block, dict)
+                else str(block)
+                for block in raw_content
+            ]
+            text = "".join(parts).strip()
+        else:
+            text = ""
+
+        if text:
+            result.append({"role": role, "content": text})
+    return result
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    # 0. 生产环境安全配置门控（production 模式强制校验强随机 JWT_SECRET）
+    validate_security_configuration()
+
+    # 1. 自动执行版本化幂等数据库迁移、默认种子数据补齐与持久化热配置加载
+    try:
+        migration_summary = await anyio.to_thread.run_sync(run_pending_migrations)
+        await load_runtime_settings_from_db()
+        log_event(
+            logger,
+            "gateway.migrations_ready",
+            applied=migration_summary.get("applied_migrations", []),
+            skipped=migration_summary.get("skipped_migrations", []),
+            seeded_users=migration_summary.get("seeded_users", []),
+        )
+    except Exception as exc:
+        log_event(
+            logger,
+            "gateway.migrations_error",
+            level=logging.ERROR,
+            error=f"{type(exc).__name__}: {exc}",
+        )
+        raise
+
     log_event(
         logger,
         "gateway.startup",
@@ -72,9 +149,10 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         port=settings.agent_api_port,
         mcp_url=settings.mcp_server_url,
         llm_model=settings.llm_model,
+        default_retrieval_mode=settings.default_retrieval_mode,
         log_format=settings.log_format,
     )
-    # 预热 Checkpointer 建表、编译图、Langfuse 状态、BM25 内存索引与只读 MCP 工具 Schema
+    # 2. 预热 Checkpointer 建表、编译图、Langfuse 状态、BM25 内存索引与只读 MCP 工具 Schema
     get_compiled_graph()
     await anyio.to_thread.run_sync(langfuse_tracker.check_health)
     try:
@@ -201,21 +279,83 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail=f"未找到知识库切片 [{chunk_id}]")
         return detail
 
+    # 挂载 V2.1 认证、工作区、会话元数据变更与 /api/admin/** 管理后台路由
+    app.include_router(v2_router)
+
     # ============================================================
-    # 3. 会话历史与 Checkpointer 状态查询（支持断点恢复与状态核验）
+    # 3. 会话历史与 Checkpointer 状态查询（支持多账号 A/B 严格隔离与断点恢复）
     # ============================================================
     @app.get("/api/threads")
-    async def list_threads(limit: int = 30) -> dict[str, Any]:
-        rows = await anyio.to_thread.run_sync(
-            checkpointer_manager.list_recent_threads, limit
+    async def list_threads(
+        workspace_id: int | None = None,
+        include_archived: bool = False,
+        limit: int = 50,
+        current_user: AuthenticatedUser | None = Depends(get_optional_current_user),
+    ) -> dict[str, Any]:
+        safe_limit = max(1, min(int(limit), 200))
+        if current_user is not None:
+            conditions = ["user_id = %s", "is_deleted = FALSE"]
+            params: list[Any] = [current_user.id]
+            if workspace_id is not None:
+                conditions.append("workspace_id = %s")
+                params.append(workspace_id)
+            if not include_archived:
+                conditions.append("is_archived = FALSE")
+            params.append(safe_limit)
+            sql = f"""
+                SELECT thread_id, workspace_id, title, is_pinned, is_archived,
+                       last_message_preview, created_at, updated_at
+                FROM chat_threads
+                WHERE {' AND '.join(conditions)}
+                ORDER BY is_pinned DESC, updated_at DESC
+                LIMIT %s
+            """
+            rows = await db.fetch_all(sql, params)
+            threads = [serialize_thread_meta(r) for r in rows]
+            return {"threads": threads, "count": len(threads)}
+
+        # 未登录兼容 V1.0：仅返回不属于任何登录账号且未被软删的 Checkpointer 线程，杜绝私密会话泄露
+        raw_rows = await anyio.to_thread.run_sync(
+            checkpointer_manager.list_recent_threads, safe_limit
         )
-        return {"threads": rows, "count": len(rows)}
+        if not raw_rows:
+            return {"threads": [], "count": 0}
+        tids = [str(r["thread_id"]) for r in raw_rows]
+        hidden_rows = await db.fetch_all(
+            """
+            SELECT thread_id FROM chat_threads
+            WHERE thread_id = ANY(%s) AND (user_id IS NOT NULL OR is_deleted = TRUE)
+            """,
+            (tids,),
+        )
+        hidden_set = {str(r["thread_id"]) for r in hidden_rows}
+        filtered = [r for r in raw_rows if str(r["thread_id"]) not in hidden_set]
+        return {"threads": filtered, "count": len(filtered)}
 
     @app.get("/api/threads/{thread_id}/state")
-    async def get_thread_state(thread_id: str) -> dict[str, Any]:
+    async def get_thread_state(
+        thread_id: str,
+        current_user: AuthenticatedUser | None = Depends(get_optional_current_user),
+    ) -> dict[str, Any]:
+        thread_meta = await ensure_thread_access(
+            thread_id,
+            current_user_id=current_user.id if current_user else None,
+            require_exists=False,
+        )
         graph = get_compiled_graph()
         snapshot = await graph.aget_state({"configurable": {"thread_id": thread_id}})
         values = dict(snapshot.values or {}) if snapshot else {}
+
+        # P0-01：已登录用户禁止访问已存在于 Checkpointer 但无归属元数据的历史会话
+        if current_user is not None and thread_meta is None and bool(values):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "UNOWNED_THREAD_FORBIDDEN",
+                    "message": "无权访问无归属历史会话。",
+                },
+            )
+
         next_nodes = list(snapshot.next) if snapshot and snapshot.next else []
         pending_interrupts = []
         if snapshot and getattr(snapshot, "tasks", None):
@@ -223,9 +363,13 @@ def create_app() -> FastAPI:
                 for intr in getattr(task, "interrupts", None) or []:
                     pending_interrupts.append(getattr(intr, "value", intr))
 
+        dialog_messages = _extract_dialog_messages(values.get("messages"))
         return {
             "thread_id": thread_id,
-            "exists": bool(values),
+            "exists": bool(values) or thread_meta is not None,
+            "title": str(thread_meta["title"]) if thread_meta else None,
+            "workspace_id": int(thread_meta["workspace_id"]) if thread_meta else None,
+            "messages": dialog_messages,
             "next_nodes": next_nodes,
             "awaiting_approval": len(pending_interrupts) > 0,
             "interrupts": pending_interrupts,
@@ -248,6 +392,23 @@ def create_app() -> FastAPI:
         thread_id = (req.thread_id or "").strip() or f"thread-{uuid.uuid4().hex[:12]}"
         trace_id = f"trace-{uuid.uuid4().hex[:12]}"
         retrieval_mode = req.resolved_retrieval_mode()
+
+        if operator.user_id is not None:
+            # P0-02 + P1-08 + P0-01：原子认领/续聊（防并发抢占、防接管历史无归属线程、强校验工作区一致）
+            await claim_or_update_user_thread(
+                thread_id=thread_id,
+                user_id=operator.user_id,
+                owner_operator_id=operator.operator_id,
+                requested_workspace_id=req.workspace_id,
+                message=req.message,
+            )
+        else:
+            # 匿名兼容路径：严禁触碰任何已有归属或已软删会话
+            await ensure_thread_access(
+                thread_id,
+                current_user_id=None,
+                require_exists=False,
+            )
 
         async def _event_generator() -> AsyncIterator[str]:
             started = perf_counter()
@@ -346,6 +507,15 @@ def create_app() -> FastAPI:
                         "answer_preview": str(values.get("final_answer") or "")[:400],
                         "usage": usage_clean,
                     }
+                    if operator.user_id is not None:
+                        try:
+                            await touch_thread_preview(
+                                thread_id,
+                                operator.user_id,
+                                str(values.get("final_answer") or "")[:120] or None,
+                            )
+                        except Exception:
+                            pass
                     yield _format_sse(
                         "done",
                         {
@@ -424,6 +594,23 @@ def create_app() -> FastAPI:
         req: ChatResumeRequest,
         operator: VerifiedOperator = Depends(get_verified_operator),
     ) -> StreamingResponse:
+        # 强 IDOR 与历史会话隔离校验：
+        # - 跨账号或匿名操作他人会话 -> 403；
+        # - 已登录用户试图恢复无归属历史会话（chat_threads 无记录或 user_id IS NULL）-> 403！
+        thread_meta = await ensure_thread_access(
+            req.thread_id,
+            current_user_id=operator.user_id,
+            require_exists=False,
+        )
+        if operator.user_id is not None and thread_meta is None:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "UNOWNED_THREAD_FORBIDDEN",
+                    "message": "无权恢复无归属历史会话的审批请求。",
+                },
+            )
+
         trace_id = f"trace-{uuid.uuid4().hex[:12]}"
         graph = get_compiled_graph()
         base_config: dict[str, Any] = {

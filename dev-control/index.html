@@ -79,6 +79,7 @@ footer { font-size: 12px; color: #6b817c; padding: 2px 2px 12px; }
       <p>一键管理 PG / Langfuse / MCP(8101) / 网关(8100) / 前端(3001) / 调度中心(8200)，关闭此窗口不影响后台运行</p>
     </div>
     <div class="actions">
+      <button class="command" id="sync-env-btn">同步环境</button>
       <button class="dark" id="open-terminal-top">弹出 Agent 实时黑框 ↗</button>
       <button class="primary command" data-verb="start">一键启动</button>
       <button class="danger command" data-verb="stop">一键停止</button>
@@ -313,7 +314,9 @@ async function loadLog() {
       pre.textContent = text;
       pre.scrollTop = $('log-follow').checked ? pre.scrollHeight : prevTop;
     }
-    const name = state?.services.find((s) => s.id === currentLog)?.name || currentLog;
+    const name = currentLog === 'sync'
+      ? '跨机环境同步 (sync-env.ps1)'
+      : (state?.services.find((s) => s.id === currentLog)?.name || currentLog);
     $('log-title').textContent = `${name} · 实时日志`;
     $('log-status').textContent = '每 2 秒自动刷新 · ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
   } catch (e) {
@@ -350,6 +353,21 @@ document.addEventListener('click', async (ev) => {
   }
 });
 
+$('sync-env-btn').onclick = async () => {
+  document.querySelectorAll('.command').forEach((b) => { b.disabled = true; });
+  try {
+    await api('/api/sync-env', {});
+    currentLog = 'sync';
+    logGen++;
+    $('log-content').textContent = '正在执行跨机环境同步与数据库迁移，日志实时输出中…';
+    $('log-follow').checked = true;
+    $('logs').showModal();
+    await Promise.all([refresh(), loadLog()]);
+  } catch (e) {
+    notice('环境同步启动失败：' + e.message, true);
+    await refresh();
+  }
+};
 $('open-terminal-top').onclick = () => openTerminal('both');
 $('open-terminal-pane').onclick = () => openTerminal(liveMode);
 $('clear-events').onclick = async () => { await api('/api/events/clear', {}); await refresh(); };

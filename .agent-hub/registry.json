@@ -10,6 +10,7 @@
       ],
       "host_only_when_missing_cli": true,
       "dispatch_cmd": null,
+      "max_concurrency": 3,
       "capabilities": [
         "backend",
         "frontend",
@@ -33,6 +34,7 @@
         "--approve-for-me",
         "-"
       ],
+      "max_concurrency": 2,
       "capabilities": [
         "backend",
         "reviewer"
@@ -53,6 +55,7 @@
         "-p",
         "{prompt}"
       ],
+      "max_concurrency": 2,
       "capabilities": [
         "backend",
         "frontend",
@@ -80,6 +83,7 @@
       "gui_fallback_commands": [
         "cursor"
       ],
+      "max_concurrency": 2,
       "capabilities": [
         "frontend"
       ]

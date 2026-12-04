@@ -11,6 +11,7 @@ const HUB_RUNS_DIR = path.join(ROOT, '.agent-hub', 'runs');
 const HUB_LIVE_LOG = path.join(HUB_RUNS_DIR, 'live.log');
 const HUB_ACTIVE_FILE = path.join(HUB_RUNS_DIR, 'active_run.json');
 const WATCH_SCRIPT = path.join(__dirname, 'watch-agent.ps1');
+const SYNC_SCRIPT = path.join(ROOT, 'scripts', 'sync-env.ps1');
 const PID_FILE = path.join(RUNTIME_DIR, 'pids.json');
 const COMPOSE_FILE = path.join(ROOT, 'infra', 'docker-compose.yml');
 
@@ -327,6 +328,13 @@ class Manager {
   }
 
   async logs(serviceId) {
+    if (serviceId === 'sync') {
+      const file = logFilePath('sync');
+      if (!fs.existsSync(file)) return '暂无环境同步日志（点击顶部「同步环境」按钮即可执行跨机迁移与环境校验）';
+      const content = fs.readFileSync(file, 'utf8');
+      const lines = content.split(/\r?\n/);
+      return redact(lines.slice(-260).join('\n'));
+    }
     const def = SERVICE_DEFS.find((s) => s.id === serviceId);
     if (!def) throw new Error('未知服务');
     if (def.kind === 'docker') {
@@ -469,6 +477,65 @@ class Manager {
     const modeLabel = validMode === 'both' ? '双屏实时终端（Agent API + Agent Hub）' : validMode === 'agent' ? 'Agent API 实时终端' : 'Agent Hub 派单实时终端';
     this.addEvent(`已打开独立黑框：${modeLabel}（关闭终端窗口不影响后台服务）`);
     return { ok: true, mode: validMode, terminal: hasWt ? 'wt' : 'powershell' };
+  }
+
+  syncEnv(options = {}) {
+    if (!fs.existsSync(SYNC_SCRIPT)) {
+      throw new Error(`找不到环境同步脚本：${SYNC_SCRIPT}`);
+    }
+    if (this.operation) {
+      throw new Error(`正在执行：${this.operation.message}，请稍候`);
+    }
+
+    const id = ++this.opSeq;
+    const op = {
+      id,
+      verb: 'sync-env',
+      target: 'sync',
+      message: '正在执行跨机环境同步与数据库自动迁移…',
+      started: Date.now(),
+    };
+    this.operation = op;
+    this.addEvent(op.message);
+
+    ensureRuntimeDir();
+    const outPath = logFilePath('sync');
+    const header = `===== [${new Date().toLocaleString('zh-CN', { hour12: false })}] 执行跨机环境同步 (sync-env.ps1 -SkipDeps) =====\n`;
+    fs.writeFileSync(outPath, header, 'utf8');
+    const outFd = fs.openSync(outPath, 'a');
+
+    const psArgs = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', SYNC_SCRIPT, '-SkipDeps'];
+    if (options && options.reindexKb) {
+      psArgs.push('-ReindexKb');
+    }
+
+    const child = spawn('powershell.exe', psArgs, {
+      cwd: ROOT,
+      detached: false,
+      windowsHide: true,
+      stdio: ['ignore', outFd, outFd],
+      env: { ...process.env, PYTHONUTF8: '1', PYTHONUNBUFFERED: '1' },
+    });
+
+    const finalize = (code, errMsg) => {
+      try {
+        fs.closeSync(outFd);
+      } catch {}
+      if (errMsg || code !== 0) {
+        const msg = redact(errMsg || `环境同步退出码 ${code}，请查看同步日志详情`);
+        this.addEvent(`环境同步失败：${msg}`);
+        this.lastOperation = { id: op.id, message: op.message, error: msg };
+      } else {
+        this._finishOp(op, '环境同步与数据库迁移已完成（可点日志查看详情）');
+        return;
+      }
+      this.operation = null;
+    };
+
+    child.once('error', (err) => finalize(1, err.message));
+    child.once('close', (code) => finalize(code ?? 1, null));
+
+    return { operation: op, logService: 'sync' };
   }
 
   action(verb, target = 'all') {
