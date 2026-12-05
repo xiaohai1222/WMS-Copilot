@@ -3,6 +3,7 @@ import { authFetch } from "@/lib/auth";
 import type {
   AdminSettings,
   KbDocMeta,
+  SessionGroupOut,
   ThreadMetaOut,
   ThreadStateMessage,
   UserOut,
@@ -128,7 +129,12 @@ export async function fetchThreadState(
 
 export async function patchThread(
   threadId: string,
-  patch: { title?: string; is_pinned?: boolean; is_archived?: boolean },
+  patch: {
+    title?: string;
+    is_pinned?: boolean;
+    is_archived?: boolean;
+    group_id?: number | null;
+  },
 ): Promise<ThreadMetaOut> {
   const response = await authFetch(`${AGENT_API_URL}/api/threads/${encodeURIComponent(threadId)}`, {
     method: "PATCH",
@@ -139,6 +145,61 @@ export async function patchThread(
     throw new Error(await readErrorMessage(response, "会话更新失败"));
   }
   return (await response.json()) as ThreadMetaOut;
+}
+
+export async function fetchGroups(options: {
+  workspaceId: number;
+  signal?: AbortSignal;
+}): Promise<SessionGroupOut[]> {
+  const params = new URLSearchParams({ workspace_id: String(options.workspaceId) });
+  const response = await authFetch(`${AGENT_API_URL}/api/groups?${params}`, {
+    method: "GET",
+    signal: options.signal,
+  });
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, "分组列表拉取失败"));
+  }
+  const body = (await response.json()) as { groups?: SessionGroupOut[] };
+  return body.groups ?? [];
+}
+
+export async function createGroup(payload: {
+  workspace_id: number;
+  name: string;
+}): Promise<SessionGroupOut> {
+  const response = await authFetch(`${AGENT_API_URL}/api/groups`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, "创建分组失败"));
+  }
+  return (await response.json()) as SessionGroupOut;
+}
+
+export async function patchGroup(
+  groupId: number,
+  payload: { name: string },
+): Promise<SessionGroupOut> {
+  const response = await authFetch(`${AGENT_API_URL}/api/groups/${groupId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, "重命名分组失败"));
+  }
+  return (await response.json()) as SessionGroupOut;
+}
+
+export async function deleteGroup(groupId: number): Promise<void> {
+  const response = await authFetch(`${AGENT_API_URL}/api/groups/${groupId}`, {
+    method: "DELETE",
+  });
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, "删除分组失败"));
+  }
 }
 
 export async function deleteThread(threadId: string): Promise<void> {

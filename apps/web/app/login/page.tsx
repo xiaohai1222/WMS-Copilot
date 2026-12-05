@@ -17,7 +17,7 @@ type AuthTab = "login" | "register";
 const SHOW_DEMO_HINTS = process.env.NEXT_PUBLIC_SHOW_DEMO_HINTS === "true";
 
 export default function LoginPage() {
-  const { login, register, token, status, requireAuth } = useAuth();
+  const { login, register, token, user, status, requireAuth } = useAuth();
   const { mode, setMode } = useDataMode();
   const router = useRouter();
 
@@ -36,9 +36,9 @@ export default function LoginPage() {
 
   useEffect(() => {
     if (status === "ready" && token) {
-      router.replace("/");
+      router.replace(user?.role === "admin" ? "/admin" : "/");
     }
-  }, [status, token, router]);
+  }, [status, token, user?.role, router]);
 
   function switchTab(nextTab: AuthTab) {
     setTab(nextTab);

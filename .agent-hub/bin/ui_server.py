@@ -8,9 +8,13 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
+import math
+import os
 import sys
 import threading
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -23,6 +27,115 @@ if str(BIN_DIR) not in sys.path:
 import hub  # noqa: E402
 
 UI_INDEX_PATH = hub.HUB_DIR / "ui" / "index.html"
+_OVERRIDE_LOCK = threading.RLock()
+_VALID_QUOTA_LEVELS = ("green", "yellow", "red")
+
+
+def _read_local_override_raw() -> dict[str, Any]:
+    path = hub.LOCAL_OVERRIDE_PATH
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_local_override_atomic(data: dict[str, Any]) -> None:
+    path = hub.LOCAL_OVERRIDE_PATH
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    with _OVERRIDE_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_name(
+            f"{path.name}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.tmp"
+        )
+        try:
+            tmp_path.write_text(payload, encoding="utf-8")
+            last_err: Exception | None = None
+            for attempt in range(5):
+                try:
+                    os.replace(tmp_path, path)
+                    last_err = None
+                    break
+                except PermissionError as exc:
+                    last_err = exc
+                    time.sleep(0.01 * (attempt + 1))
+            if last_err is not None:
+                raise last_err
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
+
+def _parse_cooldown_until(raw_val: Any) -> float:
+    if raw_val is None or isinstance(raw_val, bool):
+        return 0.0
+    if isinstance(raw_val, (int, float)):
+        return float(raw_val) if raw_val > 0 else 0.0
+    text = str(raw_val).strip()
+    if not text:
+        return 0.0
+    try:
+        val = float(text)
+        return val if val > 0 else 0.0
+    except ValueError:
+        pass
+    try:
+        iso_text = text[:-1] + "+00:00" if text.endswith("Z") else text
+        parsed = dt.datetime.fromisoformat(iso_text)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.datetime.now().astimezone().tzinfo)
+        ts = parsed.timestamp()
+        return ts if ts > 0 else 0.0
+    except ValueError:
+        return 0.0
+
+
+def _count_today_dispatches(agent_ids: list[str]) -> dict[str, int]:
+    raw = hub.count_today_dispatches(agent_ids=agent_ids)
+    counts: dict[str, int] = {aid: 0 for aid in agent_ids}
+    if isinstance(raw, dict):
+        for aid in agent_ids:
+            counts[aid] = int(raw.get(aid, 0) or 0)
+    return counts
+
+
+def _build_quota_state() -> dict[str, Any]:
+    registry = hub.load_registry()
+    agent_ids = list((registry.get("agents") or {}).keys())
+    with _OVERRIDE_LOCK:
+        override = _read_local_override_raw()
+    quota_levels = override.get("quota_levels")
+    if not isinstance(quota_levels, dict):
+        quota_levels = {}
+    cooldowns = override.get("cooldowns")
+    if not isinstance(cooldowns, dict):
+        cooldowns = {}
+    today_counts = _count_today_dispatches(agent_ids)
+    now_ts = time.time()
+
+    agents_quota: dict[str, dict[str, Any]] = {}
+    for aid in agent_ids:
+        raw_level = str(quota_levels.get(aid) or "green").strip().lower()
+        level = raw_level if raw_level in _VALID_QUOTA_LEVELS else "green"
+        until_raw = _parse_cooldown_until(cooldowns.get(aid))
+        if until_raw > now_ts:
+            cooldown_until = int(until_raw)
+            remaining_seconds = max(1, int(math.ceil(until_raw - now_ts)))
+        else:
+            cooldown_until = 0
+            remaining_seconds = 0
+        agents_quota[aid] = {
+            "level": level,
+            "cooldown_until": cooldown_until,
+            "cooldown_remaining_seconds": remaining_seconds,
+            "today_dispatch_count": today_counts.get(aid, 0),
+        }
+    return {"ok": True, "agents": agents_quota}
 
 
 def _get_active_runs(limit: int = 30) -> dict[str, Any]:
@@ -105,6 +218,10 @@ class HubUIHandler(BaseHTTPRequestHandler):
         if path == "/api/state":
             host_param = (qs.get("host") or [None])[0]
             self._send_json(200, _build_full_state(host_param))
+            return
+
+        if path == "/api/quota":
+            self._send_json(200, _build_quota_state())
             return
 
         if path.startswith("/api/runs/"):
@@ -392,6 +509,59 @@ class HubUIHandler(BaseHTTPRequestHandler):
                     return
                 res = hub.write_handoff(note=note, host=body.get("host"))
                 self._send_json(200, {"ok": True, "handoff_result": res})
+                return
+
+            if path == "/api/quota/level":
+                if not isinstance(body, dict):
+                    self._send_json(400, {"ok": False, "error": "请求体必须为 JSON 对象"})
+                    return
+                agent_id = str(body.get("agent") or "").strip()
+                level = str(body.get("level") or "").strip().lower()
+                registry = hub.load_registry()
+                known_agents = registry.get("agents") or {}
+                if not agent_id or agent_id not in known_agents:
+                    self._send_json(400, {"ok": False, "error": f"未知 agent: {agent_id or '(空)'}"})
+                    return
+                if level not in _VALID_QUOTA_LEVELS:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": f"非法 level: {level or '(空)'}，仅支持 green/yellow/red"},
+                    )
+                    return
+                with _OVERRIDE_LOCK:
+                    override = _read_local_override_raw()
+                    levels_map = override.get("quota_levels")
+                    if not isinstance(levels_map, dict):
+                        levels_map = {}
+                    else:
+                        levels_map = dict(levels_map)
+                    levels_map[agent_id] = level
+                    override["quota_levels"] = levels_map
+                    _write_local_override_atomic(override)
+                self._send_json(200, _build_quota_state())
+                return
+
+            if path == "/api/quota/clear-cooldown":
+                if not isinstance(body, dict):
+                    self._send_json(400, {"ok": False, "error": "请求体必须为 JSON 对象"})
+                    return
+                agent_id = str(body.get("agent") or "").strip()
+                registry = hub.load_registry()
+                known_agents = registry.get("agents") or {}
+                if not agent_id or agent_id not in known_agents:
+                    self._send_json(400, {"ok": False, "error": f"未知 agent: {agent_id or '(空)'}"})
+                    return
+                with _OVERRIDE_LOCK:
+                    override = _read_local_override_raw()
+                    cooldowns_map = override.get("cooldowns")
+                    if not isinstance(cooldowns_map, dict):
+                        cooldowns_map = {}
+                    else:
+                        cooldowns_map = dict(cooldowns_map)
+                    cooldowns_map[agent_id] = 0
+                    override["cooldowns"] = cooldowns_map
+                    _write_local_override_atomic(override)
+                self._send_json(200, _build_quota_state())
                 return
 
             self._send_json(404, {"ok": False, "error": f"未知接口: {path}"})

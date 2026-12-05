@@ -200,6 +200,8 @@ def load_local_override() -> dict[str, Any]:
         "agent_concurrency_overrides": {},
         "role_prefer_overrides": {},
         "custom_binaries": {},
+        "quota_levels": {},
+        "cooldowns": {},
     }
     raw = _load_json(LOCAL_OVERRIDE_PATH, {})
     base.update(raw)
@@ -208,6 +210,103 @@ def load_local_override() -> dict[str, Any]:
 
 def save_local_override(data: dict[str, Any]) -> None:
     _save_json(LOCAL_OVERRIDE_PATH, data)
+
+
+QUOTA_LEVELS = ("green", "yellow", "red")
+_QUOTA_RANK = {"green": 0, "yellow": 1, "red": 2}
+COMPLEXITY_LEVELS = ("low", "medium", "high")
+DEFAULT_COOLDOWN_SECONDS = 30 * 60
+_RATE_LIMIT_RE = re.compile(
+    r"\b429\b|rate[\s_-]*limit|quota[\s_-]*exceeded|insufficient[\s_-]*quota|out of quota|too many requests|resource[\s_-]*exhausted",
+    re.IGNORECASE,
+)
+
+
+def get_quota_level(agent: str, override: dict[str, Any] | None = None) -> str:
+    """读取某 Agent 的额度水位（缺失或非法值均视为 green）。"""
+    ov = override if override is not None else load_local_override()
+    level = str((ov.get("quota_levels") or {}).get(agent) or "green").strip().lower()
+    return level if level in QUOTA_LEVELS else "green"
+
+
+def get_cooldown_until(agent: str, override: dict[str, Any] | None = None) -> float:
+    """读取某 Agent 冷却截止 epoch 秒（缺失/非法返回 0.0 表示无冷却）。"""
+    ov = override if override is not None else load_local_override()
+    try:
+        return float((ov.get("cooldowns") or {}).get(agent) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def is_in_cooldown(agent: str, now: float | None = None, override: dict[str, Any] | None = None) -> bool:
+    cur = time.time() if now is None else now
+    return get_cooldown_until(agent, override) > cur
+
+
+def set_quota_level(agent: str, level: str) -> None:
+    """写入水位，level 必须为 green/yellow/red，否则抛 ValueError。"""
+    lv = str(level or "").strip().lower()
+    if lv not in QUOTA_LEVELS:
+        raise ValueError(f"水位必须为 {'/'.join(QUOTA_LEVELS)}（收到: {level}）")
+    with _STATE_LOCK:
+        ov = load_local_override()
+        levels = dict(ov.get("quota_levels") or {})
+        levels[agent] = lv
+        ov["quota_levels"] = levels
+        save_local_override(ov)
+
+
+def set_cooldown(agent: str, seconds: float | None = None, until: float | None = None) -> float:
+    """让 Agent 进入冷却；until(epoch 秒) 优先，否则 now+seconds（默认 30 分钟）。返回截止 epoch。"""
+    deadline = float(until) if until is not None else time.time() + float(
+        DEFAULT_COOLDOWN_SECONDS if seconds is None else seconds
+    )
+    with _STATE_LOCK:
+        ov = load_local_override()
+        cds = dict(ov.get("cooldowns") or {})
+        cds[agent] = deadline
+        ov["cooldowns"] = cds
+        save_local_override(ov)
+    return deadline
+
+
+def clear_cooldown(agent: str) -> None:
+    """清除某 Agent 冷却（置 0，保持与总纲数据契约一致）。"""
+    with _STATE_LOCK:
+        ov = load_local_override()
+        cds = dict(ov.get("cooldowns") or {})
+        cds[agent] = 0
+        ov["cooldowns"] = cds
+        save_local_override(ov)
+
+
+_DISPATCH_LOG_STEM_RE = re.compile(r"^(\d{8})_\d{6}_(.+)_[0-9a-f]{6}$")
+
+
+def count_today_dispatches(now: dt.datetime | None = None, agent_ids: list[str] | None = None) -> dict[str, int]:
+    """扫描 runs/ 下当日（本地日期 YYYYMMDD）派单日志文件，按 Agent 统计今日派单数。"""
+    ids = list(agent_ids) if agent_ids is not None else list((load_registry().get("agents") or {}).keys())
+    counts: dict[str, int] = {aid: 0 for aid in ids}
+    if not RUNS_DIR.exists():
+        return counts
+    today = (now or dt.datetime.now()).strftime("%Y%m%d")
+    ordered_ids = [aid for aid in sorted(ids, key=len, reverse=True) if aid]
+    for p in RUNS_DIR.glob("*.log"):
+        if p.name == "live.log" or not p.is_file():
+            continue
+        m = _DISPATCH_LOG_STEM_RE.match(p.stem)
+        if not m or m.group(1) != today:
+            continue
+        body = m.group(2)
+        for aid in ordered_ids:
+            if body == aid or body.endswith(f"_{aid}"):
+                counts[aid] += 1
+                break
+    return counts
+
+
+def is_rate_limit_error(text: str) -> bool:
+    return bool(_RATE_LIMIT_RE.search(text or ""))
 
 
 def resolve_host(host: str | None) -> str:
@@ -239,6 +338,7 @@ def probe_agents(host: str | None = None) -> dict[str, Any]:
     custom_bins = override.get("custom_binaries") or {}
     cap_overrides = override.get("agent_capabilities_overrides") or {}
     conc_overrides = override.get("agent_concurrency_overrides") or {}
+    now_ts = time.time()
     active_runs_data = load_active_runs(limit=200)
     running_slots: dict[str, int] = {}
     for run_item in active_runs_data.get("runs") or []:
@@ -302,6 +402,9 @@ def probe_agents(host: str | None = None) -> dict[str, Any]:
             "max_concurrency": eff_conc,
             "default_max_concurrency": default_conc,
             "active_slots": active_slots,
+            "quota_level": get_quota_level(agent_id, override),
+            "cooldown_until": get_cooldown_until(agent_id, override),
+            "in_cooldown": is_in_cooldown(agent_id, now_ts, override),
             "reason": reason,
         }
 
@@ -344,6 +447,12 @@ def compute_plan(host: str | None = None) -> dict[str, Any]:
                 continue
             if role_id not in (info.get("capabilities") or []):
                 fallback_trace.append(f"{candidate}: 未分配 [{role_id}] 职责权限，跳过")
+                continue
+            if info["can_dispatch"] and info.get("in_cooldown"):
+                fallback_trace.append(f"{candidate}: 冷却中，跳过")
+                continue
+            if info["can_dispatch"] and info.get("quota_level") == "red":
+                fallback_trace.append(f"{candidate}: 水位 red，降级下一候选")
                 continue
             if info["can_dispatch"]:
                 chosen_agent = candidate
@@ -695,6 +804,25 @@ def execute_dispatch(
         }
 
     tail = full_output.strip()[-2500:]
+    if returncode != 0 and is_rate_limit_error(full_output[-4000:]):
+        cooldown_until = set_cooldown(target_agent)
+        _append_live_log(f"[{role}->{target_agent}] 命中限流/额度错误，进入冷却至 {dt.datetime.fromtimestamp(cooldown_until):%H:%M:%S}\n")
+        return returncode, {
+            "ok": False,
+            "mode": "dispatch_cli",
+            "run_id": run_id,
+            "role": role,
+            "task_id": task_id,
+            "plan_id": plan_id,
+            "assigned_to": target_agent,
+            "returncode": returncode,
+            "rate_limited": True,
+            "cooldown_until": cooldown_until,
+            "error": f"{target_agent} 触发 429/quota/rate limit，已冷却 {DEFAULT_COOLDOWN_SECONDS // 60} 分钟",
+            "duration_seconds": duration,
+            "log_file": str(log_path),
+            "output_tail": tail,
+        }
     return (0 if returncode == 0 else returncode), {
         "ok": returncode == 0,
         "mode": "dispatch_cli",
@@ -840,6 +968,7 @@ def _build_candidate_pool(
     agents: dict[str, Any],
     routing: dict[str, Any],
     prefer_overrides: dict[str, Any],
+    complexity: str = "medium",
 ) -> list[str]:
     candidates: list[str] = []
     seen: set[str] = set()
@@ -887,7 +1016,47 @@ def _build_candidate_pool(
             _add(aid)
 
     _add(active_host)
-    return candidates
+    return _rank_candidates(candidates, complexity, preferred_agent, active_host, agents)
+
+
+def _rank_candidates(
+    candidates: list[str],
+    complexity: str,
+    preferred_agent: str | None,
+    active_host: str,
+    agents: dict[str, Any],
+) -> list[str]:
+    """按复杂度×水位×冷却重排候选（稳定排序；全 green 且无冷却时顺序不变）。"""
+    now_ts = time.time()
+
+    def _info(aid: str) -> dict[str, Any]:
+        return agents.get(aid) or {}
+
+    def _cooling(aid: str) -> bool:
+        info = _info(aid)
+        return bool(info.get("in_cooldown")) or float(info.get("cooldown_until") or 0.0) > now_ts
+
+    def _rank(aid: str) -> int:
+        return _QUOTA_RANK.get(str(_info(aid).get("quota_level") or "green"), 0)
+
+    live = [aid for aid in candidates if not _cooling(aid)]
+    if not live:
+        live = [active_host]
+    cx = complexity if complexity in COMPLEXITY_LEVELS else "medium"
+    if cx == "high":
+        key = lambda aid: 1 if _rank(aid) >= 2 else 0  # noqa: E731  仅 red 降级，yellow 仍保障旗舰
+    elif cx == "low":
+        key = lambda aid: (_rank(aid), 0 if aid == active_host else 1)  # noqa: E731  低耗池优先
+    else:
+        key = _rank  # 优先 green，yellow 溢出分流
+    ranked = sorted(live, key=key)
+    pref = str(preferred_agent or "").strip()
+    if pref == "self":
+        pref = active_host
+    if pref in live and cx == "high":
+        ranked.remove(pref)
+        ranked.insert(0, pref)
+    return ranked
 
 
 def schedule_plan(plan_spec: dict[str, Any], host: str | None = None) -> dict[str, Any]:
@@ -917,11 +1086,15 @@ def schedule_plan(plan_spec: dict[str, Any], host: str | None = None) -> dict[st
         if not isinstance(owned_raw, list):
             return {"ok": False, "error": f"任务 {tid} 的 owned_files 必须为数组"}
         owned = [_normalize_path_pattern(f) for f in owned_raw if _normalize_path_pattern(f)]
+        complexity = str(item.get("complexity") or "medium").strip().lower()
+        if complexity not in COMPLEXITY_LEVELS:
+            return {"ok": False, "error": f"任务 {tid} 的 complexity 必须为 {'/'.join(COMPLEXITY_LEVELS)}"}
 
         task_map[tid] = {
             "id": tid,
             "title": str(item.get("title") or tid).strip(),
             "capability": str(item.get("capability") or "general").strip() or "general",
+            "complexity": complexity,
             "depends_on": deps,
             "owned_files": owned,
             "prompt": item.get("prompt"),
@@ -1030,6 +1203,7 @@ def schedule_plan(plan_spec: dict[str, Any], host: str | None = None) -> dict[st
                 agents=agents,
                 routing=routing,
                 prefer_overrides=prefer_overrides,
+                complexity=t["complexity"],
             )
 
             chosen_agent: str | None = None
@@ -1074,6 +1248,7 @@ def schedule_plan(plan_spec: dict[str, Any], host: str | None = None) -> dict[st
                 "id": tid,
                 "title": t["title"],
                 "capability": cap,
+                "complexity": t["complexity"],
                 "depends_on": list(t["depends_on"]),
                 "implicit_depends_on": list(implicit_deps[tid]),
                 "owned_files": list(t["owned_files"]),
@@ -1199,7 +1374,12 @@ def run_plan(
         attempts: list[str] = [task["assigned_to"]]
         if failover_enabled:
             for fb in task.get("fallback_candidates") or []:
-                if fb != active_host and probe_map.get(fb, {}).get("can_dispatch") and fb not in attempts:
+                if (
+                    fb != active_host
+                    and probe_map.get(fb, {}).get("can_dispatch")
+                    and not is_in_cooldown(fb)
+                    and fb not in attempts
+                ):
                     attempts.append(fb)
 
         failover_history: list[dict[str, Any]] = []
@@ -1579,6 +1759,20 @@ def cmd_config(args: argparse.Namespace) -> int:
         print(f"已更新 [{args.agent}] 最大并发槽位为: {n}")
         return 0
 
+    if action == "set-quota":
+        try:
+            set_quota_level(args.agent, args.level)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        print(f"已将 [{args.agent}] 额度水位设为: {args.level}")
+        return 0
+
+    if action == "clear-cooldown":
+        clear_cooldown(args.agent)
+        print(f"已清除 [{args.agent}] 的冷却状态")
+        return 0
+
     if action == "set-prefer":
         prefers = [x.strip() for x in args.agents.split(",") if x.strip()]
         overrides = dict(override.get("role_prefer_overrides") or {})
@@ -1715,6 +1909,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_scon = cfg_sub.add_parser("set-concurrency", help="配置某个 Agent 的最大并发槽位（1~8）")
     p_scon.add_argument("agent")
     p_scon.add_argument("concurrency", type=int)
+    p_sq = cfg_sub.add_parser("set-quota", help="设置某个 Agent 的额度水位（green/yellow/red）")
+    p_sq.add_argument("--agent", required=True)
+    p_sq.add_argument("--level", required=True, choices=list(QUOTA_LEVELS))
+    p_cc = cfg_sub.add_parser("clear-cooldown", help="清除某个 Agent 的 429 冷却状态")
+    p_cc.add_argument("--agent", required=True)
     p_sp = cfg_sub.add_parser("set-prefer", help="覆盖本机某角色的路由优先级")
     p_sp.add_argument("role")
     p_sp.add_argument("agents")

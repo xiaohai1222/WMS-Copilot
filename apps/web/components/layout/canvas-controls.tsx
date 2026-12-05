@@ -1,5 +1,6 @@
 "use client";
 
+import { usePathname } from "next/navigation";
 import { Menu, PanelRight } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useShellChrome } from "@/components/providers/shell-chrome";
@@ -8,7 +9,12 @@ import { useWorkbenchState } from "@/components/providers/workbench-state";
 export function CanvasControls({ showTrace }: { showTrace: boolean }) {
   const shell = useShellChrome();
   const desk = useWorkbenchState();
-  const title = showTrace ? (desk.activeSession?.title ?? "新的排查") : "评测看板";
+  const pathname = usePathname();
+
+  let title = "工作台";
+  if (showTrace) title = desk.activeSession?.title ?? "新的排查";
+  else if (pathname.startsWith("/evals")) title = "评测看板";
+  else if (pathname.startsWith("/cases")) title = "案例库";
 
   return (
     <header className="flex h-12 shrink-0 items-center gap-2 border-b border-line bg-canvas pr-3.5 pl-5">
@@ -20,7 +26,7 @@ export function CanvasControls({ showTrace }: { showTrace: boolean }) {
       >
         <Menu className="size-4" />
       </button>
-      <p className="mr-auto min-w-0 truncate text-[13px] text-muted">{title}</p>
+      <p className="mr-auto min-w-0 truncate text-[14px] text-muted">{title}</p>
       {showTrace ? (
         <button
           type="button"

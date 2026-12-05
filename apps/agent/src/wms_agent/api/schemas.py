@@ -124,6 +124,21 @@ class ThreadUpdateRequest(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=120)
     is_pinned: bool | None = None
     is_archived: bool | None = None
+    group_id: int | None = None
+
+
+class ChatGroupCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    name: str
+    workspace_id: int | None = Field(default=None, ge=1)
+
+
+class ChatGroupUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    name: str | None = None
+    sort_order: int | None = None
 
 
 class AdminCreateUserRequest(BaseModel):

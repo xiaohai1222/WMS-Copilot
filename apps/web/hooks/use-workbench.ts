@@ -2,13 +2,22 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { applyEvent, finishStreaming, markApprovalPending } from "@/lib/chat-reducer";
-import { SESSION_STORAGE_KEY, isTicketType } from "@/lib/constants";
+import {
+  MAX_SESSION_GROUPS_PER_WORKSPACE,
+  SESSION_GROUPS_STORAGE_KEY,
+  SESSION_STORAGE_KEY,
+  isTicketType,
+} from "@/lib/constants";
 import { SCENARIOS } from "@/lib/mock/scenarios";
 import { openEventStream } from "@/lib/sse/client";
 import {
+  createGroup,
+  deleteGroup,
   deleteThread,
+  fetchGroups,
   fetchThreadState,
   fetchThreads,
+  patchGroup,
   patchThread,
   type ThreadPendingAction,
   type ThreadStatePayload,
@@ -21,6 +30,7 @@ import {
   type ChatMessage,
   type Scenario,
   type Session,
+  type SessionGroupOut,
   type ThreadMetaOut,
   type TicketPayload,
   type UserMessage,
@@ -77,6 +87,7 @@ function createSession(
     updatedAt: Date.now(),
     createdAt: Date.now(),
     workspaceId: options?.workspaceId ?? undefined,
+    groupId: null,
     isPinned: false,
     isArchived: false,
     historyLoaded: true,
@@ -96,6 +107,7 @@ function restoreSessions(raw: string | null): Session[] {
     if (!Array.isArray(parsed)) return [];
     return parsed.filter(isSession).map((session) => ({
       ...session,
+      groupId: session.groupId ?? null,
       isPinned: session.isPinned ?? false,
       isArchived: session.isArchived ?? false,
       historyLoaded: true,
@@ -114,6 +126,52 @@ function restoreSessions(raw: string | null): Session[] {
   }
 }
 
+function groupsStorageKey(userId: number | string | undefined, workspaceId: number | null): string {
+  return `${userId ?? "anon"}:${workspaceId ?? "none"}`;
+}
+
+function restoreGroups(raw: string | null, scope: string): SessionGroupOut[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return [];
+    const bucket = (parsed as Record<string, unknown>)[scope];
+    if (!Array.isArray(bucket)) return [];
+    return bucket
+      .filter((item): item is SessionGroupOut => {
+        if (!item || typeof item !== "object") return false;
+        const row = item as SessionGroupOut;
+        return typeof row.id === "number" && typeof row.name === "string";
+      })
+      .map((item) => ({
+        id: item.id,
+        workspace_id: item.workspace_id,
+        name: item.name,
+        created_at: item.created_at,
+        updated_at: item.updated_at,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function persistGroupsBucket(scope: string, groups: SessionGroupOut[]) {
+  let all: Record<string, SessionGroupOut[]> = {};
+  try {
+    const raw = window.localStorage.getItem(SESSION_GROUPS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        all = parsed as Record<string, SessionGroupOut[]>;
+      }
+    }
+  } catch {
+    all = {};
+  }
+  all[scope] = groups;
+  window.localStorage.setItem(SESSION_GROUPS_STORAGE_KEY, JSON.stringify(all));
+}
+
 function metaToSession(meta: ThreadMetaOut): Session {
   return {
     id: meta.thread_id,
@@ -123,11 +181,18 @@ function metaToSession(meta: ThreadMetaOut): Session {
     updatedAt: Date.parse(meta.updated_at) || Date.now(),
     createdAt: Date.parse(meta.created_at) || Date.now(),
     workspaceId: meta.workspace_id,
+    groupId: meta.group_id ?? null,
     isPinned: meta.is_pinned,
     isArchived: meta.is_archived,
     lastMessagePreview: meta.last_message_preview,
     historyLoaded: false,
   };
+}
+
+function normalizeGroupName(name: string): string | null {
+  const trimmed = name.trim();
+  if (trimmed.length < 1 || trimmed.length > 20) return null;
+  return trimmed;
 }
 
 function stateMessagesToChat(raw: Array<{ role: "user" | "assistant"; content: string }>): ChatMessage[] {
@@ -254,6 +319,7 @@ export function useWorkbench() {
   const { mode } = useDataMode();
   const { workspaceId, status: authStatus, token, requireAuth, user } = useAuth();
   const [sessions, setSessions] = useState<Session[]>([]);
+  const [groups, setGroups] = useState<SessionGroupOut[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [hydrated, setHydrated] = useState(false);
   const [mockPersistReady, setMockPersistReady] = useState(false);
@@ -264,8 +330,10 @@ export function useWorkbench() {
   const modeRef = useRef(mode);
   const workspaceRef = useRef(workspaceId);
   const activeIdRef = useRef<string | null>(null);
+  const groupsRef = useRef<SessionGroupOut[]>([]);
   const scopeKey = `${mode}:${user?.id ?? "anon"}:${workspaceId ?? "none"}`;
   const scopeKeyRef = useRef(scopeKey);
+  const mockGroupsScope = groupsStorageKey(user?.id, workspaceId);
 
   useEffect(() => {
     modeRef.current = mode;
@@ -278,6 +346,10 @@ export function useWorkbench() {
   useEffect(() => {
     activeIdRef.current = activeId;
   }, [activeId]);
+
+  useEffect(() => {
+    groupsRef.current = groups;
+  }, [groups]);
 
   const loadSessionHistory = useCallback(async (sessionId: string, signal?: AbortSignal) => {
     try {
@@ -301,11 +373,15 @@ export function useWorkbench() {
       setThreadsLoading(true);
       setThreadsError(null);
       try {
-        const rows = await fetchThreads({ workspaceId: wsId, includeArchived: true, signal });
+        const [rows, remoteGroups] = await Promise.all([
+          fetchThreads({ workspaceId: wsId, includeArchived: true, signal }),
+          fetchGroups({ workspaceId: wsId, signal }).catch(() => [] as SessionGroupOut[]),
+        ]);
         if (signal?.aborted) return;
         const next = sortSessions(rows.map(metaToSession));
         const preferred = pickActiveId(next, activeIdRef.current);
         setSessions(next);
+        setGroups(remoteGroups);
         setActiveId(preferred);
         activeIdRef.current = preferred;
         if (preferred) {
@@ -344,6 +420,7 @@ export function useWorkbench() {
       if (cancelled || scopeKeyRef.current !== scopeKey) return;
 
       setSessions([]);
+      setGroups([]);
       setActiveId(null);
       activeIdRef.current = null;
       setHydrated(false);
@@ -368,8 +445,13 @@ export function useWorkbench() {
 
       // Mock：仅在本作用域加载完成后再允许写入 localStorage
       const restored = restoreSessions(window.localStorage.getItem(SESSION_STORAGE_KEY));
+      const restoredGroups = restoreGroups(
+        window.localStorage.getItem(SESSION_GROUPS_STORAGE_KEY),
+        groupsStorageKey(user?.id, workspaceId),
+      );
       const nextActive = pickActiveId(restored, null);
       setSessions(sortSessions(restored));
+      setGroups(restoredGroups);
       setActiveId(nextActive);
       activeIdRef.current = nextActive;
       setThreadsLoading(false);
@@ -389,6 +471,11 @@ export function useWorkbench() {
     if (!hydrated || mode !== "mock" || !mockPersistReady) return;
     window.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(sessions));
   }, [hydrated, sessions, mode, mockPersistReady]);
+
+  useEffect(() => {
+    if (!hydrated || mode !== "mock" || !mockPersistReady) return;
+    persistGroupsBucket(mockGroupsScope, groups);
+  }, [hydrated, groups, mode, mockPersistReady, mockGroupsScope]);
 
   const consume = useCallback(async (sessionId: string, messageId: string, request: Parameters<typeof openEventStream>[0]) => {
     abortRef.current?.abort();
@@ -673,11 +760,142 @@ export function useWorkbench() {
     [activeId, workspaceId],
   );
 
+  const createSessionGroup = useCallback(
+    async (name: string): Promise<boolean> => {
+      const nextName = normalizeGroupName(name);
+      if (!nextName) {
+        setThreadsError("分组名称需为 1～20 个字");
+        return false;
+      }
+      if (groupsRef.current.length >= MAX_SESSION_GROUPS_PER_WORKSPACE) {
+        setThreadsError(`每个工作区最多 ${MAX_SESSION_GROUPS_PER_WORKSPACE} 个分组`);
+        return false;
+      }
+      if (workspaceId == null) {
+        setThreadsError("请先选择工作区");
+        return false;
+      }
+
+      if (modeRef.current === "real") {
+        try {
+          const created = await createGroup({ workspace_id: workspaceId, name: nextName });
+          setGroups((current) => [...current, created]);
+          setThreadsError(null);
+          return true;
+        } catch (error) {
+          setThreadsError(error instanceof Error ? error.message : "创建分组失败");
+          return false;
+        }
+      }
+
+      const now = new Date().toISOString();
+      const mockGroup: SessionGroupOut = {
+        id: Date.now(),
+        workspace_id: workspaceId,
+        name: nextName,
+        created_at: now,
+        updated_at: now,
+      };
+      setGroups((current) => [...current, mockGroup]);
+      setThreadsError(null);
+      return true;
+    },
+    [workspaceId],
+  );
+
+  const renameSessionGroup = useCallback(async (groupId: number, name: string): Promise<boolean> => {
+    const nextName = normalizeGroupName(name);
+    if (!nextName) {
+      setThreadsError("分组名称需为 1～20 个字");
+      return false;
+    }
+    let previous: SessionGroupOut | undefined;
+    setGroups((current) => {
+      previous = current.find((item) => item.id === groupId);
+      return current.map((item) =>
+        item.id === groupId
+          ? { ...item, name: nextName, updated_at: new Date().toISOString() }
+          : item,
+      );
+    });
+    if (modeRef.current === "real") {
+      try {
+        const updated = await patchGroup(groupId, { name: nextName });
+        setGroups((current) => current.map((item) => (item.id === groupId ? updated : item)));
+        setThreadsError(null);
+        return true;
+      } catch (error) {
+        if (previous) {
+          const snapshot = previous;
+          setGroups((current) => current.map((item) => (item.id === groupId ? snapshot : item)));
+        }
+        setThreadsError(error instanceof Error ? error.message : "重命名分组失败");
+        return false;
+      }
+    }
+    setThreadsError(null);
+    return true;
+  }, []);
+
+  const removeSessionGroup = useCallback(async (groupId: number): Promise<boolean> => {
+    let previousGroups: SessionGroupOut[] = [];
+    let previousSessions: Session[] = [];
+    setGroups((current) => {
+      previousGroups = current;
+      return current.filter((item) => item.id !== groupId);
+    });
+    setSessions((current) => {
+      previousSessions = current;
+      return current.map((item) =>
+        item.groupId === groupId ? { ...item, groupId: null, updatedAt: Date.now() } : item,
+      );
+    });
+    if (modeRef.current === "real") {
+      try {
+        await deleteGroup(groupId);
+        setThreadsError(null);
+        return true;
+      } catch (error) {
+        setGroups(previousGroups);
+        setSessions(previousSessions);
+        setThreadsError(error instanceof Error ? error.message : "删除分组失败");
+        return false;
+      }
+    }
+    setThreadsError(null);
+    return true;
+  }, []);
+
+  const moveSessionToGroup = useCallback(async (sessionId: string, groupId: number | null) => {
+    let previous: Session | undefined;
+    setSessions((current) => {
+      previous = current.find((item) => item.id === sessionId);
+      return current.map((item) =>
+        item.id === sessionId ? { ...item, groupId, updatedAt: Date.now() } : item,
+      );
+    });
+    if (modeRef.current === "real") {
+      try {
+        await patchThread(sessionId, { group_id: groupId });
+        setThreadsError(null);
+      } catch (error) {
+        if (previous) {
+          const snapshot = previous;
+          setSessions((current) =>
+            current.map((item) => (item.id === sessionId ? snapshot : item)),
+          );
+        }
+        setThreadsError(error instanceof Error ? error.message : "移动分组失败");
+      }
+    }
+  }, []);
+
   const activeSession = sessions.find((session) => session.id === activeId) ?? null;
 
   return {
     scenarios: SCENARIOS,
     sessions,
+    groups,
     activeSession,
     activeId,
     hydrated,
@@ -689,6 +907,10 @@ export function useWorkbench() {
     renameSession,
     togglePinSession,
     toggleArchiveSession,
+    createSessionGroup,
+    renameSessionGroup,
+    removeSessionGroup,
+    moveSessionToGroup,
     startScenario,
     sendMessage,
     retry,

@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -181,6 +182,79 @@ class TestAgyHook(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(json.loads(proc.stdout.strip()), {"decision": "allow"})
+
+    def test_session_start_and_pre_invocation_default_quota_when_missing_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            missing_override = Path(tmp_dir) / "local.override.json"
+            with (
+                mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()),
+                mock.patch.object(agy_hook, "LOCAL_OVERRIDE_FILE", missing_override),
+            ):
+                ss_res = agy_hook.handle_session_start({"hookEventName": "SessionStart"})
+                pi_res = agy_hook.handle_pre_invocation({"invocationNum": 12, "initialNumSteps": 2})
+
+        for res in (ss_res, pi_res):
+            msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("子 Agent 复杂度→模型分档铁律", msg)
+            self.assertIn("low→Model=flash_lite/flash", msg)
+            self.assertIn("medium→flash", msg)
+            self.assertIn("high→inherit/pro", msg)
+            self.assertIn("antigravity=green", msg)
+            self.assertIn("cursor=green", msg)
+            self.assertIn("codex=green", msg)
+            self.assertIn("claude=green", msg)
+            self.assertNotIn("冷却中", msg)
+
+    def test_session_start_and_pre_invocation_reflect_yellow_and_cooldown(self) -> None:
+        now = 1_700_000_000.0
+        override_data = {
+            "quota_levels": {
+                "antigravity": "green",
+                "cursor": "yellow",
+                "codex": "yellow",
+                "claude": "red",
+            },
+            "cooldowns": {
+                "codex": now + 600,
+                "claude": now - 10,
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            override_file = Path(tmp_dir) / "local.override.json"
+            override_file.write_text(json.dumps(override_data), encoding="utf-8")
+            with (
+                mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()),
+                mock.patch.object(agy_hook, "LOCAL_OVERRIDE_FILE", override_file),
+                mock.patch.object(agy_hook.time, "time", return_value=now),
+            ):
+                ss_res = agy_hook.handle_session_start({"hookEventName": "SessionStart"})
+                pi_res = agy_hook.handle_pre_invocation({"invocationNum": 1, "initialNumSteps": 20})
+
+        for res in (ss_res, pi_res):
+            msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("cursor=yellow", msg)
+            self.assertIn("codex=yellow(冷却中,剩10m)", msg)
+            self.assertIn("claude=red", msg)
+            self.assertNotIn("claude=red(冷却中", msg)
+
+    def test_invalid_override_json_does_not_break_hooks_or_gating(self) -> None:
+        target = str(hub.REPO_ROOT / "apps" / "web" / "app" / "login" / "page.tsx")
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            bad_override = Path(tmp_dir) / "local.override.json"
+            bad_override.write_text("{corrupt-json", encoding="utf-8")
+            with (
+                mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()),
+                mock.patch.object(agy_hook, "LOCAL_OVERRIDE_FILE", bad_override),
+            ):
+                ss_res = agy_hook.handle_session_start({"hookEventName": "SessionStart"})
+                pi_res = agy_hook.handle_pre_invocation({"invocationNum": 12, "initialNumSteps": 2})
+                gate_res = agy_hook.handle_pre_tool_use(
+                    {"toolCall": {"name": "edit_file", "args": {"Path": target}}}
+                )
+
+        self.assertIn("antigravity=green", ss_res["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertIn("codex=green", pi_res["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertEqual(gate_res.get("decision"), "deny")
 
 
 if __name__ == "__main__":

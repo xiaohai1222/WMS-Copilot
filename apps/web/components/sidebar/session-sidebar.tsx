@@ -1,11 +1,16 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import {
   Archive,
+  BookMarked,
   ChartNoAxesColumn,
+  Check,
   ChevronDown,
+  Database,
+  Folder,
+  FolderInput,
   LogOut,
   MoreHorizontal,
   PanelLeftClose,
@@ -13,39 +18,73 @@ import {
   Pencil,
   Pin,
   PinOff,
+  Plus,
   Settings2,
   SquarePen,
   Trash2,
+  Users,
   UserRound,
+  Workflow,
+  X,
 } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { cn } from "@/lib/utils";
 import { BrandMark } from "@/components/layout/brand-mark";
 import { useAuth } from "@/components/providers/auth-provider";
 import { ROLE_LABEL } from "@/lib/auth";
+import { MAX_SESSION_GROUPS_PER_WORKSPACE } from "@/lib/constants";
 import { SCENARIOS } from "@/lib/mock/scenarios";
-import type { Session } from "@/lib/types";
+import type { Session, SessionGroupOut } from "@/lib/types";
 
-function sessionSubtitle(session: Session): string {
-  if (session.lastMessagePreview) return session.lastMessagePreview;
-  const scenario = SCENARIOS.find((item) => item.id === session.scenarioId);
-  if (scenario?.orderLabel) return scenario.orderLabel;
-  const match = session.title.match(/(CB\d{12}|SKU-WH-\d+|YT\d+|YW\d+)/);
-  return match?.[1] ?? "未输入单号";
+const ADMIN_TABS = [
+  { id: "users", label: "账号权限", href: "/admin?tab=users", icon: Users },
+  { id: "workspaces", label: "工作区", href: "/admin?tab=workspaces", icon: Workflow },
+  { id: "kb", label: "知识库", href: "/admin?tab=kb", icon: Database },
+  { id: "settings", label: "模型与策略", href: "/admin?tab=settings", icon: Settings2 },
+] as const;
+
+const ORDER_NO_RE = /(CB\d{12}|SKU-WH-\d+|YT\d+|YW\d+)/;
+
+function extractOrderNo(...texts: Array<string | null | undefined>): string | null {
+  for (const text of texts) {
+    if (!text) continue;
+    const match = text.match(ORDER_NO_RE);
+    if (match?.[1]) return match[1];
+  }
+  return null;
 }
 
-function isToday(timestamp: number): boolean {
-  const date = new Date(timestamp);
-  const now = new Date();
-  return (
-    date.getFullYear() === now.getFullYear() &&
-    date.getMonth() === now.getMonth() &&
-    date.getDate() === now.getDate()
-  );
+/** 无内容时返回 null（不渲染副标题）；有内容时返回「单号 · 摘要」或纯摘要。 */
+export function sessionSubtitle(session: Session): string | null {
+  const preview =
+    session.lastMessagePreview?.trim() ||
+    [...session.messages]
+      .reverse()
+      .find((message) => message.content.trim())
+      ?.content.trim()
+      .replace(/\s+/g, " ")
+      .slice(0, 48) ||
+    "";
+
+  if (!preview) return null;
+
+  const scenario = SCENARIOS.find((item) => item.id === session.scenarioId);
+  const orderNo = extractOrderNo(session.title, preview, scenario?.orderLabel);
+  if (!orderNo) return preview;
+  if (preview === orderNo || preview.startsWith(`${orderNo} · `) || preview.startsWith(`${orderNo}·`)) {
+    return preview;
+  }
+  return `${orderNo} · ${preview}`;
+}
+
+function byUpdatedDesc(a: Session, b: Session): number {
+  return b.updatedAt - a.updatedAt;
 }
 
 export function SessionSidebar({
   sessions,
+  groups,
+  threadsError,
   activeId,
   collapsed,
   onToggle,
@@ -55,8 +94,14 @@ export function SessionSidebar({
   onRename,
   onTogglePin,
   onToggleArchive,
+  onCreateGroup,
+  onRenameGroup,
+  onDeleteGroup,
+  onMoveToGroup,
 }: {
   sessions: Session[];
+  groups: SessionGroupOut[];
+  threadsError?: string | null;
   activeId: string | null;
   collapsed?: boolean;
   onToggle?: () => void;
@@ -66,24 +111,70 @@ export function SessionSidebar({
   onRename: (sessionId: string, title: string) => void;
   onTogglePin: (sessionId: string) => void;
   onToggleArchive: (sessionId: string) => void;
+  onCreateGroup: (name: string) => Promise<boolean>;
+  onRenameGroup: (groupId: number, name: string) => Promise<boolean>;
+  onDeleteGroup: (groupId: number) => Promise<boolean>;
+  onMoveToGroup: (sessionId: string, groupId: number | null) => void;
 }) {
   const pathname = usePathname();
+  const searchParams = useSearchParams();
   const router = useRouter();
   const { user, workspaces, workspaceId, setWorkspaceId, logout, requireAuth } = useAuth();
   const evalsActive = pathname.startsWith("/evals");
+  const casesActive = pathname.startsWith("/cases");
   const adminActive = pathname.startsWith("/admin");
+  const adminTab = searchParams.get("tab") ?? "users";
+  const isAdmin = user?.role === "admin";
+  const isDeveloper = user?.role === "developer";
   const [archivedOpen, setArchivedOpen] = useState(false);
+  const [openGroupIds, setOpenGroupIds] = useState<Record<number, boolean>>({});
   const [menuSessionId, setMenuSessionId] = useState<string | null>(null);
+  const [moveMenuSessionId, setMoveMenuSessionId] = useState<string | null>(null);
+  const [groupMenuId, setGroupMenuId] = useState<number | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
+  const [creatingGroup, setCreatingGroup] = useState(false);
+  const [newGroupName, setNewGroupName] = useState("");
+  const [creatingGroupSubmitting, setCreatingGroupSubmitting] = useState(false);
+  const [renamingGroupId, setRenamingGroupId] = useState<number | null>(null);
+  const [renameGroupValue, setRenameGroupValue] = useState("");
+  const [renamingGroupSubmitting, setRenamingGroupSubmitting] = useState(false);
 
-  const active = sessions.filter((session) => !session.isArchived);
-  const archived = sessions.filter((session) => session.isArchived);
-  const today = active.filter((session) => isToday(session.updatedAt));
-  const earlier = active.filter((session) => !isToday(session.updatedAt));
+  const pinned = useMemo(
+    () => sessions.filter((session) => session.isPinned && !session.isArchived).sort(byUpdatedDesc),
+    [sessions],
+  );
+  const archived = useMemo(
+    () => sessions.filter((session) => session.isArchived).sort(byUpdatedDesc),
+    [sessions],
+  );
+  const recent = useMemo(
+    () =>
+      sessions
+        .filter(
+          (session) =>
+            !session.isArchived && !session.isPinned && (session.groupId == null || session.groupId === undefined),
+        )
+        .sort(byUpdatedDesc),
+    [sessions],
+  );
+  const sessionsByGroup = useMemo(() => {
+    const map = new Map<number, Session[]>();
+    for (const group of groups) map.set(group.id, []);
+    for (const session of sessions) {
+      if (session.isArchived || session.isPinned || session.groupId == null) continue;
+      const bucket = map.get(session.groupId);
+      if (bucket) bucket.push(session);
+    }
+    for (const list of map.values()) list.sort(byUpdatedDesc);
+    return map;
+  }, [groups, sessions]);
+
+  const atGroupLimit = groups.length >= MAX_SESSION_GROUPS_PER_WORKSPACE;
 
   function beginRename(session: Session) {
     setMenuSessionId(null);
+    setMoveMenuSessionId(null);
     setRenamingId(session.id);
     setRenameValue(session.title);
   }
@@ -97,9 +188,66 @@ export function SessionSidebar({
 
   function confirmDelete(sessionId: string) {
     setMenuSessionId(null);
+    setMoveMenuSessionId(null);
     if (window.confirm("确认删除该会话？删除后不可恢复。")) {
       onDelete(sessionId);
     }
+  }
+
+  async function handleCreateGroup() {
+    if (creatingGroupSubmitting) return;
+    setCreatingGroupSubmitting(true);
+    try {
+      const ok = await onCreateGroup(newGroupName);
+      if (ok) {
+        setCreatingGroup(false);
+        setNewGroupName("");
+      }
+    } finally {
+      setCreatingGroupSubmitting(false);
+    }
+  }
+
+  function cancelCreateGroup() {
+    if (creatingGroupSubmitting) return;
+    setCreatingGroup(false);
+    setNewGroupName("");
+  }
+
+  async function commitGroupRename() {
+    if (renamingGroupId == null || renamingGroupSubmitting) return;
+    setRenamingGroupSubmitting(true);
+    try {
+      const ok = await onRenameGroup(renamingGroupId, renameGroupValue);
+      if (ok) {
+        setRenamingGroupId(null);
+        setRenameGroupValue("");
+      }
+    } finally {
+      setRenamingGroupSubmitting(false);
+    }
+  }
+
+  function cancelGroupRename() {
+    if (renamingGroupSubmitting) return;
+    setRenamingGroupId(null);
+    setRenameGroupValue("");
+  }
+
+  async function confirmDeleteGroup(group: SessionGroupOut) {
+    setGroupMenuId(null);
+    if (
+      window.confirm(
+        `删除分组「${group.name}」后，组内会话会回到「最近」，会话本身不会被删除。确认删除？`,
+      )
+    ) {
+      await onDeleteGroup(group.id);
+    }
+  }
+
+  async function handleLogout() {
+    await logout();
+    router.replace("/login");
   }
 
   if (collapsed) {
@@ -107,42 +255,76 @@ export function SessionSidebar({
       <div className="flex h-full flex-col items-center bg-surface px-2 py-2.5">
         <button
           type="button"
-          aria-label="展开会话栏"
+          aria-label="展开侧栏"
           className="inline-flex size-9 items-center justify-center rounded-lg text-ink-2 hover:bg-fill"
           onClick={onToggle}
         >
           <PanelLeftOpen className="size-4" />
         </button>
-        <button
-          type="button"
-          aria-label="开启新对话"
-          className="mt-1 inline-flex size-9 items-center justify-center rounded-lg text-ink-2 hover:bg-fill"
-          onClick={onNewChat}
-        >
-          <SquarePen className="size-4" />
-        </button>
-        <Link
-          href="/evals"
-          aria-label="评测看板"
-          className={cn(
-            "mt-1 inline-flex size-9 items-center justify-center rounded-lg text-ink-2 hover:bg-fill",
-            evalsActive && "bg-fill text-ink",
-          )}
-        >
-          <ChartNoAxesColumn className="size-4" />
-        </Link>
-        {user?.role === "admin" ? (
-          <Link
-            href="/admin"
-            aria-label="后台管理"
-            className={cn(
-              "mt-1 inline-flex size-9 items-center justify-center rounded-lg text-ink-2 hover:bg-fill",
-              adminActive && "bg-fill text-ink",
-            )}
-          >
-            <Settings2 className="size-4" />
-          </Link>
-        ) : null}
+        {isAdmin ? (
+          <>
+            {ADMIN_TABS.map((item) => {
+              const Icon = item.icon;
+              const activeTab = adminActive && adminTab === item.id;
+              return (
+                <Link
+                  key={item.id}
+                  href={item.href}
+                  aria-label={item.label}
+                  className={cn(
+                    "mt-1 inline-flex size-9 items-center justify-center rounded-lg text-ink-2 hover:bg-fill",
+                    activeTab && "bg-fill text-ink",
+                  )}
+                >
+                  <Icon className="size-4" />
+                </Link>
+              );
+            })}
+            <Link
+              href="/evals"
+              aria-label="评测看板"
+              className={cn(
+                "mt-1 inline-flex size-9 items-center justify-center rounded-lg text-ink-2 hover:bg-fill",
+                evalsActive && "bg-fill text-ink",
+              )}
+            >
+              <ChartNoAxesColumn className="size-4" />
+            </Link>
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              aria-label="开启新对话"
+              className="mt-1 inline-flex size-9 items-center justify-center rounded-lg text-ink-2 hover:bg-fill"
+              onClick={onNewChat}
+            >
+              <SquarePen className="size-4" />
+            </button>
+            <Link
+              href="/evals"
+              aria-label="评测看板"
+              className={cn(
+                "mt-1 inline-flex size-9 items-center justify-center rounded-lg text-ink-2 hover:bg-fill",
+                evalsActive && "bg-fill text-ink",
+              )}
+            >
+              <ChartNoAxesColumn className="size-4" />
+            </Link>
+            {isDeveloper ? (
+              <Link
+                href="/cases"
+                aria-label="案例库"
+                className={cn(
+                  "mt-1 inline-flex size-9 items-center justify-center rounded-lg text-ink-2 hover:bg-fill",
+                  casesActive && "bg-fill text-ink",
+                )}
+              >
+                <BookMarked className="size-4" />
+              </Link>
+            ) : null}
+          </>
+        )}
         <div className="mt-auto pb-1">
           <span className="flex size-8 items-center justify-center rounded-full bg-fill text-ink-2">
             <UserRound className="size-4" />
@@ -152,14 +334,40 @@ export function SessionSidebar({
     );
   }
 
+  const rowProps = {
+    renamingId,
+    renameValue,
+    menuSessionId,
+    moveMenuSessionId,
+    groups,
+    onSelect,
+    onMenuToggle: (id: string | null) => {
+      setMenuSessionId(id);
+      if (!id) setMoveMenuSessionId(null);
+    },
+    onMoveMenuToggle: setMoveMenuSessionId,
+    onBeginRename: beginRename,
+    onRenameValueChange: setRenameValue,
+    onCommitRename: commitRename,
+    onCancelRename: () => setRenamingId(null),
+    onTogglePin,
+    onToggleArchive,
+    onDelete: confirmDelete,
+    onMoveToGroup: (sessionId: string, groupId: number | null) => {
+      setMenuSessionId(null);
+      setMoveMenuSessionId(null);
+      onMoveToGroup(sessionId, groupId);
+    },
+  };
+
   return (
-    <div className="flex h-full min-h-0 flex-col gap-0.5 bg-surface p-2.5">
-      <div className="mb-2 flex h-9 items-center gap-2.5 px-1">
+    <div className="flex h-full min-h-0 flex-col gap-1 bg-surface p-3">
+      <div className="mb-2 flex h-10 items-center gap-2.5 px-1">
         <BrandMark />
         <span className="min-w-0 flex-1 truncate text-sm font-semibold">WMS-Copilot</span>
         <button
           type="button"
-          aria-label="收起会话栏"
+          aria-label="收起侧栏"
           className="inline-flex size-8 items-center justify-center rounded-lg text-ink-2 hover:bg-fill"
           onClick={onToggle}
         >
@@ -167,171 +375,371 @@ export function SessionSidebar({
         </button>
       </div>
 
-      <div className="mb-1 px-1">
-        <label className="sr-only" htmlFor="workspace-switcher">
-          工作区
-        </label>
-        <div className="relative">
-          <select
-            id="workspace-switcher"
-            className="h-8 w-full appearance-none rounded-lg border border-line bg-canvas py-1 pr-7 pl-2.5 text-[12.5px] text-ink outline-none hover:bg-fill"
-            value={workspaceId ?? ""}
-            onChange={(event) => {
-              const next = Number.parseInt(event.target.value, 10);
-              if (Number.isFinite(next)) setWorkspaceId(next);
-            }}
-          >
-            {workspaces.map((ws) => (
-              <option key={ws.id} value={ws.id}>
-                {ws.name}
-              </option>
-            ))}
-          </select>
-          <ChevronDown className="pointer-events-none absolute top-1/2 right-2 size-3.5 -translate-y-1/2 text-muted" />
+      {!isAdmin ? (
+        <div className="mb-1.5 px-1">
+          <label className="sr-only" htmlFor="workspace-switcher">
+            工作区
+          </label>
+          <div className="relative">
+            <select
+              id="workspace-switcher"
+              className="h-9 w-full appearance-none rounded-lg border border-line bg-canvas py-1 pr-7 pl-2.5 text-[12px] text-ink outline-none hover:bg-fill"
+              value={workspaceId ?? ""}
+              onChange={(event) => {
+                const next = Number.parseInt(event.target.value, 10);
+                if (Number.isFinite(next)) setWorkspaceId(next);
+              }}
+            >
+              {workspaces.map((ws) => (
+                <option key={ws.id} value={ws.id}>
+                  {ws.name}
+                </option>
+              ))}
+            </select>
+            <ChevronDown className="pointer-events-none absolute top-1/2 right-2 size-3.5 -translate-y-1/2 text-muted" />
+          </div>
         </div>
-      </div>
+      ) : null}
 
-      <nav className="space-y-0.5">
-        <button
-          type="button"
-          onClick={onNewChat}
-          className="flex h-[34px] w-full items-center gap-2.5 rounded-lg px-2 text-[13.5px] text-ink-2 hover:bg-fill"
-        >
-          <SquarePen className="size-4 shrink-0" />
-          开启新对话
-        </button>
-        <Link
-          href="/evals"
-          className={cn(
-            "flex h-[34px] items-center gap-2.5 rounded-lg px-2 text-[13.5px] text-ink-2 hover:bg-fill",
-            evalsActive && "bg-fill font-medium text-ink",
-          )}
-        >
-          <ChartNoAxesColumn className="size-4 shrink-0" />
-          评测看板
-        </Link>
-        {user?.role === "admin" ? (
+      {isAdmin ? (
+        <nav className="space-y-1">
+          {ADMIN_TABS.map((item) => {
+            const Icon = item.icon;
+            const activeTab = adminActive && adminTab === item.id;
+            return (
+              <Link
+                key={item.id}
+                href={item.href}
+                className={cn(
+                  "flex h-[38px] items-center gap-2.5 rounded-lg px-2.5 text-[14px] text-ink-2 hover:bg-fill",
+                  activeTab && "border border-line bg-fill font-medium text-ink",
+                )}
+              >
+                <Icon className="size-4 shrink-0" />
+                {item.label}
+              </Link>
+            );
+          })}
           <Link
-            href="/admin"
+            href="/evals"
             className={cn(
-              "flex h-[34px] items-center gap-2.5 rounded-lg px-2 text-[13.5px] text-ink-2 hover:bg-fill",
-              adminActive && "bg-fill font-medium text-ink",
+              "flex h-[38px] items-center gap-2.5 rounded-lg px-2.5 text-[14px] text-ink-2 hover:bg-fill",
+              evalsActive && "border border-line bg-fill font-medium text-ink",
             )}
           >
-            <Settings2 className="size-4 shrink-0" />
-            后台管理
+            <ChartNoAxesColumn className="size-4 shrink-0" />
+            评测看板
           </Link>
-        ) : null}
-      </nav>
-
-      <div className="thin-scroll mt-2 min-h-0 flex-1 overflow-y-auto">
-        <SessionGroup
-          label="今天"
-          sessions={today}
-          activeId={activeId}
-          renamingId={renamingId}
-          renameValue={renameValue}
-          menuSessionId={menuSessionId}
-          onSelect={onSelect}
-          onMenuToggle={setMenuSessionId}
-          onBeginRename={beginRename}
-          onRenameValueChange={setRenameValue}
-          onCommitRename={commitRename}
-          onCancelRename={() => setRenamingId(null)}
-          onTogglePin={onTogglePin}
-          onToggleArchive={onToggleArchive}
-          onDelete={confirmDelete}
-        />
-        <SessionGroup
-          label="更早"
-          sessions={earlier}
-          activeId={activeId}
-          renamingId={renamingId}
-          renameValue={renameValue}
-          menuSessionId={menuSessionId}
-          onSelect={onSelect}
-          onMenuToggle={setMenuSessionId}
-          onBeginRename={beginRename}
-          onRenameValueChange={setRenameValue}
-          onCommitRename={commitRename}
-          onCancelRename={() => setRenamingId(null)}
-          onTogglePin={onTogglePin}
-          onToggleArchive={onToggleArchive}
-          onDelete={confirmDelete}
-        />
-
-        {archived.length > 0 ? (
-          <div className="mb-2">
+        </nav>
+      ) : (
+        <>
+          <nav className="space-y-1">
             <button
               type="button"
-              className="flex w-full items-center gap-1 px-2 pt-4 pb-1.5 text-xs text-muted hover:text-ink"
-              onClick={() => setArchivedOpen((open) => !open)}
+              onClick={onNewChat}
+              className="flex h-[38px] w-full items-center gap-2.5 rounded-lg px-2.5 text-[14px] text-ink-2 hover:bg-fill"
             >
-              <Archive className="size-3" />
-              已归档（{archived.length}）
-              <ChevronDown className={cn("ml-auto size-3 transition-transform", archivedOpen && "rotate-180")} />
+              <SquarePen className="size-4 shrink-0" />
+              开启新对话
             </button>
-            {archivedOpen ? (
-              <div className="space-y-0.5">
-                {archived.map((session) => (
-                  <SessionRow
-                    key={session.id}
-                    session={session}
-                    active={session.id === activeId}
-                    renaming={renamingId === session.id}
-                    renameValue={renameValue}
-                    menuOpen={menuSessionId === session.id}
-                    onSelect={onSelect}
-                    onMenuToggle={setMenuSessionId}
-                    onBeginRename={beginRename}
-                    onRenameValueChange={setRenameValue}
-                    onCommitRename={commitRename}
-                    onCancelRename={() => setRenamingId(null)}
-                    onTogglePin={onTogglePin}
-                    onToggleArchive={onToggleArchive}
-                    onDelete={confirmDelete}
+            <Link
+              href="/evals"
+              className={cn(
+                "flex h-[38px] items-center gap-2.5 rounded-lg px-2.5 text-[14px] text-ink-2 hover:bg-fill",
+                evalsActive && "border border-line bg-fill font-medium text-ink",
+              )}
+            >
+              <ChartNoAxesColumn className="size-4 shrink-0" />
+              评测看板
+            </Link>
+            {isDeveloper ? (
+              <Link
+                href="/cases"
+                className={cn(
+                  "flex h-[38px] items-center gap-2.5 rounded-lg px-2.5 text-[14px] text-ink-2 hover:bg-fill",
+                  casesActive && "border border-line bg-fill font-medium text-ink",
+                )}
+              >
+                <BookMarked className="size-4 shrink-0" />
+                案例库
+              </Link>
+            ) : null}
+          </nav>
+
+          <div className="thin-scroll mt-2.5 min-h-0 flex-1 overflow-y-auto">
+            {threadsError ? (
+              <p className="mb-1.5 px-2.5 text-[12px] leading-[1.45] text-over">{threadsError}</p>
+            ) : null}
+
+            <SessionSection label="置顶" sessions={pinned} activeId={activeId} {...rowProps} />
+
+            <div className="mb-2.5">
+              <div className="flex items-center gap-1 px-2.5 pt-4 pb-1.5">
+                <p className="text-[12px] text-muted">分组</p>
+                <button
+                  type="button"
+                  aria-label={atGroupLimit ? `已达上限 ${MAX_SESSION_GROUPS_PER_WORKSPACE} 个` : "新建分组"}
+                  title={
+                    atGroupLimit
+                      ? `每个工作区最多 ${MAX_SESSION_GROUPS_PER_WORKSPACE} 个分组`
+                      : "新建分组"
+                  }
+                  disabled={atGroupLimit || creatingGroup}
+                  className={cn(
+                    "ml-auto inline-flex size-5 items-center justify-center rounded text-muted hover:bg-fill hover:text-ink",
+                    (atGroupLimit || creatingGroup) && "cursor-not-allowed opacity-40 hover:bg-transparent hover:text-muted",
+                  )}
+                  onClick={() => {
+                    setCreatingGroup(true);
+                    setNewGroupName("");
+                    setGroupMenuId(null);
+                  }}
+                >
+                  <Plus className="size-3.5" />
+                </button>
+              </div>
+
+              {creatingGroup ? (
+                <div className="mb-1 rounded-lg border border-line bg-fill px-2.5 py-2">
+                  <div className="flex items-center gap-1">
+                    <input
+                      autoFocus
+                      maxLength={20}
+                      placeholder="分组名称（1～20 字）"
+                      disabled={creatingGroupSubmitting}
+                      className="h-8 min-w-0 flex-1 rounded-md border border-line-strong bg-canvas px-2 text-[13px] outline-none disabled:opacity-60"
+                      value={newGroupName}
+                      onChange={(event) => setNewGroupName(event.target.value)}
+                      onBlur={() => {
+                        if (!newGroupName.trim() && !creatingGroupSubmitting) {
+                          cancelCreateGroup();
+                        }
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                          void handleCreateGroup();
+                        }
+                        if (event.key === "Escape") {
+                          cancelCreateGroup();
+                        }
+                      }}
+                    />
+                    <InlineEditActions
+                      confirmLabel="保存分组"
+                      cancelLabel="取消新建"
+                      disabled={creatingGroupSubmitting}
+                      onConfirm={() => void handleCreateGroup()}
+                      onCancel={cancelCreateGroup}
+                    />
+                  </div>
+                </div>
+              ) : null}
+
+              {groups.length === 0 && !creatingGroup ? (
+                <p className="px-2.5 pb-1 text-[12px] text-faint">暂无分组</p>
+              ) : null}
+
+              <div className="space-y-1">
+                {groups.map((group) => {
+                  const open = openGroupIds[group.id] ?? true;
+                  const groupSessions = sessionsByGroup.get(group.id) ?? [];
+                  return (
+                    <div key={group.id} className="group/folder">
+                      {renamingGroupId === group.id ? (
+                        <div className="rounded-lg border border-line bg-fill px-2.5 py-2">
+                          <div className="flex items-center gap-1">
+                            <input
+                              autoFocus
+                              maxLength={20}
+                              disabled={renamingGroupSubmitting}
+                              className="h-8 min-w-0 flex-1 rounded-md border border-line-strong bg-canvas px-2 text-[13px] outline-none disabled:opacity-60"
+                              value={renameGroupValue}
+                              onChange={(event) => setRenameGroupValue(event.target.value)}
+                              onBlur={() => {
+                                if (!renamingGroupSubmitting) void commitGroupRename();
+                              }}
+                              onKeyDown={(event) => {
+                                if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                                  void commitGroupRename();
+                                }
+                                if (event.key === "Escape") {
+                                  cancelGroupRename();
+                                }
+                              }}
+                            />
+                            <InlineEditActions
+                              confirmLabel="保存分组"
+                              cancelLabel="取消重命名"
+                              disabled={renamingGroupSubmitting}
+                              onConfirm={() => void commitGroupRename()}
+                              onCancel={cancelGroupRename}
+                            />
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="relative">
+                          <button
+                            type="button"
+                            className="flex h-8 w-full items-center gap-1.5 rounded-lg px-2.5 text-left text-[13px] text-ink-2 hover:bg-fill"
+                            onClick={() =>
+                              setOpenGroupIds((prev) => ({ ...prev, [group.id]: !open }))
+                            }
+                          >
+                            <ChevronDown
+                              className={cn(
+                                "size-3 shrink-0 text-muted transition-transform",
+                                !open && "-rotate-90",
+                              )}
+                            />
+                            <Folder className="size-3.5 shrink-0 text-muted" />
+                            <span className="min-w-0 flex-1 truncate">{group.name}</span>
+                            <span className="text-[11px] text-faint">{groupSessions.length}</span>
+                          </button>
+                          <button
+                            type="button"
+                            aria-label="分组操作"
+                            className={cn(
+                              "absolute top-1/2 right-1 inline-flex size-6 -translate-y-1/2 items-center justify-center rounded-md text-muted opacity-0 hover:bg-canvas hover:text-ink group-hover/folder:opacity-100",
+                              groupMenuId === group.id && "bg-canvas opacity-100",
+                            )}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              setGroupMenuId(groupMenuId === group.id ? null : group.id);
+                              setMenuSessionId(null);
+                            }}
+                          >
+                            <MoreHorizontal className="size-3.5" />
+                          </button>
+                          {groupMenuId === group.id ? (
+                            <GroupMenu
+                              onClose={() => setGroupMenuId(null)}
+                              onRename={() => {
+                                setGroupMenuId(null);
+                                setRenamingGroupId(group.id);
+                                setRenameGroupValue(group.name);
+                              }}
+                              onDelete={() => void confirmDeleteGroup(group)}
+                            />
+                          ) : null}
+                        </div>
+                      )}
+                      {open ? (
+                        <div className="mt-0.5 space-y-1 pl-2">
+                          {groupSessions.map((session) => (
+                            <SessionRow
+                              key={session.id}
+                              session={session}
+                              active={session.id === activeId}
+                              renaming={renamingId === session.id}
+                              renameValue={renameValue}
+                              menuOpen={menuSessionId === session.id}
+                              moveMenuOpen={moveMenuSessionId === session.id}
+                              groups={groups}
+                              onSelect={onSelect}
+                              onMenuToggle={rowProps.onMenuToggle}
+                              onMoveMenuToggle={setMoveMenuSessionId}
+                              onBeginRename={beginRename}
+                              onRenameValueChange={setRenameValue}
+                              onCommitRename={commitRename}
+                              onCancelRename={() => setRenamingId(null)}
+                              onTogglePin={onTogglePin}
+                              onToggleArchive={onToggleArchive}
+                              onDelete={confirmDelete}
+                              onMoveToGroup={rowProps.onMoveToGroup}
+                            />
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <SessionSection label="最近" sessions={recent} activeId={activeId} {...rowProps} />
+
+            {archived.length > 0 ? (
+              <div className="mb-2">
+                <button
+                  type="button"
+                  className="flex w-full items-center gap-1 px-2.5 pt-4 pb-1.5 text-[12px] text-muted hover:text-ink"
+                  onClick={() => setArchivedOpen((open) => !open)}
+                >
+                  <Archive className="size-3" />
+                  已归档（{archived.length}）
+                  <ChevronDown
+                    className={cn("ml-auto size-3 transition-transform", archivedOpen && "rotate-180")}
                   />
-                ))}
+                </button>
+                {archivedOpen ? (
+                  <div className="space-y-1">
+                    {archived.map((session) => (
+                      <SessionRow
+                        key={session.id}
+                        session={session}
+                        active={session.id === activeId}
+                        renaming={renamingId === session.id}
+                        renameValue={renameValue}
+                        menuOpen={menuSessionId === session.id}
+                        moveMenuOpen={moveMenuSessionId === session.id}
+                        groups={groups}
+                        onSelect={onSelect}
+                        onMenuToggle={rowProps.onMenuToggle}
+                        onMoveMenuToggle={setMoveMenuSessionId}
+                        onBeginRename={beginRename}
+                        onRenameValueChange={setRenameValue}
+                        onCommitRename={commitRename}
+                        onCancelRename={() => setRenamingId(null)}
+                        onTogglePin={onTogglePin}
+                        onToggleArchive={onToggleArchive}
+                        onDelete={confirmDelete}
+                        onMoveToGroup={rowProps.onMoveToGroup}
+                      />
+                    ))}
+                  </div>
+                ) : null}
               </div>
             ) : null}
           </div>
-        ) : null}
-      </div>
+        </>
+      )}
 
-      <div className="mt-auto border-t border-line pt-2">
-        <div className="flex items-center gap-2 rounded-lg px-2 py-1.5">
-          <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-fill text-ink-2">
-            <UserRound className="size-3.5" />
+      {isAdmin ? <div className="min-h-0 flex-1" /> : null}
+
+      <div className="mt-auto border-t border-line pt-3">
+        <div className="flex items-center gap-2.5 rounded-lg border border-line bg-canvas px-2.5 py-2.5">
+          <span className="flex size-9 shrink-0 items-center justify-center rounded-full bg-fill text-ink-2">
+            <UserRound className="size-4" />
           </span>
           <div className="min-w-0 flex-1">
-            <p className="truncate text-[12.5px] font-medium text-ink">
+            <p className="truncate text-[14px] font-medium text-ink">
               {user?.display_name ?? "云仓运营"}
             </p>
-            <p className="truncate text-[11px] text-muted">
+            <p className="truncate text-[12px] text-muted">
               {user ? ROLE_LABEL[user.role] : requireAuth ? "未登录" : "Mock 演示"}
             </p>
           </div>
           {user ? (
-            <span className="shrink-0 rounded-md bg-fill px-1.5 py-0.5 text-[10px] text-ink-2">
+            <span className="shrink-0 rounded-md border border-line bg-fill px-1.5 py-0.5 text-[11px] font-medium text-ink-2">
               {ROLE_LABEL[user.role]}
             </span>
           ) : null}
         </div>
-        <div className="mt-1 flex gap-1 px-1">
+        <div className="mt-2 flex gap-1 px-0.5">
           <button
             type="button"
-            className="flex h-7 flex-1 items-center justify-center rounded-md text-[11px] text-muted hover:bg-fill hover:text-ink"
+            className="flex h-8 flex-1 items-center justify-center rounded-md text-[12px] text-muted hover:bg-fill hover:text-ink"
             onClick={() => {
-              void logout().then(() => router.replace("/login"));
+              void handleLogout();
             }}
           >
             切换账号
           </button>
           <button
             type="button"
-            className="inline-flex size-7 items-center justify-center rounded-md text-muted hover:bg-fill hover:text-ink"
+            className="inline-flex size-8 items-center justify-center rounded-md text-muted hover:bg-fill hover:text-ink"
             aria-label="退出登录"
-            onClick={() => void logout()}
+            onClick={() => void handleLogout()}
           >
             <LogOut className="size-3.5" />
           </button>
@@ -341,15 +749,18 @@ export function SessionSidebar({
   );
 }
 
-function SessionGroup({
+function SessionSection({
   label,
   sessions,
   activeId,
   renamingId,
   renameValue,
   menuSessionId,
+  moveMenuSessionId,
+  groups,
   onSelect,
   onMenuToggle,
+  onMoveMenuToggle,
   onBeginRename,
   onRenameValueChange,
   onCommitRename,
@@ -357,6 +768,7 @@ function SessionGroup({
   onTogglePin,
   onToggleArchive,
   onDelete,
+  onMoveToGroup,
 }: {
   label: string;
   sessions: Session[];
@@ -364,8 +776,11 @@ function SessionGroup({
   renamingId: string | null;
   renameValue: string;
   menuSessionId: string | null;
+  moveMenuSessionId: string | null;
+  groups: SessionGroupOut[];
   onSelect: (sessionId: string) => void;
   onMenuToggle: (sessionId: string | null) => void;
+  onMoveMenuToggle: (sessionId: string | null) => void;
   onBeginRename: (session: Session) => void;
   onRenameValueChange: (value: string) => void;
   onCommitRename: () => void;
@@ -373,12 +788,13 @@ function SessionGroup({
   onTogglePin: (sessionId: string) => void;
   onToggleArchive: (sessionId: string) => void;
   onDelete: (sessionId: string) => void;
+  onMoveToGroup: (sessionId: string, groupId: number | null) => void;
 }) {
   if (sessions.length === 0) return null;
   return (
-    <div className="mb-2">
-      <p className="px-2 pt-4 pb-1.5 text-xs text-muted">{label}</p>
-      <div className="space-y-0.5">
+    <div className="mb-2.5">
+      <p className="px-2.5 pt-4 pb-1.5 text-[12px] text-muted">{label}</p>
+      <div className="space-y-1">
         {sessions.map((session) => (
           <SessionRow
             key={session.id}
@@ -387,8 +803,11 @@ function SessionGroup({
             renaming={renamingId === session.id}
             renameValue={renameValue}
             menuOpen={menuSessionId === session.id}
+            moveMenuOpen={moveMenuSessionId === session.id}
+            groups={groups}
             onSelect={onSelect}
             onMenuToggle={onMenuToggle}
+            onMoveMenuToggle={onMoveMenuToggle}
             onBeginRename={onBeginRename}
             onRenameValueChange={onRenameValueChange}
             onCommitRename={onCommitRename}
@@ -396,6 +815,7 @@ function SessionGroup({
             onTogglePin={onTogglePin}
             onToggleArchive={onToggleArchive}
             onDelete={onDelete}
+            onMoveToGroup={onMoveToGroup}
           />
         ))}
       </div>
@@ -409,8 +829,11 @@ function SessionRow({
   renaming,
   renameValue,
   menuOpen,
+  moveMenuOpen,
+  groups,
   onSelect,
   onMenuToggle,
+  onMoveMenuToggle,
   onBeginRename,
   onRenameValueChange,
   onCommitRename,
@@ -418,14 +841,18 @@ function SessionRow({
   onTogglePin,
   onToggleArchive,
   onDelete,
+  onMoveToGroup,
 }: {
   session: Session;
   active: boolean;
   renaming: boolean;
   renameValue: string;
   menuOpen: boolean;
+  moveMenuOpen: boolean;
+  groups: SessionGroupOut[];
   onSelect: (sessionId: string) => void;
   onMenuToggle: (sessionId: string | null) => void;
+  onMoveMenuToggle: (sessionId: string | null) => void;
   onBeginRename: (session: Session) => void;
   onRenameValueChange: (value: string) => void;
   onCommitRename: () => void;
@@ -433,8 +860,10 @@ function SessionRow({
   onTogglePin: (sessionId: string) => void;
   onToggleArchive: (sessionId: string) => void;
   onDelete: (sessionId: string) => void;
+  onMoveToGroup: (sessionId: string, groupId: number | null) => void;
 }) {
   const menuRef = useRef<HTMLDivElement>(null);
+  const subtitle = sessionSubtitle(session);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -447,18 +876,26 @@ function SessionRow({
 
   if (renaming) {
     return (
-      <div className="rounded-lg bg-fill px-2 py-1.5">
-        <input
-          autoFocus
-          className="h-7 w-full rounded-md border border-line-strong bg-canvas px-2 text-[13px] outline-none"
-          value={renameValue}
-          onChange={(event) => onRenameValueChange(event.target.value)}
-          onBlur={onCommitRename}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") onCommitRename();
-            if (event.key === "Escape") onCancelRename();
-          }}
-        />
+      <div className="rounded-lg border border-line bg-fill px-2.5 py-2">
+        <div className="flex items-center gap-1">
+          <input
+            autoFocus
+            className="h-8 min-w-0 flex-1 rounded-md border border-line-strong bg-canvas px-2 text-[14px] outline-none"
+            value={renameValue}
+            onChange={(event) => onRenameValueChange(event.target.value)}
+            onBlur={onCommitRename}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.nativeEvent.isComposing) onCommitRename();
+              if (event.key === "Escape") onCancelRename();
+            }}
+          />
+          <InlineEditActions
+            confirmLabel="保存会话名"
+            cancelLabel="取消重命名"
+            onConfirm={onCommitRename}
+            onCancel={onCancelRename}
+          />
+        </div>
       </div>
     );
   }
@@ -469,17 +906,24 @@ function SessionRow({
         type="button"
         onClick={() => onSelect(session.id)}
         className={cn(
-          "w-full rounded-lg px-2.5 py-1.5 pr-8 text-left leading-[1.45] hover:bg-fill",
-          active && "bg-fill",
+          "w-full rounded-lg border border-transparent px-2.5 py-2 pr-8 text-left leading-[1.45] hover:bg-fill",
+          active && "border-line bg-fill",
         )}
       >
-        <span className={cn("flex items-center gap-1 truncate text-[13px] text-ink-2", active && "font-medium text-ink")}>
+        <span
+          className={cn(
+            "flex items-center gap-1 truncate text-[14px] text-ink-2",
+            active && "font-medium text-ink",
+          )}
+        >
           {session.isPinned ? <Pin className="size-3 shrink-0 text-muted" /> : null}
           <span className="truncate">{session.title}</span>
         </span>
-        <small className="block truncate font-mono text-[11px] leading-[1.5] text-faint">
-          {sessionSubtitle(session)}
-        </small>
+        {subtitle ? (
+          <small className="mt-0.5 block truncate text-[12px] leading-[1.45] text-faint">
+            {subtitle}
+          </small>
+        ) : null}
       </button>
       <button
         type="button"
@@ -496,7 +940,7 @@ function SessionRow({
         <MoreHorizontal className="size-3.5" />
       </button>
       {menuOpen ? (
-        <div className="absolute top-8 right-1 z-20 w-36 overflow-hidden rounded-lg border border-line bg-canvas py-1 shadow-[var(--shadow-float)]">
+        <div className="absolute top-9 right-1 z-20 w-40 overflow-hidden rounded-lg border border-line bg-canvas py-1 shadow-[var(--shadow-float)]">
           <MenuItem
             icon={<Pencil className="size-3.5" />}
             label="重命名"
@@ -510,6 +954,36 @@ function SessionRow({
               onTogglePin(session.id);
             }}
           />
+          <div className="relative">
+            <MenuItem
+              icon={<FolderInput className="size-3.5" />}
+              label="移到分组"
+              onClick={() => onMoveMenuToggle(moveMenuOpen ? null : session.id)}
+            />
+            {moveMenuOpen ? (
+              <div className="absolute top-0 right-full z-30 mr-1 w-40 overflow-hidden rounded-lg border border-line bg-canvas py-1 shadow-[var(--shadow-float)]">
+                {groups.length === 0 ? (
+                  <p className="px-2.5 py-1.5 text-[12px] leading-[1.45] text-muted">
+                    暂无分组，请先点上方 + 新建
+                  </p>
+                ) : (
+                  groups.map((group) => (
+                    <MenuItem
+                      key={group.id}
+                      icon={<Folder className="size-3.5" />}
+                      label={group.name}
+                      onClick={() => onMoveToGroup(session.id, group.id)}
+                    />
+                  ))
+                )}
+                <MenuItem
+                  icon={<FolderInput className="size-3.5" />}
+                  label="移出分组"
+                  onClick={() => onMoveToGroup(session.id, null)}
+                />
+              </div>
+            ) : null}
+          </div>
           <MenuItem
             icon={<Archive className="size-3.5" />}
             label={session.isArchived ? "取消归档" : "归档"}
@@ -530,6 +1004,35 @@ function SessionRow({
   );
 }
 
+function GroupMenu({
+  onClose,
+  onRename,
+  onDelete,
+}: {
+  onClose: () => void;
+  onRename: () => void;
+  onDelete: () => void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    function onDocClick(event: MouseEvent) {
+      if (!ref.current?.contains(event.target as Node)) onClose();
+    }
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, [onClose]);
+
+  return (
+    <div
+      ref={ref}
+      className="absolute top-8 right-1 z-20 w-32 overflow-hidden rounded-lg border border-line bg-canvas py-1 shadow-[var(--shadow-float)]"
+    >
+      <MenuItem icon={<Pencil className="size-3.5" />} label="重命名" onClick={onRename} />
+      <MenuItem icon={<Trash2 className="size-3.5" />} label="删除" danger onClick={onDelete} />
+    </div>
+  );
+}
+
 function MenuItem({
   icon,
   label,
@@ -545,13 +1048,52 @@ function MenuItem({
     <button
       type="button"
       className={cn(
-        "flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-[12.5px] hover:bg-fill",
+        "flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-[12px] hover:bg-fill",
         danger ? "text-over" : "text-ink-2",
       )}
       onClick={onClick}
     >
       {icon}
-      {label}
+      <span className="truncate">{label}</span>
     </button>
+  );
+}
+
+function InlineEditActions({
+  confirmLabel,
+  cancelLabel,
+  onConfirm,
+  onCancel,
+  disabled,
+}: {
+  confirmLabel: string;
+  cancelLabel: string;
+  onConfirm: () => void;
+  onCancel: () => void;
+  disabled?: boolean;
+}) {
+  return (
+    <div className="flex shrink-0 items-center gap-0.5">
+      <button
+        type="button"
+        aria-label={confirmLabel}
+        disabled={disabled}
+        className="inline-flex size-7 items-center justify-center rounded-md text-ink-2 hover:bg-canvas hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={onConfirm}
+      >
+        <Check className="size-3.5" />
+      </button>
+      <button
+        type="button"
+        aria-label={cancelLabel}
+        disabled={disabled}
+        className="inline-flex size-7 items-center justify-center rounded-md text-ink-2 hover:bg-canvas hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={onCancel}
+      >
+        <X className="size-3.5" />
+      </button>
+    </div>
   );
 }

@@ -22,7 +22,7 @@ from langgraph.types import Command
 from wms_agent.api.auth import (
     AuthenticatedUser,
     VerifiedOperator,
-    get_optional_current_user,
+    get_optional_chat_user,
     get_verified_operator,
     verify_resume_authorization,
 )
@@ -290,7 +290,7 @@ def create_app() -> FastAPI:
         workspace_id: int | None = None,
         include_archived: bool = False,
         limit: int = 50,
-        current_user: AuthenticatedUser | None = Depends(get_optional_current_user),
+        current_user: AuthenticatedUser | None = Depends(get_optional_chat_user),
     ) -> dict[str, Any]:
         safe_limit = max(1, min(int(limit), 200))
         if current_user is not None:
@@ -303,7 +303,7 @@ def create_app() -> FastAPI:
                 conditions.append("is_archived = FALSE")
             params.append(safe_limit)
             sql = f"""
-                SELECT thread_id, workspace_id, title, is_pinned, is_archived,
+                SELECT thread_id, workspace_id, group_id, title, is_pinned, is_archived,
                        last_message_preview, created_at, updated_at
                 FROM chat_threads
                 WHERE {' AND '.join(conditions)}
@@ -335,7 +335,7 @@ def create_app() -> FastAPI:
     @app.get("/api/threads/{thread_id}/state")
     async def get_thread_state(
         thread_id: str,
-        current_user: AuthenticatedUser | None = Depends(get_optional_current_user),
+        current_user: AuthenticatedUser | None = Depends(get_optional_chat_user),
     ) -> dict[str, Any]:
         thread_meta = await ensure_thread_access(
             thread_id,
@@ -387,6 +387,7 @@ def create_app() -> FastAPI:
     @app.post("/api/chat/stream")
     async def chat_stream(
         req: ChatStreamRequest,
+        _chat_user: AuthenticatedUser | None = Depends(get_optional_chat_user),
         operator: VerifiedOperator = Depends(get_verified_operator),
     ) -> StreamingResponse:
         thread_id = (req.thread_id or "").strip() or f"thread-{uuid.uuid4().hex[:12]}"
@@ -592,6 +593,7 @@ def create_app() -> FastAPI:
     @app.post("/api/chat/resume")
     async def chat_resume(
         req: ChatResumeRequest,
+        _chat_user: AuthenticatedUser | None = Depends(get_optional_chat_user),
         operator: VerifiedOperator = Depends(get_verified_operator),
     ) -> StreamingResponse:
         # 强 IDOR 与历史会话隔离校验：

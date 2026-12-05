@@ -158,6 +158,12 @@ export function Workbench() {
     ["--inspector-width" as string]: `${inspectorWidth}px`,
   } as CSSProperties;
 
+  const recentSessions = desk.sessions
+    .filter((session) => !session.isArchived)
+    .slice()
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .slice(0, 5);
+
   return (
     <div className={cn("flex h-full min-h-0 overflow-hidden bg-canvas", resizing && "select-none")}>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
@@ -166,8 +172,13 @@ export function Workbench() {
         {!desk.hydrated || empty ? (
           <WelcomePanel
             scenarios={desk.scenarios}
+            recentSessions={recentSessions}
             disabled={Boolean(!desk.hydrated || streaming || waitingApproval)}
             onScenario={startScenario}
+            onSelectSession={(sessionId) => {
+              desk.selectSession(sessionId);
+              shell.setMobileNavOpen(false);
+            }}
           />
         ) : (
           <MessageList

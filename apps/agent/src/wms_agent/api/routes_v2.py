@@ -17,6 +17,7 @@ from wms_agent.api.auth import (
     AuthenticatedUser,
     normalize_tenants,
     require_admin_user,
+    require_chat_user,
     require_current_user,
     row_to_authenticated_user,
     try_resolve_user_without_raising,
@@ -28,12 +29,14 @@ from wms_agent.api.schemas import (
     AdminUpdateSettingsRequest,
     AdminUpdateUserRequest,
     AdminUpdateWorkspaceRequest,
+    ChatGroupCreateRequest,
+    ChatGroupUpdateRequest,
     LoginRequest,
     RegisterRequest,
     ThreadUpdateRequest,
 )
 from wms_agent.config import settings
-from wms_agent.db import db
+from wms_agent.db import db, serialize_row
 from wms_agent.graph.nodes import close_llm_http_client
 from wms_agent.rag.ingest import ingest_directory
 from wms_agent.rag.kb_safety import (
@@ -77,10 +80,23 @@ def serialize_workspace(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def serialize_chat_group(row: dict[str, Any]) -> dict[str, Any]:
+    normalized = serialize_row(row) or {}
+    return {
+        "id": int(normalized["id"]),
+        "workspace_id": int(normalized["workspace_id"]),
+        "name": str(normalized["name"]),
+        "sort_order": int(normalized.get("sort_order", 0) or 0),
+        "created_at": str(normalized.get("created_at") or ""),
+        "updated_at": str(normalized.get("updated_at") or ""),
+    }
+
+
 def serialize_thread_meta(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "thread_id": str(row["thread_id"]),
         "workspace_id": int(row["workspace_id"]),
+        "group_id": int(row["group_id"]) if row.get("group_id") is not None else None,
         "title": str(row.get("title") or "新对话"),
         "is_pinned": bool(row.get("is_pinned", False)),
         "is_archived": bool(row.get("is_archived", False)),
@@ -133,7 +149,7 @@ async def resolve_workspace_id(requested_workspace_id: int | None) -> int:
 async def fetch_thread_record(thread_id: str) -> dict[str, Any] | None:
     return await db.fetch_one(
         """
-        SELECT thread_id, user_id, owner_operator_id, workspace_id, title,
+        SELECT thread_id, user_id, owner_operator_id, workspace_id, group_id, title,
                is_pinned, is_archived, is_deleted, last_message_preview,
                created_at, updated_at
         FROM chat_threads
@@ -264,7 +280,7 @@ async def claim_or_update_user_thread(
                 WHERE chat_threads.user_id = EXCLUDED.user_id
                   AND chat_threads.is_deleted = FALSE
                   AND chat_threads.workspace_id = EXCLUDED.workspace_id
-                RETURNING thread_id, user_id, owner_operator_id, workspace_id, title,
+                RETURNING thread_id, user_id, owner_operator_id, workspace_id, group_id, title,
                           is_pinned, is_archived, is_deleted, last_message_preview,
                           created_at, updated_at
                 """,
@@ -532,6 +548,24 @@ async def auth_me(
 # ============================================================
 
 
+_MAX_GROUPS_PER_USER_WORKSPACE = 10
+
+
+def _normalize_group_name(raw_name: str | None) -> str:
+    if raw_name is None:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "INVALID_GROUP_NAME", "message": "分组名称不能为空。"},
+        )
+    cleaned = raw_name.strip()
+    if not cleaned or len(cleaned) > 20:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "INVALID_GROUP_NAME", "message": "分组名称长度需为 1~20 个字符。"},
+        )
+    return cleaned
+
+
 @router.get("/api/workspaces")
 async def get_workspaces(
     _user: AuthenticatedUser = Depends(require_current_user),
@@ -540,16 +574,191 @@ async def get_workspaces(
     return {"workspaces": workspaces}
 
 
+@router.get("/api/groups")
+async def list_chat_groups(
+    workspace_id: int | None = None,
+    user: AuthenticatedUser = Depends(require_chat_user),
+) -> dict[str, Any]:
+    target_ws_id = await resolve_workspace_id(workspace_id)
+    rows = await db.fetch_all(
+        """
+        SELECT id, workspace_id, name, sort_order, created_at, updated_at
+        FROM chat_groups
+        WHERE user_id = %s AND workspace_id = %s
+        ORDER BY sort_order ASC, id ASC
+        """,
+        (user.id, target_ws_id),
+    )
+    return {"groups": [serialize_chat_group(r) for r in rows]}
+
+
+@router.post("/api/groups")
+async def create_chat_group(
+    req: ChatGroupCreateRequest,
+    user: AuthenticatedUser = Depends(require_chat_user),
+) -> dict[str, Any]:
+    cleaned_name = _normalize_group_name(req.name)
+    target_ws_id = await resolve_workspace_id(req.workspace_id)
+
+    def _create_group_tx(conn: Connection[Any]) -> dict[str, Any]:
+        with conn.cursor() as cur:
+            # 锁住当前用户行，串行化该用户的建组计数校验，防并发超限
+            cur.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (user.id,))
+            cur.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM chat_groups
+                WHERE user_id = %s AND workspace_id = %s
+                """,
+                (user.id, target_ws_id),
+            )
+            count_row = cur.fetchone()
+            existing_count = int(count_row["cnt"]) if count_row is not None else 0
+            if existing_count >= _MAX_GROUPS_PER_USER_WORKSPACE:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "code": "GROUP_LIMIT_EXCEEDED",
+                        "message": f"每个工作区最多创建 {_MAX_GROUPS_PER_USER_WORKSPACE} 个会话分组。",
+                    },
+                )
+            try:
+                cur.execute(
+                    """
+                    INSERT INTO chat_groups (user_id, workspace_id, name)
+                    VALUES (%s, %s, %s)
+                    RETURNING id, workspace_id, name, sort_order, created_at, updated_at
+                    """,
+                    (user.id, target_ws_id, cleaned_name),
+                )
+            except UniqueViolation as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "GROUP_NAME_EXISTS", "message": f"分组名称「{cleaned_name}」已存在。"},
+                ) from exc
+            created = cur.fetchone()
+            assert created is not None
+            return dict(created)
+
+    row = await db.run_in_transaction(_create_group_tx)
+    return serialize_chat_group(row)
+
+
+@router.patch("/api/groups/{group_id}")
+async def update_chat_group(
+    group_id: int,
+    req: ChatGroupUpdateRequest,
+    user: AuthenticatedUser = Depends(require_chat_user),
+) -> dict[str, Any]:
+    fields_set = req.model_fields_set
+    set_clauses: list[str] = []
+    params: list[Any] = []
+    cleaned_name: str | None = None
+
+    if "name" in fields_set:
+        cleaned_name = _normalize_group_name(req.name)
+        set_clauses.append("name = %s")
+        params.append(cleaned_name)
+
+    if "sort_order" in fields_set:
+        if req.sort_order is None or isinstance(req.sort_order, bool):
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "INVALID_SORT_ORDER", "message": "sort_order 必须为整数。"},
+            )
+        set_clauses.append("sort_order = %s")
+        params.append(int(req.sort_order))
+
+    set_clauses.append("updated_at = NOW()")
+
+    def _update_group_tx(conn: Connection[Any]) -> dict[str, Any]:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, user_id FROM chat_groups WHERE id = %s FOR UPDATE",
+                (group_id,),
+            )
+            existing = cur.fetchone()
+            if existing is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail={"code": "GROUP_NOT_FOUND", "message": f"分组 [{group_id}] 不存在。"},
+                )
+            if int(existing["user_id"]) != user.id:
+                raise HTTPException(
+                    status_code=403,
+                    detail={"code": "GROUP_FORBIDDEN", "message": "无权修改他人会话分组。"},
+                )
+            try:
+                cur.execute(
+                    f"""
+                    UPDATE chat_groups
+                    SET {', '.join(set_clauses)}
+                    WHERE id = %s AND user_id = %s
+                    RETURNING id, workspace_id, name, sort_order, created_at, updated_at
+                    """,
+                    [*params, group_id, user.id],
+                )
+            except UniqueViolation as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "GROUP_NAME_EXISTS", "message": f"分组名称「{cleaned_name}」已存在。"},
+                ) from exc
+            updated = cur.fetchone()
+            assert updated is not None
+            return dict(updated)
+
+    row = await db.run_in_transaction(_update_group_tx)
+    return serialize_chat_group(row)
+
+
+@router.delete("/api/groups/{group_id}")
+async def delete_chat_group(
+    group_id: int,
+    user: AuthenticatedUser = Depends(require_chat_user),
+) -> dict[str, Any]:
+    def _delete_group_tx(conn: Connection[Any]) -> None:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, user_id FROM chat_groups WHERE id = %s FOR UPDATE",
+                (group_id,),
+            )
+            existing = cur.fetchone()
+            if existing is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail={"code": "GROUP_NOT_FOUND", "message": f"分组 [{group_id}] 不存在。"},
+                )
+            if int(existing["user_id"]) != user.id:
+                raise HTTPException(
+                    status_code=403,
+                    detail={"code": "GROUP_FORBIDDEN", "message": "无权删除他人会话分组。"},
+                )
+            # 先解绑关联会话的 group_id，绝不删除会话本身
+            cur.execute(
+                "UPDATE chat_threads SET group_id = NULL WHERE group_id = %s AND user_id = %s",
+                (group_id, user.id),
+            )
+            cur.execute(
+                "DELETE FROM chat_groups WHERE id = %s AND user_id = %s",
+                (group_id, user.id),
+            )
+
+    await db.run_in_transaction(_delete_group_tx)
+    return {"deleted": True, "id": group_id}
+
+
 @router.patch("/api/threads/{thread_id}")
 async def update_thread_meta(
     thread_id: str,
     req: ThreadUpdateRequest,
-    user: AuthenticatedUser = Depends(require_current_user),
+    user: AuthenticatedUser = Depends(require_chat_user),
 ) -> dict[str, Any]:
     """仅更新请求显式传入的字段，单事务 WHERE 限定 user_id 且未软删，彻底消除并发覆盖与 500。"""
     fields_set = req.model_fields_set
     set_clauses: list[str] = []
     params: list[Any] = []
+    target_group_id: int | None = None
+    has_group_id_update = "group_id" in fields_set
 
     if "title" in fields_set and req.title is not None:
         cleaned_title = req.title.strip()[:120]
@@ -569,16 +778,62 @@ async def update_thread_meta(
         set_clauses.append("is_archived = %s")
         params.append(bool(req.is_archived))
 
+    if has_group_id_update:
+        if req.group_id is None:
+            set_clauses.append("group_id = NULL")
+        else:
+            if isinstance(req.group_id, bool) or req.group_id <= 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail={"code": "INVALID_GROUP_ID", "message": "分组 ID 必须为正整数。"},
+                )
+            target_group_id = int(req.group_id)
+            set_clauses.append("group_id = %s")
+            params.append(target_group_id)
+
     set_clauses.append("updated_at = NOW()")
 
     def _update_tx(conn: Connection[Any]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         with conn.cursor() as cur:
+            if target_group_id is not None:
+                cur.execute(
+                    "SELECT thread_id, user_id, workspace_id, is_deleted FROM chat_threads WHERE thread_id = %s FOR UPDATE",
+                    (thread_id,),
+                )
+                thread_row = cur.fetchone()
+                if thread_row is None:
+                    return None, None
+                owner_uid = thread_row.get("user_id")
+                if owner_uid is None or int(owner_uid) != user.id:
+                    return None, dict(thread_row)
+                if bool(thread_row.get("is_deleted")):
+                    return None, dict(thread_row)
+
+                cur.execute(
+                    "SELECT id, user_id, workspace_id FROM chat_groups WHERE id = %s LIMIT 1",
+                    (target_group_id,),
+                )
+                group_row = cur.fetchone()
+                if group_row is None:
+                    raise HTTPException(
+                        status_code=404,
+                        detail={"code": "GROUP_NOT_FOUND", "message": f"分组 [{target_group_id}] 不存在。"},
+                    )
+                if (
+                    int(group_row["user_id"]) != user.id
+                    or int(group_row["workspace_id"]) != int(thread_row["workspace_id"])
+                ):
+                    raise HTTPException(
+                        status_code=403,
+                        detail={"code": "GROUP_FORBIDDEN", "message": "无权将他人或跨工作区分组绑定到该会话。"},
+                    )
+
             cur.execute(
                 f"""
                 UPDATE chat_threads
                 SET {', '.join(set_clauses)}
                 WHERE thread_id = %s AND user_id = %s AND is_deleted = FALSE
-                RETURNING thread_id, user_id, owner_operator_id, workspace_id, title,
+                RETURNING thread_id, user_id, owner_operator_id, workspace_id, group_id, title,
                           is_pinned, is_archived, is_deleted, last_message_preview,
                           created_at, updated_at
                 """,
@@ -619,7 +874,7 @@ async def update_thread_meta(
 @router.delete("/api/threads/{thread_id}")
 async def delete_thread_meta(
     thread_id: str,
-    user: AuthenticatedUser = Depends(require_current_user),
+    user: AuthenticatedUser = Depends(require_chat_user),
 ) -> dict[str, Any]:
     def _delete_tx(conn: Connection[Any]) -> tuple[bool, dict[str, Any] | None]:
         with conn.cursor() as cur:

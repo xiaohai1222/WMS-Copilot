@@ -2,6 +2,7 @@
 
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { ArrowUp } from "lucide-react";
+import { CONTENT_MAX_WIDTH } from "@/lib/constants";
 
 const FILLS = [
   ["订单", "排查订单 "],
@@ -40,7 +41,8 @@ export function Composer({
     <div className="shrink-0 bg-canvas px-6 pt-3 pb-[max(14px,env(safe-area-inset-bottom))]">
       <form
         onSubmit={submit}
-        className="mx-auto w-full max-w-[720px] rounded-2xl border border-line-strong bg-canvas px-4 pt-3 pb-2 shadow-[var(--shadow-float)] transition-colors focus-within:border-accent"
+        className="mx-auto w-full rounded-2xl border border-line-strong bg-canvas px-4 pt-3 pb-2 shadow-[var(--shadow-float)] transition-colors focus-within:border-accent"
+        style={{ maxWidth: CONTENT_MAX_WIDTH }}
       >
         <textarea
           ref={field}

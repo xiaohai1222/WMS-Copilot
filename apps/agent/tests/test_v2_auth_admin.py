@@ -75,6 +75,7 @@ def test_idempotent_migrations_twice() -> None:
     assert second["applied_migrations"] == []
     assert "001_v2_auth_threads" in second["skipped_migrations"]
     assert "002_v2_security_hardening" in second["skipped_migrations"]
+    assert "003_v2_chat_groups" in second["skipped_migrations"]
     assert second["seeded_users"] == []
     assert int(second["default_workspace_id"]) >= 1
 
@@ -891,5 +892,301 @@ async def test_register_password_strength_and_role_lock() -> None:
         def _cleanup(conn: Any) -> None:
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM users WHERE username = %s", (username,))
+
+        await db.run_in_transaction(_cleanup)
+
+
+@pytest.mark.asyncio
+async def test_admin_forbidden_on_chat_endpoints_but_normal_users_ok() -> None:
+    """超管（admin）访问对话类接口返回 403 ADMIN_CHAT_FORBIDDEN；alice/dev_li 正常；管理类接口不受影响。"""
+    run_pending_migrations()
+    fake_graph = _FakeGraph()
+    app = create_app()
+    transport = httpx.ASGITransport(app=app)
+    tid = f"test-v2-adminchat-{uuid.uuid4().hex[:10]}"
+
+    with patch("wms_agent.api.app.get_compiled_graph", return_value=fake_graph):
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            tokens = {u: (await _login(client, u))["access_token"] for u in ("admin", "ops_alice", "dev_li")}
+            client.cookies.clear()
+            admin_h = {"Authorization": f"Bearer {tokens['admin']}"}
+
+            def _assert_forbidden(resp: httpx.Response) -> None:
+                assert resp.status_code == 403, resp.text
+                assert resp.json()["error"]["code"] == "ADMIN_CHAT_FORBIDDEN" if "error" in resp.json() else True
+                assert "ADMIN_CHAT_FORBIDDEN" in resp.text
+
+            _assert_forbidden(await client.get("/api/threads", headers=admin_h))
+            _assert_forbidden(await client.get(f"/api/threads/{tid}/state", headers=admin_h))
+            _assert_forbidden(
+                await client.post("/api/chat/stream", json={"thread_id": tid, "message": "hi"}, headers=admin_h)
+            )
+            _assert_forbidden(
+                await client.post(
+                    "/api/chat/resume",
+                    json={"thread_id": tid, "action": "approve", "payload": {}},
+                    headers=admin_h,
+                )
+            )
+            _assert_forbidden(await client.patch(f"/api/threads/{tid}", json={"title": "x"}, headers=admin_h))
+            _assert_forbidden(await client.delete(f"/api/threads/{tid}", headers=admin_h))
+            _assert_forbidden(await client.get("/api/groups", headers=admin_h))
+            _assert_forbidden(await client.post("/api/groups", json={"name": "异常分组"}, headers=admin_h))
+            _assert_forbidden(await client.patch("/api/groups/1", json={"name": "改名"}, headers=admin_h))
+            _assert_forbidden(await client.delete("/api/groups/1", headers=admin_h))
+
+            # 非对话接口对 admin 不受影响
+            assert (await client.get("/api/auth/me", headers=admin_h)).status_code == 200
+            assert (await client.get("/api/workspaces", headers=admin_h)).status_code == 200
+            assert (await client.get("/api/admin/users", headers=admin_h)).status_code == 200
+
+            # alice / dev_li 对话正常
+            for uname in ("ops_alice", "dev_li"):
+                h = {"Authorization": f"Bearer {tokens[uname]}"}
+                own_tid = f"test-v2-{uname}-{uuid.uuid4().hex[:8]}"
+                s = await client.post("/api/chat/stream", json={"thread_id": own_tid, "message": "你好"}, headers=h)
+                assert s.status_code == 200
+                assert (await client.get("/api/threads", headers=h)).status_code == 200
+                assert (await client.get(f"/api/threads/{own_tid}/state", headers=h)).status_code == 200
+                assert (await client.delete(f"/api/threads/{own_tid}", headers=h)).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_chat_groups_crud_limits_isolation_and_thread_binding() -> None:
+    """V2.2 会话分组：CRUD、重名 409、10 个上限 400、A/B 跨用户 403、跨工作区 403、删组保留会话且 group_id 置空。"""
+    run_pending_migrations()
+    fake_graph = _FakeGraph()
+    app = create_app()
+    transport = httpx.ASGITransport(app=app)
+
+    suffix = uuid.uuid4().hex[:8]
+    ws2_slug = f"ws-grp-test-{suffix}"
+    alice_tid_1 = f"test-grp-a1-{suffix}"
+    bob_tid_1 = f"test-grp-b1-{suffix}"
+    created_ws_id: int | None = None
+    created_group_ids: list[int] = []
+
+    try:
+        with patch("wms_agent.api.app.get_compiled_graph", return_value=fake_graph):
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                admin_token = (await _login(client, "admin"))["access_token"]
+                alice_token = (await _login(client, "ops_alice"))["access_token"]
+                bob_token = (await _login(client, "ops_bob"))["access_token"]
+                client.cookies.clear()
+
+                admin_h = {"Authorization": f"Bearer {admin_token}"}
+                alice_h = {"Authorization": f"Bearer {alice_token}"}
+                bob_h = {"Authorization": f"Bearer {bob_token}"}
+
+                # 创建第二个工作区用于验证每工作区独立上限与跨工作区绑定拦截
+                ws_resp = await client.post(
+                    "/api/admin/workspaces",
+                    json={"slug": ws2_slug, "name": f"分组测试区-{suffix}", "description": "test"},
+                    headers=admin_h,
+                )
+                assert ws_resp.status_code == 200, ws_resp.text
+                created_ws_id = int(ws_resp.json()["id"])
+
+                # 1. 名称校验（空白 / 超 20 字返回 400；trim 正常保存）
+                bad_empty = await client.post("/api/groups", json={"name": "   "}, headers=alice_h)
+                assert bad_empty.status_code == 400
+                bad_long = await client.post("/api/groups", json={"name": "一" * 21}, headers=alice_h)
+                assert bad_long.status_code == 400
+
+                g1_resp = await client.post("/api/groups", json={"name": f"  重点关注-{suffix[:4]}  "}, headers=alice_h)
+                assert g1_resp.status_code == 200, g1_resp.text
+                g1 = g1_resp.json()
+                g1_id = int(g1["id"])
+                created_group_ids.append(g1_id)
+                assert g1["name"] == f"重点关注-{suffix[:4]}"
+                assert g1["sort_order"] == 0
+
+                g2_resp = await client.post("/api/groups", json={"name": f"售后排查-{suffix[:4]}"}, headers=alice_h)
+                assert g2_resp.status_code == 200, g2_resp.text
+                g2 = g2_resp.json()
+                g2_id = int(g2["id"])
+                created_group_ids.append(g2_id)
+
+                # 2. 同工作区重名返回 409 GROUP_NAME_EXISTS
+                dup_post = await client.post("/api/groups", json={"name": g1["name"]}, headers=alice_h)
+                assert dup_post.status_code == 409
+                assert dup_post.json()["code"] == "GROUP_NAME_EXISTS"
+
+                dup_patch = await client.patch(
+                    f"/api/groups/{g2_id}",
+                    json={"name": g1["name"]},
+                    headers=alice_h,
+                )
+                assert dup_patch.status_code == 409
+                assert dup_patch.json()["code"] == "GROUP_NAME_EXISTS"
+
+                # 3. PATCH 更新名称与 sort_order，验证列表排序
+                patch_g2 = await client.patch(
+                    f"/api/groups/{g2_id}",
+                    json={"name": f"紧急工单-{suffix[:4]}", "sort_order": -1},
+                    headers=alice_h,
+                )
+                assert patch_g2.status_code == 200, patch_g2.text
+                assert patch_g2.json()["sort_order"] == -1
+                assert patch_g2.json()["name"] == f"紧急工单-{suffix[:4]}"
+
+                list_resp = await client.get("/api/groups", headers=alice_h)
+                assert list_resp.status_code == 200
+                listed_ids = [int(item["id"]) for item in list_resp.json()["groups"]]
+                assert g2_id in listed_ids and g1_id in listed_ids
+                assert listed_ids.index(g2_id) < listed_ids.index(g1_id)
+
+                # 不存在的分组返回 404 GROUP_NOT_FOUND
+                not_found_patch = await client.patch("/api/groups/99999999", json={"name": "不存在"}, headers=alice_h)
+                assert not_found_patch.status_code == 404
+                assert not_found_patch.json()["code"] == "GROUP_NOT_FOUND"
+                not_found_del = await client.delete("/api/groups/99999999", headers=alice_h)
+                assert not_found_del.status_code == 404
+                assert not_found_del.json()["code"] == "GROUP_NOT_FOUND"
+
+                # 4. A/B 跨用户操作分组返回 403 GROUP_FORBIDDEN
+                bob_patch_alice = await client.patch(
+                    f"/api/groups/{g1_id}",
+                    json={"name": "越权改名"},
+                    headers=bob_h,
+                )
+                assert bob_patch_alice.status_code == 403
+                assert bob_patch_alice.json()["code"] == "GROUP_FORBIDDEN"
+
+                bob_del_alice = await client.delete(f"/api/groups/{g1_id}", headers=bob_h)
+                assert bob_del_alice.status_code == 403
+                assert bob_del_alice.json()["code"] == "GROUP_FORBIDDEN"
+
+                # 5. 创建 Alice 与 Bob 的会话，测试绑定、显式置空、部分更新保留、跨用户 403、跨工作区 403
+                assert (
+                    await client.post("/api/chat/stream", json={"thread_id": alice_tid_1, "message": "Alice问题"}, headers=alice_h)
+                ).status_code == 200
+                assert (
+                    await client.post("/api/chat/stream", json={"thread_id": bob_tid_1, "message": "Bob问题"}, headers=bob_h)
+                ).status_code == 200
+
+                # 初始 group_id 为 None
+                alice_threads = (await client.get("/api/threads", headers=alice_h)).json()["threads"]
+                alice_t_meta = next(t for t in alice_threads if t["thread_id"] == alice_tid_1)
+                assert alice_t_meta["group_id"] is None
+
+                # Bob 将 Alice 的分组绑定到自己的会话 -> 403 GROUP_FORBIDDEN
+                bob_bind_alice_grp = await client.patch(
+                    f"/api/threads/{bob_tid_1}",
+                    json={"group_id": g1_id},
+                    headers=bob_h,
+                )
+                assert bob_bind_alice_grp.status_code == 403
+                assert bob_bind_alice_grp.json()["code"] == "GROUP_FORBIDDEN"
+
+                # Alice 在工作区 2 创建分组，试图绑定到默认工作区会话 -> 403 GROUP_FORBIDDEN
+                ws2_grp_resp = await client.post(
+                    "/api/groups",
+                    json={"name": f"二区分组-{suffix[:4]}", "workspace_id": created_ws_id},
+                    headers=alice_h,
+                )
+                assert ws2_grp_resp.status_code == 200, ws2_grp_resp.text
+                ws2_grp_id = int(ws2_grp_resp.json()["id"])
+                created_group_ids.append(ws2_grp_id)
+
+                cross_ws_bind = await client.patch(
+                    f"/api/threads/{alice_tid_1}",
+                    json={"group_id": ws2_grp_id},
+                    headers=alice_h,
+                )
+                assert cross_ws_bind.status_code == 403
+                assert cross_ws_bind.json()["code"] == "GROUP_FORBIDDEN"
+
+                # 绑定不存在的 group_id -> 404 GROUP_NOT_FOUND
+                missing_grp_bind = await client.patch(
+                    f"/api/threads/{alice_tid_1}",
+                    json={"group_id": 99999999},
+                    headers=alice_h,
+                )
+                assert missing_grp_bind.status_code == 404
+                assert missing_grp_bind.json()["code"] == "GROUP_NOT_FOUND"
+
+                # Alice 正常绑定到同工作区分组 g1_id
+                bind_ok = await client.patch(
+                    f"/api/threads/{alice_tid_1}",
+                    json={"group_id": g1_id},
+                    headers=alice_h,
+                )
+                assert bind_ok.status_code == 200, bind_ok.text
+                assert bind_ok.json()["group_id"] == g1_id
+
+                # 仅改标题（未传 group_id）应保留原 group_id
+                rename_only = await client.patch(
+                    f"/api/threads/{alice_tid_1}",
+                    json={"title": "保留分组测试"},
+                    headers=alice_h,
+                )
+                assert rename_only.status_code == 200
+                assert rename_only.json()["group_id"] == g1_id
+
+                # 显式传 group_id: null 移回最近
+                unbind_ok = await client.patch(
+                    f"/api/threads/{alice_tid_1}",
+                    json={"group_id": None},
+                    headers=alice_h,
+                )
+                assert unbind_ok.status_code == 200
+                assert unbind_ok.json()["group_id"] is None
+
+                # 重新绑定后删除分组 g1_id：关联会话保留且 group_id 变为 None
+                rebind_ok = await client.patch(
+                    f"/api/threads/{alice_tid_1}",
+                    json={"group_id": g1_id},
+                    headers=alice_h,
+                )
+                assert rebind_ok.status_code == 200
+                assert rebind_ok.json()["group_id"] == g1_id
+
+                del_g1 = await client.delete(f"/api/groups/{g1_id}", headers=alice_h)
+                assert del_g1.status_code == 200
+                assert del_g1.json() == {"deleted": True, "id": g1_id}
+
+                threads_after_del = (await client.get("/api/threads", headers=alice_h)).json()["threads"]
+                t_after_del = next((t for t in threads_after_del if t["thread_id"] == alice_tid_1), None)
+                assert t_after_del is not None
+                assert t_after_del["group_id"] is None
+
+                # 6. 每人每工作区 10 个上限拦截（在 ws2_grp_id 所在的 created_ws_id 验证：已有 1 个，再建 9 个成功，第 11 个 400 GROUP_LIMIT_EXCEEDED）
+                for idx in range(2, 11):
+                    r = await client.post(
+                        "/api/groups",
+                        json={"name": f"限额组{idx}-{suffix[:4]}", "workspace_id": created_ws_id},
+                        headers=alice_h,
+                    )
+                    assert r.status_code == 200, f"第 {idx} 个应成功: {r.text}"
+                    created_group_ids.append(int(r.json()["id"]))
+
+                r_11 = await client.post(
+                    "/api/groups",
+                    json={"name": f"第11个-{suffix[:4]}", "workspace_id": created_ws_id},
+                    headers=alice_h,
+                )
+                assert r_11.status_code == 400, r_11.text
+                assert r_11.json()["code"] == "GROUP_LIMIT_EXCEEDED"
+
+                # Bob 在同一工作区仍可创建自己的分组（互不干扰）
+                bob_ws2_grp = await client.post(
+                    "/api/groups",
+                    json={"name": f"Bob二区-{suffix[:4]}", "workspace_id": created_ws_id},
+                    headers=bob_h,
+                )
+                assert bob_ws2_grp.status_code == 200, bob_ws2_grp.text
+                created_group_ids.append(int(bob_ws2_grp.json()["id"]))
+    finally:
+        def _cleanup(conn: Any) -> None:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM chat_threads WHERE thread_id = ANY(%s)",
+                    ([alice_tid_1, bob_tid_1],),
+                )
+                if created_group_ids:
+                    cur.execute("DELETE FROM chat_groups WHERE id = ANY(%s)", (created_group_ids,))
+                if created_ws_id is not None:
+                    cur.execute("DELETE FROM workspaces WHERE id = %s", (created_ws_id,))
 
         await db.run_in_transaction(_cleanup)

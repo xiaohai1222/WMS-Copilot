@@ -19,6 +19,12 @@
       --amber: #f59e0b;
       --red: #ef4444;
       --gray: #64748b;
+      --quota-green: #3d8f5a;
+      --quota-yellow: #b8860b;
+      --quota-red: #b54a4a;
+      --quota-green-bg: rgba(61, 143, 90, 0.18);
+      --quota-yellow-bg: rgba(184, 134, 11, 0.18);
+      --quota-red-bg: rgba(181, 74, 74, 0.18);
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -307,6 +313,54 @@
     .chip input { accent-color: var(--primary); cursor: pointer; }
     .card-actions { display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; }
 
+    /* 额度水位控制列（A4） */
+    .quota-row {
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+      padding-top: 9px;
+      display: grid;
+      grid-template-columns: 1.4fr 1.1fr 0.7fr;
+      gap: 10px;
+      align-items: start;
+    }
+    @media (max-width: 420px) {
+      .quota-row { grid-template-columns: 1fr; }
+    }
+    .quota-col { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+    .quota-col-label { font-size: 11.5px; color: var(--muted); }
+    .quota-level-group {
+      display: inline-flex; align-items: stretch;
+      border: 1px solid var(--border); border-radius: 6px; overflow: hidden;
+    }
+    .quota-level-btn {
+      background: transparent; color: var(--muted); border: none; border-radius: 0;
+      padding: 4px 8px; font-size: 11.5px; font-weight: 600;
+      border-right: 1px solid var(--border); cursor: pointer;
+    }
+    .quota-level-btn:last-child { border-right: none; }
+    .quota-level-btn:hover { background: rgba(255, 255, 255, 0.04); }
+    .quota-level-btn.is-active.level-green {
+      background: var(--quota-green-bg); color: #9dcca9; border-color: var(--quota-green);
+    }
+    .quota-level-btn.is-active.level-yellow {
+      background: var(--quota-yellow-bg); color: #e0c56a;
+    }
+    .quota-level-btn.is-active.level-red {
+      background: var(--quota-red-bg); color: #e0a0a0;
+    }
+    .quota-level-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .cooldown-cell {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+      font-family: Consolas, Monaco, monospace; font-size: 12.5px; min-height: 24px;
+    }
+    .cooldown-cell.is-idle { color: var(--muted); font-family: inherit; }
+    .cooldown-clear {
+      background: none; border: none; color: var(--primary); padding: 0;
+      font-size: 12px; font-weight: 600; cursor: pointer; border-radius: 0;
+    }
+    .cooldown-clear:hover { background: none; text-decoration: underline; color: #93c5fd; }
+    .today-count { font-family: Consolas, Monaco, monospace; font-size: 13px; font-weight: 600; }
+    .quota-err { font-size: 11.5px; color: #fca5a5; grid-column: 1 / -1; }
+
     .role-table { display: flex; flex-direction: column; gap: 10px; }
     .role-row {
       background: var(--panel-2);
@@ -573,6 +627,15 @@
     let POLL_TIMER = null;
     const OPEN_RUN_LOGS = new Map(); // runKey -> { logName, content, loading }
 
+    // 额度水位：本地倒计时 + 5 秒校准
+    let QUOTA = { agents: {} };
+    let QUOTA_ERRORS = {};
+    let QUOTA_BUSY = {};
+    let QUOTA_TICK_TIMER = null;
+    let QUOTA_POLL_TIMER = null;
+    const QUOTA_LEVELS = ["green", "yellow", "red"];
+    const QUOTA_LEVEL_LABEL = { green: "绿", yellow: "黄", red: "红" };
+
     const SAMPLE_DAG_PLAN = {
       name: "WMS-Copilot 4任务并发与文件冲突自动串行演示",
       tasks: [
@@ -658,6 +721,238 @@
       const maxConc = Number(info.max_concurrency ?? info.default_max_concurrency ?? 2);
       const isBusy = active > 0;
       return `<span class="slot-badge ${isBusy ? "busy" : ""}">${isBusy ? '<span class="pulse-dot"></span>' : ""}并发槽位: ${active} / ${maxConc}</span>`;
+    }
+
+    function normalizeQuotaEntry(raw) {
+      const src = raw && typeof raw === "object" ? raw : {};
+      let level = String(src.level || "green").toLowerCase();
+      if (!QUOTA_LEVELS.includes(level)) level = "green";
+      const cooldownUntil = Number(src.cooldown_until ?? 0) || 0;
+      let remaining = Number(src.cooldown_remaining_seconds);
+      if (!Number.isFinite(remaining)) {
+        remaining = cooldownUntil > 0 ? Math.max(0, Math.ceil(cooldownUntil - Date.now() / 1000)) : 0;
+      }
+      remaining = Math.max(0, Math.floor(remaining));
+      const today = Number(src.today_dispatch_count ?? 0);
+      return {
+        level,
+        cooldown_until: cooldownUntil,
+        cooldown_remaining_seconds: remaining,
+        today_dispatch_count: Number.isFinite(today) ? Math.max(0, Math.floor(today)) : 0,
+      };
+    }
+
+    function applyQuotaPayload(data, preferKeepOnMissing) {
+      if (!data || typeof data !== "object") return;
+      const incoming = data.agents && typeof data.agents === "object" ? data.agents : {};
+      const next = preferKeepOnMissing ? { ...QUOTA.agents } : {};
+      Object.entries(incoming).forEach(([id, entry]) => {
+        next[id] = normalizeQuotaEntry(entry);
+      });
+      QUOTA = { agents: next };
+    }
+
+    function formatCooldownMmSs(totalSeconds) {
+      const sec = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+      const mm = String(Math.floor(sec / 60)).padStart(2, "0");
+      const ss = String(sec % 60).padStart(2, "0");
+      return `${mm}:${ss}`;
+    }
+
+    function quotaForAgent(agentId) {
+      return QUOTA.agents[agentId] || {
+        level: "green",
+        cooldown_until: 0,
+        cooldown_remaining_seconds: 0,
+        today_dispatch_count: 0,
+      };
+    }
+
+    function quotaRowHtml(agentId) {
+      const q = quotaForAgent(agentId);
+      const busy = !!QUOTA_BUSY[agentId];
+      const err = QUOTA_ERRORS[agentId] || "";
+      const remaining = Number(q.cooldown_remaining_seconds || 0);
+      const inCooldown = remaining > 0;
+
+      const levelBtns = QUOTA_LEVELS.map(lv => {
+        const active = q.level === lv ? "is-active" : "";
+        return `<button type="button" class="quota-level-btn level-${lv} ${active}"
+          ${busy ? "disabled" : ""}
+          onclick="event.stopPropagation(); setQuotaLevel('${escapeHtml(agentId)}', '${lv}')">${QUOTA_LEVEL_LABEL[lv]}</button>`;
+      }).join("");
+
+      const cooldownInner = inCooldown
+        ? `<span>${formatCooldownMmSs(remaining)}</span>
+           <button type="button" class="cooldown-clear" ${busy ? "disabled" : ""}
+             onclick="event.stopPropagation(); clearAgentCooldown('${escapeHtml(agentId)}')">解除</button>`
+        : `-`;
+
+      return `
+        <div class="quota-row" data-quota-agent="${escapeHtml(agentId)}">
+          <div class="quota-col">
+            <div class="quota-col-label">额度水位</div>
+            <div class="quota-level-group">${levelBtns}</div>
+          </div>
+          <div class="quota-col">
+            <div class="quota-col-label">冷却</div>
+            <div class="cooldown-cell ${inCooldown ? "" : "is-idle"}" data-cooldown-cell="${escapeHtml(agentId)}">
+              ${cooldownInner}
+            </div>
+          </div>
+          <div class="quota-col">
+            <div class="quota-col-label">今日派单</div>
+            <div class="today-count" data-today-count="${escapeHtml(agentId)}">${escapeHtml(q.today_dispatch_count)}</div>
+          </div>
+          ${err ? `<div class="quota-err">${escapeHtml(err)}</div>` : ""}
+        </div>
+      `;
+    }
+
+    function updateQuotaRowDom(agentId) {
+      const safeId = (typeof CSS !== "undefined" && CSS.escape) ? CSS.escape(agentId) : String(agentId).replace(/"/g, '\\"');
+      const row = document.querySelector(`[data-quota-agent="${safeId}"]`);
+      if (!row) return;
+      const wrap = document.createElement("div");
+      wrap.innerHTML = quotaRowHtml(agentId).trim();
+      const next = wrap.firstElementChild;
+      if (next) row.replaceWith(next);
+    }
+
+    function refreshAllQuotaRows() {
+      Object.keys(QUOTA.agents || {}).forEach(updateQuotaRowDom);
+      if (STATE && STATE.probe && STATE.probe.agents) {
+        Object.keys(STATE.probe.agents).forEach(id => {
+          if (!(id in (QUOTA.agents || {}))) updateQuotaRowDom(id);
+        });
+      }
+    }
+
+    function tickLocalCooldown() {
+      let changed = false;
+      Object.entries(QUOTA.agents || {}).forEach(([id, entry]) => {
+        const prev = Number(entry.cooldown_remaining_seconds || 0);
+        if (prev <= 0) return;
+        entry.cooldown_remaining_seconds = Math.max(0, prev - 1);
+        if (entry.cooldown_remaining_seconds === 0) entry.cooldown_until = 0;
+        changed = true;
+        const safeId = (typeof CSS !== "undefined" && CSS.escape) ? CSS.escape(id) : String(id).replace(/"/g, '\\"');
+        const cell = document.querySelector(`[data-cooldown-cell="${safeId}"]`);
+        if (!cell) return;
+        if (entry.cooldown_remaining_seconds > 0) {
+          const clearDisabled = QUOTA_BUSY[id] ? "disabled" : "";
+          cell.className = "cooldown-cell";
+          cell.innerHTML = `<span>${formatCooldownMmSs(entry.cooldown_remaining_seconds)}</span>
+            <button type="button" class="cooldown-clear" ${clearDisabled}
+              onclick="event.stopPropagation(); clearAgentCooldown('${escapeHtml(id)}')">解除</button>`;
+        } else {
+          cell.className = "cooldown-cell is-idle";
+          cell.textContent = "-";
+        }
+      });
+      return changed;
+    }
+
+    function ensureQuotaTimers() {
+      if (!QUOTA_TICK_TIMER) {
+        QUOTA_TICK_TIMER = setInterval(() => { tickLocalCooldown(); }, 1000);
+      }
+      if (!QUOTA_POLL_TIMER) {
+        QUOTA_POLL_TIMER = setInterval(() => { fetchQuota({ silent: true }); }, 5000);
+      }
+    }
+
+    async function fetchQuota(opts) {
+      const silent = !!(opts && opts.silent);
+      try {
+        const res = await fetch("/api/quota");
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        applyQuotaPayload(data, false);
+        QUOTA_ERRORS = {};
+        refreshAllQuotaRows();
+        ensureQuotaTimers();
+        return true;
+      } catch (err) {
+        if (!silent) {
+          // 接口不可用时保持界面原状，不抛错、不打断主流程
+          console.warn("[quota] 拉取失败，保持原状:", err && err.message ? err.message : err);
+        }
+        ensureQuotaTimers();
+        return false;
+      }
+    }
+
+    async function setQuotaLevel(agentId, level) {
+      if (!QUOTA_LEVELS.includes(level)) return;
+      const prev = { ...quotaForAgent(agentId) };
+      QUOTA_BUSY[agentId] = true;
+      QUOTA_ERRORS[agentId] = "";
+      // 乐观高亮，失败回滚
+      QUOTA.agents[agentId] = { ...prev, level };
+      updateQuotaRowDom(agentId);
+      let ok = false;
+      try {
+        const res = await fetch("/api/quota/level", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ agent: agentId, level }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        applyQuotaPayload(data, true);
+        QUOTA_ERRORS[agentId] = "";
+        ok = true;
+      } catch (err) {
+        QUOTA.agents[agentId] = prev;
+        QUOTA_ERRORS[agentId] = "水位切换失败";
+      } finally {
+        QUOTA_BUSY[agentId] = false;
+        updateQuotaRowDom(agentId);
+      }
+      // 成功后刷新智能路由区块；失败不刷新，避免冲掉错误提示
+      if (ok) {
+        try {
+          await loadState(document.getElementById("hostSelect")?.value);
+        } catch (_) { /* 路由刷新失败不影响已生效的水位切换 */ }
+      }
+    }
+
+    async function clearAgentCooldown(agentId) {
+      const prev = { ...quotaForAgent(agentId) };
+      QUOTA_BUSY[agentId] = true;
+      QUOTA_ERRORS[agentId] = "";
+      QUOTA.agents[agentId] = {
+        ...prev,
+        cooldown_until: 0,
+        cooldown_remaining_seconds: 0,
+      };
+      updateQuotaRowDom(agentId);
+      let ok = false;
+      try {
+        const res = await fetch("/api/quota/clear-cooldown", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ agent: agentId }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        applyQuotaPayload(data, true);
+        QUOTA_ERRORS[agentId] = "";
+        ok = true;
+      } catch (err) {
+        QUOTA.agents[agentId] = prev;
+        QUOTA_ERRORS[agentId] = "解除冷却失败";
+      } finally {
+        QUOTA_BUSY[agentId] = false;
+        updateQuotaRowDom(agentId);
+      }
+      // 成功后刷新智能路由区块；失败不刷新，避免冲掉错误提示
+      if (ok) {
+        try {
+          await loadState(document.getElementById("hostSelect")?.value);
+        } catch (_) { /* 路由刷新失败不影响已生效的解除冷却 */ }
+      }
     }
 
     function runStatusBadge(status) {
@@ -929,6 +1224,7 @@
               <span data-slot-agent="${escapeHtml(id)}">${slotBadgeHtml(info)}</span>
               <span class="section-sub">默认上限: ${defConc}</span>
             </div>
+            ${quotaRowHtml(id)}
             <div class="reason">${escapeHtml(info.reason)}</div>
             <div class="conc-box">
               <span class="cap-label">最大并发数 (1~8)：</span>
@@ -982,6 +1278,7 @@
       // 3. 实时并发任务泳道 + 轮询同步
       renderActiveRuns(state);
       syncPolling(state);
+      ensureQuotaTimers();
 
       // 4. 派单下拉框
       const dRole = document.getElementById("dispatchRole");
@@ -1152,6 +1449,7 @@
       const q = hostParam ? `?host=${encodeURIComponent(hostParam)}` : "";
       const data = await apiGet(`/api/state${q}`);
       if (data.ok) renderAll(data);
+      await fetchQuota({ silent: true });
     }
 
     async function saveAgentConcurrency(agentId, saveScope) {

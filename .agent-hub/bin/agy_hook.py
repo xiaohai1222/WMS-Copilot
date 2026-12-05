@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -28,10 +29,17 @@ WRITE_TOOL_NAMES = {
     "write_to_file",
     "create_file",
 }
+LOCAL_OVERRIDE_FILE = hub.REPO_ROOT / ".agent-hub" / "local.override.json"
+DEFAULT_QUOTA_TOOLS = ("antigravity", "cursor", "codex", "claude")
+VALID_QUOTA_LEVELS = {"green", "yellow", "red"}
+MODEL_TIER_RULE = (
+    "子 Agent 复杂度→模型分档铁律: "
+    "low→Model=flash_lite/flash；medium→flash（或按角色路由）；high→inherit/pro。"
+)
 CONFIG_FILES = (
     hub.REPO_ROOT / ".agent-hub" / "registry.json",
     hub.REPO_ROOT / ".agent-hub" / "routing.json",
-    hub.REPO_ROOT / ".agent-hub" / "local.override.json",
+    LOCAL_OVERRIDE_FILE,
 )
 
 
@@ -91,6 +99,58 @@ def _format_assignment_summary(plan: dict[str, Any]) -> str:
     return ", ".join(parts)
 
 
+def _read_local_override() -> dict[str, Any]:
+    """Read local.override.json safely; return empty dict on missing or invalid file."""
+    try:
+        if not LOCAL_OVERRIDE_FILE.exists():
+            return {}
+        data = json.loads(LOCAL_OVERRIDE_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _format_quota_summary(now: float | None = None) -> str:
+    """Format compact quota level and cooldown summary from local.override.json."""
+    current_ts = time.time() if now is None else float(now)
+    override = _read_local_override()
+
+    raw_levels = override.get("quota_levels")
+    levels = raw_levels if isinstance(raw_levels, dict) else {}
+
+    raw_cooldowns = override.get("cooldowns")
+    cooldowns = raw_cooldowns if isinstance(raw_cooldowns, dict) else {}
+
+    tools: list[str] = list(DEFAULT_QUOTA_TOOLS)
+    for mapping in (levels, cooldowns):
+        for key in mapping:
+            if isinstance(key, str) and key and key not in tools:
+                tools.append(key)
+
+    parts: list[str] = []
+    for tool in tools:
+        raw_level = levels.get(tool)
+        level = (
+            raw_level.strip().lower()
+            if isinstance(raw_level, str) and raw_level.strip().lower() in VALID_QUOTA_LEVELS
+            else "green"
+        )
+        cd_val = cooldowns.get(tool)
+        cd_suffix = ""
+        if not isinstance(cd_val, bool):
+            try:
+                cd_epoch = float(cd_val)
+            except (TypeError, ValueError):
+                cd_epoch = 0.0
+            if math.isfinite(cd_epoch) and cd_epoch > current_ts:
+                rem = max(1, int(cd_epoch - current_ts))
+                rem_text = f"{(rem + 59) // 60}m" if rem >= 60 else f"{rem}s"
+                cd_suffix = f"(冷却中,剩{rem_text})"
+        parts.append(f"{tool}={level}{cd_suffix}")
+
+    return f"各工具当前水位: {', '.join(parts)}"
+
+
 def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
     """Handle SessionStart: refresh routing plan and inject orchestration context."""
     plan = get_cached_plan(host="antigravity", force_refresh=True)
@@ -119,6 +179,8 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
     lines.append(
         "产品与视觉铁律: 前端 UI 与业务回复严守「去 AI 味」红线（克制企业级 B 端质感，禁用紫蓝渐变/Emoji 堆砌/AI 套话），派单给 Cursor 时必须附带此约束。"
     )
+    lines.append(MODEL_TIER_RULE)
+    lines.append(_format_quota_summary())
     return {
         "injectSteps": [
             {
@@ -285,13 +347,16 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
 
     plan = get_cached_plan(host="antigravity", force_refresh=False)
     summary = _format_assignment_summary(plan)
+    lines = [
+        f"[.agent-hub 防漂移心跳] 严守纯指挥官模式：多模块任务必须同回合并发派发子 Agent 与外部 CLI（{summary}），严禁串行单干。",
+        MODEL_TIER_RULE,
+        _format_quota_summary(),
+    ]
     return {
         "injectSteps": [
             {
                 "systemMessage": {
-                    "systemMessage": (
-                        f"[.agent-hub 防漂移心跳] 严守纯指挥官模式：多模块任务必须同回合并发派发子 Agent 与外部 CLI（{summary}），严禁串行单干。"
-                    )
+                    "systemMessage": "\n".join(lines),
                 }
             }
         ]

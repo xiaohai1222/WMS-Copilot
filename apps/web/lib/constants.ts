@@ -47,11 +47,25 @@ export const AGENT_API_URL = resolveAgentApiUrl();
 
 export const DATA_MODE_STORAGE_KEY = "wms-copilot-data-mode";
 export const SESSION_STORAGE_KEY = "wms-copilot-sessions-v1";
+export const SESSION_GROUPS_STORAGE_KEY = "wms-copilot-session-groups-v1";
 export const INSPECTOR_WIDTH_STORAGE_KEY = "wms-copilot-inspector-width";
+export const SIDEBAR_WIDTH_STORAGE_KEY = "wms-copilot-sidebar-width";
+
+/** 每人每工作区会话分组上限 */
+export const MAX_SESSION_GROUPS_PER_WORKSPACE = 10;
 
 /** 溯源抽屉桌面端默认 / 最小宽度（px）。 */
 export const INSPECTOR_WIDTH_DEFAULT = 380;
 export const INSPECTOR_WIDTH_MIN = 300;
+
+/** 左侧栏默认 / 可调范围 / 折叠宽度（px）。 */
+export const SIDEBAR_WIDTH_DEFAULT = 288;
+export const SIDEBAR_WIDTH_MIN = 240;
+export const SIDEBAR_WIDTH_MAX = 380;
+export const SIDEBAR_WIDTH_COLLAPSED = 52;
+
+/** 对话内容区与输入框最大宽度（px）。 */
+export const CONTENT_MAX_WIDTH = 960;
 
 export type DataMode = "mock" | "real";
 

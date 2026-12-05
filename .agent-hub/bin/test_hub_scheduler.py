@@ -487,5 +487,182 @@ class TestActiveRunsThreadSafety(HubSchedulerTestBase):
         self.assertEqual(len(limited["runs"]), 20)
 
 
+class TestQuotaCooldownAndComplexityRouting(HubSchedulerTestBase):
+    """③ 额度水位 / 冷却 / 复杂度路由 / 429 熔断。"""
+
+    BINS = {"codex": "/bin/codex", "cursor-agent": "/bin/cursor-agent"}
+
+    def _backend_pool(self, complexity: str | None) -> list[str]:
+        task = {"id": "t1", "capability": "backend", "owned_files": ["apps/agent/a.py"]}
+        if complexity is not None:
+            task["complexity"] = complexity
+        with self._mock_binaries(self.BINS):
+            res = hub.schedule_plan({"plan_id": "p", "tasks": [task]}, host="antigravity")
+        self.assertTrue(res["ok"])
+        t = res["waves"][0]["tasks"][0]
+        self.assertEqual(t["complexity"], complexity or "medium")
+        return t["candidate_pool"]
+
+    def test_backward_compat_defaults(self) -> None:
+        self.assertEqual(hub.get_quota_level("codex"), "green")
+        self.assertEqual(hub.get_cooldown_until("codex"), 0.0)
+        self.assertFalse(hub.is_in_cooldown("codex"))
+        # 旧版 override 文件无新字段
+        self.override_path.write_text(json.dumps({"default_host": "antigravity"}), encoding="utf-8")
+        self.assertEqual(hub.get_quota_level("cursor"), "green")
+        self.assertEqual(self._backend_pool(None)[0], "antigravity")
+
+    def test_config_cli_set_quota_and_clear_cooldown(self) -> None:
+        parser = hub.build_parser()
+        args = parser.parse_args(["config", "set-quota", "--agent", "codex", "--level", "yellow"])
+        self.assertEqual(args.func(args), 0)
+        self.assertEqual(hub.get_quota_level("codex"), "yellow")
+        with self.assertRaises(SystemExit):
+            with mock.patch("sys.stderr"):
+                parser.parse_args(["config", "set-quota", "--agent", "codex", "--level", "blue"])
+        with self.assertRaises(ValueError):
+            hub.set_quota_level("codex", "blue")
+
+        deadline = hub.set_cooldown("codex", seconds=100)
+        self.assertGreater(deadline, time.time())
+        self.assertTrue(hub.is_in_cooldown("codex"))
+        args2 = parser.parse_args(["config", "clear-cooldown", "--agent", "codex"])
+        self.assertEqual(args2.func(args2), 0)
+        self.assertFalse(hub.is_in_cooldown("codex"))
+        self.assertEqual(hub.get_quota_level("codex"), "yellow")  # 清冷却不影响水位
+
+    def test_cooldown_agent_skipped(self) -> None:
+        hub.set_cooldown("codex", seconds=600)
+        for cx in ("low", "medium", "high"):
+            self.assertNotIn("codex", self._backend_pool(cx))
+        hub.set_cooldown("codex", until=time.time() - 1)  # 已过期自动恢复
+        self.assertIn("codex", self._backend_pool("medium"))
+
+    def test_low_prefers_green_then_host(self) -> None:
+        self.assertEqual(self._backend_pool("low")[0], "antigravity")
+        hub.set_quota_level("antigravity", "yellow")
+        self.assertEqual(self._backend_pool("low")[0], "codex")
+
+    def test_medium_overflows_when_first_is_yellow(self) -> None:
+        self.assertEqual(self._backend_pool("medium")[0], "antigravity")
+        hub.set_quota_level("antigravity", "yellow")
+        self.assertEqual(self._backend_pool("medium")[0], "codex")
+
+    def test_high_keeps_flagship_on_yellow_demotes_on_red(self) -> None:
+        hub.set_quota_level("antigravity", "yellow")
+        self.assertEqual(self._backend_pool("high")[0], "antigravity")
+        hub.set_quota_level("antigravity", "red")
+        self.assertEqual(self._backend_pool("high")[0], "codex")
+
+    def test_invalid_complexity_rejected(self) -> None:
+        with self._mock_binaries(self.BINS):
+            res = hub.schedule_plan(
+                {"tasks": [{"id": "t1", "capability": "backend", "complexity": "huge"}]}, host="antigravity"
+            )
+        self.assertFalse(res["ok"])
+
+    def test_compute_plan_skips_cooldown_and_red(self) -> None:
+        with self._mock_binaries(self.BINS):
+            ov = hub.load_local_override()
+            ov["role_prefer_overrides"] = {"reviewer": ["codex", "self"]}
+            hub.save_local_override(ov)
+            self.assertEqual(hub.compute_plan(host="antigravity")["assignments"]["reviewer"]["assigned_to"], "codex")
+            hub.set_cooldown("codex", seconds=600)
+            self.assertEqual(
+                hub.compute_plan(host="antigravity")["assignments"]["reviewer"]["assigned_to"], "antigravity"
+            )
+            hub.clear_cooldown("codex")
+            hub.set_quota_level("codex", "red")
+            self.assertEqual(
+                hub.compute_plan(host="antigravity")["assignments"]["reviewer"]["assigned_to"], "antigravity"
+            )
+
+    def test_execute_dispatch_429_sets_cooldown(self) -> None:
+        reg = json.loads(json.dumps(DEFAULT_REGISTRY))
+        reg["agents"]["codex"]["stdin_prompt"] = False
+        reg["agents"]["codex"]["dispatch_cmd"] = [
+            "{bin}", "-c", "import sys; sys.stderr.write('HTTP 429 Too Many Requests'); sys.exit(1)",
+        ]
+        self.registry_path.write_text(json.dumps(reg), encoding="utf-8")
+        with self._mock_binaries({"codex": sys.executable}):
+            code, res = hub.execute_dispatch(role="reviewer", prompt="x", host="antigravity", forced_agent="codex")
+        self.assertNotEqual(code, 0)
+        self.assertTrue(res.get("rate_limited"))
+        self.assertTrue(hub.is_in_cooldown("codex"))
+        self.assertAlmostEqual(
+            hub.get_cooldown_until("codex") - time.time(), hub.DEFAULT_COOLDOWN_SECONDS, delta=30
+        )
+
+    def test_execute_dispatch_plain_failure_no_cooldown(self) -> None:
+        reg = json.loads(json.dumps(DEFAULT_REGISTRY))
+        reg["agents"]["codex"]["stdin_prompt"] = False
+        reg["agents"]["codex"]["dispatch_cmd"] = ["{bin}", "-c", "import sys; sys.exit(3)"]
+        self.registry_path.write_text(json.dumps(reg), encoding="utf-8")
+        with self._mock_binaries({"codex": sys.executable}):
+            code, res = hub.execute_dispatch(role="reviewer", prompt="x", host="antigravity", forced_agent="codex")
+        self.assertEqual(code, 3)
+        self.assertFalse(res.get("rate_limited"))
+        self.assertFalse(hub.is_in_cooldown("codex"))
+
+    def test_execute_dispatch_plain_quota_word_no_cooldown(self) -> None:
+        reg = json.loads(json.dumps(DEFAULT_REGISTRY))
+        reg["agents"]["codex"]["stdin_prompt"] = False
+        reg["agents"]["codex"]["dispatch_cmd"] = [
+            "{bin}", "-c", "import sys; sys.stderr.write('error: invalid quota setting in payload'); sys.exit(1)",
+        ]
+        self.registry_path.write_text(json.dumps(reg), encoding="utf-8")
+        with self._mock_binaries({"codex": sys.executable}):
+            code, res = hub.execute_dispatch(role="reviewer", prompt="x", host="antigravity", forced_agent="codex")
+        self.assertNotEqual(code, 0)
+        self.assertFalse(res.get("rate_limited"))
+        self.assertFalse(hub.is_in_cooldown("codex"))
+
+    def test_execute_dispatch_quota_exceeded_and_insufficient_quota_sets_cooldown(self) -> None:
+        for msg in ("API error: quota exceeded", "Error: insufficient_quota for project"):
+            with self.subTest(msg=msg):
+                hub.clear_cooldown("codex")
+                reg = json.loads(json.dumps(DEFAULT_REGISTRY))
+                reg["agents"]["codex"]["stdin_prompt"] = False
+                reg["agents"]["codex"]["dispatch_cmd"] = [
+                    "{bin}", "-c", f"import sys; sys.stderr.write({msg!r}); sys.exit(1)",
+                ]
+                self.registry_path.write_text(json.dumps(reg), encoding="utf-8")
+                with self._mock_binaries({"codex": sys.executable}):
+                    code, res = hub.execute_dispatch(
+                        role="reviewer", prompt="x", host="antigravity", forced_agent="codex"
+                    )
+                self.assertNotEqual(code, 0)
+                self.assertTrue(res.get("rate_limited"))
+                self.assertTrue(hub.is_in_cooldown("codex"))
+
+    def test_count_today_dispatches(self) -> None:
+        now = hub.dt.datetime(2026, 12, 5, 12, 0, 0)
+        self.assertEqual(
+            hub.count_today_dispatches(now=now),
+            {"antigravity": 0, "codex": 0, "claude": 0, "cursor": 0},
+        )
+        self.runs_dir.mkdir(parents=True, exist_ok=True)
+        for name in (
+            "live.log",
+            "20261205_090000_reviewer_codex_a1b2c3.log",
+            "20261205_100000_fix_1_backend_codex_d4e5f6.log",
+            "20261205_110000_frontend_cursor_123456.log",
+            "20261205_113000_backend_claude_code_001122.log",
+            "20261204_100000_frontend_cursor_abcdef.log",
+            "20261205_misc.log",
+            "20261205_090000_reviewer_codex_a1b2c3.prompt.md",
+        ):
+            (self.runs_dir / name).write_text("x", encoding="utf-8")
+
+        self.assertEqual(
+            hub.count_today_dispatches(now=now),
+            {"antigravity": 0, "codex": 2, "claude": 0, "cursor": 1},
+        )
+        self.assertEqual(
+            hub.count_today_dispatches(now=now, agent_ids=["claude", "claude_code"]),
+            {"claude": 0, "claude_code": 1},
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

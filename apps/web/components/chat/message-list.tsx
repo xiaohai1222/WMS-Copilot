@@ -4,6 +4,7 @@ import { ActivityCapsule } from "@/components/chat/activity-capsule";
 import { HitlApprovalCard } from "@/components/chat/hitl-approval-card";
 import { MarkdownMessage } from "@/components/chat/markdown-message";
 import { Button } from "@/components/ui/button";
+import { CONTENT_MAX_WIDTH } from "@/lib/constants";
 import type { ApprovalDecision, AssistantMessage, ChatMessage, CitationItem, TicketPayload } from "@/lib/types";
 
 function runMeta(message: AssistantMessage): string {
@@ -37,7 +38,10 @@ export function MessageList({
 }) {
   return (
     <div className="thin-scroll min-h-0 flex-1 overflow-y-auto border-b border-line scroll-pb-4">
-      <div className="mx-auto flex w-full max-w-[768px] flex-col gap-7 px-6 pt-6 pb-12">
+      <div
+        className="mx-auto flex w-full flex-col gap-7 px-6 pt-6 pb-12"
+        style={{ maxWidth: CONTENT_MAX_WIDTH }}
+      >
         {messages.map((message) => {
           if (message.role === "user") {
             return (

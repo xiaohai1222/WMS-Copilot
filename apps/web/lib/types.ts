@@ -192,9 +192,18 @@ export interface ThreadMetaOut {
   title: string;
   is_pinned: boolean;
   is_archived: boolean;
+  group_id?: number | null;
   last_message_preview: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface SessionGroupOut {
+  id: number;
+  workspace_id: number;
+  name: string;
+  created_at: string;
+  updated_at?: string;
 }
 
 export interface ThreadStateMessage {
@@ -231,6 +240,7 @@ export interface Session {
   snapshot: OpsSnapshot;
   updatedAt: number;
   workspaceId?: number;
+  groupId?: number | null;
   isPinned?: boolean;
   isArchived?: boolean;
   lastMessagePreview?: string;

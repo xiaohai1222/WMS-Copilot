@@ -204,6 +204,29 @@ async def require_admin_user(
     return user
 
 
+_ADMIN_CHAT_FORBIDDEN_DETAIL = {
+    "code": "ADMIN_CHAT_FORBIDDEN",
+    "message": "超管账号仅用于后台管理，不可使用对话功能。",
+}
+
+
+async def require_chat_user(
+    user: AuthenticatedUser = Depends(require_current_user),
+) -> AuthenticatedUser:
+    """对话类接口：要求登录且角色非 admin，超管返回 403 ADMIN_CHAT_FORBIDDEN。"""
+    if user.role == "admin":
+        raise HTTPException(status_code=403, detail=dict(_ADMIN_CHAT_FORBIDDEN_DETAIL))
+    return user
+
+
+async def get_optional_chat_user(request: Request) -> AuthenticatedUser | None:
+    """对话类接口（兼容 V1.0 匿名）：未登录返回 None；已登录 admin 返回 403。"""
+    user = await get_optional_current_user(request)
+    if user is not None and user.role == "admin":
+        raise HTTPException(status_code=403, detail=dict(_ADMIN_CHAT_FORBIDDEN_DETAIL))
+    return user
+
+
 async def get_verified_operator(request: Request) -> VerifiedOperator:
     """解析可信操作主体：优先采信有效 JWT 登录账号；携带失效凭证直接 401 绝不降级；未带凭证时退回 V1.0 兼容逻辑。"""
     user = await get_optional_current_user(request)

@@ -149,7 +149,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
         applySession(result.access_token, me.user, me.workspaces);
         setStatus("ready");
-        router.replace("/");
+        router.replace(me.user.role === "admin" ? "/admin" : "/");
       } catch (error) {
         // Real 登录以 /me 成功为准：失败绝不回退模拟工作区进入首页
         setStoredAccessToken(null);
@@ -168,14 +168,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     async (username: string, displayName: string, password: string) => {
       const result = await registerRequest(username, displayName, password);
       setStoredAccessToken(result.access_token);
+      let nextUser = result.user;
       try {
         const me = await fetchMe();
         applySession(result.access_token, me.user, me.workspaces);
+        nextUser = me.user;
       } catch {
         applySession(result.access_token, result.user, []);
       }
       setStatus("ready");
-      router.replace("/");
+      router.replace(nextUser.role === "admin" ? "/admin" : "/");
     },
     [applySession, router],
   );

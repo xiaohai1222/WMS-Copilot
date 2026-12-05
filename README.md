@@ -8,9 +8,7 @@
 
 面向跨境电商云仓（OMS / WMS / TMS）的 AI 智能运维工作台。针对订单入库卡审、SKU 映射缺失、包材与 MES 加工费对账、仓位库存快照核销、物流超期赔付及历史归档单回溯，提供「实时查数 → 规则溯源 → 人工审批建单」的完整闭环。
 
-**在线演示**（脱敏模拟数据）：
-- 运维工作台：http://166.88.98.65 （右上角切换「直连网关」体验实时排查与审批）
-- 评测看板：http://166.88.98.65/evals
+**在线演示**：公网演示环境暂时关闭（待 VPS 安全加固后重新开放），可通过下方 Docker Compose 在本地一键启动完整环境。
 
 ---
 
@@ -55,22 +53,29 @@ flowchart LR
 
 ### 1. 多智能体调度平台（`.agent-hub/` · 本地 `:8200`）
 支持 Antigravity、Cursor、Codex、Claude 等多 CLI 动态协同：
-- **动态路由与目录锁**：自动探测本机可用 CLI，按角色（`backend` / `frontend` / `reviewer`）隔离可写目录防止冲突，缺失工具自动降级兜底；
-- **跨电脑交接与可视化看板**：支持 `HANDOFF.md` 一键交接快照与 Web 调度台（`http://127.0.0.1:8200`）。
+- **动态路由与文件互斥锁**：自动探测本机可用 CLI，支持角色目录锁与任务级 `owned_files` 文件互斥隔离，DAG 预演自动串行冲突任务，缺失工具自动降级兜底；
+- **额度水位、复杂度分档与 429 熔断**：支持绿/黄/红水位切换与 `low / medium / high` 任务复杂度加权选将，命中 429 或限流报错自动冷却 30 分钟并触发 Failover；
+- **跨电脑交接与实时任务泳道**：支持 `HANDOFF.md` 交接快照，Web 调度台（`http://127.0.0.1:8200`）集中展示智能体池配置、并发槽位、今日派单数、路由降级轨迹与并发任务日志泳道。
 
 ```powershell
 python .agent-hub/bin/hub.py plan --host antigravity     # 查看本机实时路由
 python .agent-hub/bin/ui_server.py --port 8200           # 启动 Web 调度看板
 ```
 
+![Agent Hub 智能体池与额度水位控制](docs/assets/agent-hub-pool.jpg)
+![Agent Hub 智能路由与并发任务泳道](docs/assets/agent-hub-routing-lanes.jpg)
+
 ### 2. 本地一键启停控制台（`dev-control/` · 本地 `:17332`）
-单页静默托管全部 6 个本地开发服务（PostgreSQL、Langfuse、MCP、Agent、Web、Agent Hub）：
-- 无黑框一键启停/重启、实时端口探活、日志自动脱敏；支持生成桌面快捷方式。
+单页静默托管本地全栈服务（PostgreSQL、Langfuse、MCP、Agent API、Next.js、Agent Hub）：
+- 无黑框一键启停/重启、实时端口探活与状态监控，支持生成桌面快捷方式；
+- 内置双路同屏「Agent 实时运行监视器」（左路 Agent API 请求流，右路 Agent Hub 多智能体派单实况），支持日志自动脱敏与跟随滚动。
 
 ```powershell
 node dev-control/server.cjs                              # 启动控制台 http://127.0.0.1:17332
 powershell -ExecutionPolicy Bypass -File dev-control/install-shortcut.ps1  # 创建桌面图标
 ```
+
+![本地一键启停控制台与双路实时日志监视器](docs/assets/dev-control-console.jpg)
 
 ---
 
