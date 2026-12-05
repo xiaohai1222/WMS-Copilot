@@ -15,7 +15,7 @@ export function WelcomePanel({
     <div className="thin-scroll min-h-0 flex-1 overflow-y-auto border-b border-line">
       <div className="mx-auto flex min-h-full w-full max-w-[768px] flex-col justify-center px-6 py-12">
         <h1 className="text-center text-[28px] font-medium tracking-tight text-ink">你好，今天要排查哪一单？</h1>
-        <p className="mt-3 text-center text-sm text-muted">在底部输入订单号，或直接点一个演示场景。</p>
+        <p className="mt-3 text-center text-sm text-muted">在底部输入订单号、运单号或 SKU，或选择下方常见排查场景。</p>
         <div className="mx-auto mt-8 grid w-full max-w-xl grid-cols-1 gap-0.5 sm:grid-cols-2">
           {scenarios.map((scenario) => (
             <button

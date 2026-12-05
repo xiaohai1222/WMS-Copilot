@@ -33,6 +33,15 @@ _WEAK_SECRET_MARKERS = ("changeme", "placeholder", "change-in-prod", "default-se
 _DEV_JWT_WARNED = False
 
 
+def validate_password_strength(password: str) -> str:
+    """校验密码基础底线：6-128 位非空白字符，且不能为纯数字。"""
+    if not isinstance(password, str) or not (6 <= len(password) <= 128) or any(ch.isspace() for ch in password):
+        raise ValueError("密码需至少 6 位且不能包含空格")
+    if password.isdigit():
+        raise ValueError("密码不能为纯数字")
+    return password
+
+
 def hash_password(password: str) -> str:
     """使用 Python 标准库 hashlib.scrypt + 随机盐生成密码摘要。"""
     if not password:

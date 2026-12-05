@@ -1,12 +1,14 @@
 "use client";
 
-import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { Check, Copy, Eye, EyeOff, RefreshCw } from "lucide-react";
 import {
   adminCreateUser,
   adminListUsers,
   adminPatchUser,
 } from "@/lib/api";
 import { ROLE_LABEL } from "@/lib/auth";
+import { evaluatePasswordStrength, generateStrongPassword } from "@/lib/password";
 import type { UserOut, UserRole } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -27,6 +29,9 @@ export function UsersPanel() {
     allowed_tenants: "",
   });
   const [busyId, setBusyId] = useState<number | null>(null);
+  const [showCreatePw, setShowCreatePw] = useState(false);
+  const [copiedCreatePw, setCopiedCreatePw] = useState(false);
+  const createPwStrength = useMemo(() => evaluatePasswordStrength(form.password), [form.password]);
 
   const reload = useCallback(async () => {
     setLoading(true);
@@ -53,6 +58,14 @@ export function UsersPanel() {
   async function onCreate(event: FormEvent) {
     event.preventDefault();
     setError(null);
+    if (!createPwStrength.checks.length || !createPwStrength.checks.noSpace) {
+      setError("密码需至少 6 位且不能包含空格。");
+      return;
+    }
+    if (!createPwStrength.checks.notAllDigits) {
+      setError("密码不能为纯数字。");
+      return;
+    }
     try {
       const tenants = form.allowed_tenants
         .split(",")
@@ -67,6 +80,8 @@ export function UsersPanel() {
       });
       setShowCreate(false);
       setForm({ username: "", display_name: "", password: "", role: "operator", allowed_tenants: "" });
+      setShowCreatePw(false);
+      setCopiedCreatePw(false);
       await reload();
     } catch (err) {
       setError(err instanceof Error ? err.message : "创建失败");
@@ -110,7 +125,72 @@ export function UsersPanel() {
               <Input value={form.display_name} onChange={(e) => setForm({ ...form, display_name: e.target.value })} required />
             </Field>
             <Field label="密码">
-              <Input type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} required />
+              <div className="space-y-1.5">
+                <div className="relative">
+                  <Input
+                    type={showCreatePw ? "text" : "password"}
+                    value={form.password}
+                    onChange={(e) => setForm({ ...form, password: e.target.value })}
+                    placeholder="至少 6 位，不能为纯数字"
+                    className="pr-9"
+                    required
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowCreatePw((prev) => !prev)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted hover:text-ink"
+                    aria-label={showCreatePw ? "隐藏密码" : "显示密码"}
+                  >
+                    {showCreatePw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+                <div className="flex items-center justify-between text-[11px]">
+                  <span
+                    className={cn(
+                      createPwStrength.level === "strong"
+                        ? "text-emerald-600"
+                        : createPwStrength.level === "medium"
+                          ? "text-amber-600"
+                          : createPwStrength.level === "weak"
+                            ? "text-over"
+                            : "text-faint",
+                    )}
+                  >
+                    {form.password ? `强度：${createPwStrength.label}` : "至少 6 位，推荐含大小写、数字和符号"}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const pw = generateStrongPassword(14);
+                        setForm({ ...form, password: pw });
+                        setShowCreatePw(true);
+                        setCopiedCreatePw(false);
+                      }}
+                      className="inline-flex items-center gap-1 text-ink-2 hover:text-ink"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      随机生成
+                    </button>
+                    {form.password ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!navigator.clipboard) return;
+                          void navigator.clipboard.writeText(form.password).then(() => {
+                            setCopiedCreatePw(true);
+                            setTimeout(() => setCopiedCreatePw(false), 1800);
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 text-muted hover:text-ink"
+                      >
+                        {copiedCreatePw ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+                        {copiedCreatePw ? "已复制" : "复制"}
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
             </Field>
             <Field label="角色">
               <select
@@ -193,7 +273,7 @@ export function UsersPanel() {
                           variant="ghost"
                           disabled={busyId === user.id}
                           onClick={() => {
-                            const password = window.prompt("输入新密码", "Demo1234!");
+                            const password = window.prompt("输入新密码（至少 6 位，不能为纯数字）", "");
                             if (!password) return;
                             void patch(user.id, { password });
                           }}

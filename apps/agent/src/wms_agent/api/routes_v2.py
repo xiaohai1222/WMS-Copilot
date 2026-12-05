@@ -29,6 +29,7 @@ from wms_agent.api.schemas import (
     AdminUpdateUserRequest,
     AdminUpdateWorkspaceRequest,
     LoginRequest,
+    RegisterRequest,
     ThreadUpdateRequest,
 )
 from wms_agent.config import settings
@@ -408,6 +409,63 @@ async def auth_login(req: LoginRequest, response: Response) -> dict[str, Any]:
         )
 
     user = row_to_authenticated_user(row)
+    token = create_access_token(
+        user_id=user.id,
+        username=user.username,
+        role=user.role,
+        token_version=user.token_version,
+    )
+    response.set_cookie(
+        key=ACCESS_TOKEN_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        secure=is_production_mode(),
+        samesite="lax",
+        path="/",
+        max_age=max(1, int(settings.jwt_expire_hours)) * 3600,
+    )
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": user.to_dict(),
+    }
+
+
+@router.post("/api/auth/register")
+async def auth_register(req: RegisterRequest, response: Response) -> dict[str, Any]:
+    """自助注册：强制普通客服 (operator) 角色，校验强密码后落库并自动登录。"""
+    username = req.username.strip()
+    display_name = req.display_name.strip()
+    if not display_name:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "INVALID_DISPLAY_NAME", "message": "显示名不能为空。"},
+        )
+    pw_hash = hash_password(req.password)
+
+    def _register_tx(conn: Connection[Any]) -> dict[str, Any]:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO users (username, display_name, password_hash, role, is_active, allowed_tenants)
+                VALUES (%s, %s, %s, 'operator', TRUE, '[]'::jsonb)
+                RETURNING id, username, display_name, role, is_active, allowed_tenants, created_at, token_version
+                """,
+                (username, display_name, pw_hash),
+            )
+            row = cur.fetchone()
+            assert row is not None
+            return dict(row)
+
+    try:
+        created = await db.run_in_transaction(_register_tx)
+    except UniqueViolation as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "USERNAME_EXISTS", "message": f"用户名 [{username}] 已被注册，请更换账号。"},
+        ) from exc
+
+    user = row_to_authenticated_user(created)
     token = create_access_token(
         user_id=user.id,
         username=user.username,

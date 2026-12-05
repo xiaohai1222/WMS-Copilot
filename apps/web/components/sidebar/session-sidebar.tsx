@@ -321,7 +321,9 @@ export function SessionSidebar({
           <button
             type="button"
             className="flex h-7 flex-1 items-center justify-center rounded-md text-[11px] text-muted hover:bg-fill hover:text-ink"
-            onClick={() => router.push("/login")}
+            onClick={() => {
+              void logout().then(() => router.replace("/login"));
+            }}
           >
             切换账号
           </button>

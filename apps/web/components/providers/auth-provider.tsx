@@ -18,6 +18,7 @@ import {
   getStoredWorkspaceId,
   loginRequest,
   logoutRequest,
+  registerRequest,
   setAuthUnauthorizedHandler,
   setStoredAccessToken,
   setStoredWorkspaceId,
@@ -35,6 +36,7 @@ interface AuthContextValue {
   workspaceId: number | null;
   setWorkspaceId: (id: number) => void;
   login: (username: string, password: string) => Promise<void>;
+  register: (username: string, displayName: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
   refreshMe: () => Promise<void>;
   requireAuth: boolean;
@@ -162,6 +164,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [applySession, router],
   );
 
+  const register = useCallback(
+    async (username: string, displayName: string, password: string) => {
+      const result = await registerRequest(username, displayName, password);
+      setStoredAccessToken(result.access_token);
+      try {
+        const me = await fetchMe();
+        applySession(result.access_token, me.user, me.workspaces);
+      } catch {
+        applySession(result.access_token, result.user, []);
+      }
+      setStatus("ready");
+      router.replace("/");
+    },
+    [applySession, router],
+  );
+
   const logout = useCallback(async () => {
     await logoutRequest();
     clearAuth(requireAuth);
@@ -183,11 +201,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       workspaceId,
       setWorkspaceId,
       login,
+      register,
       logout,
       refreshMe,
       requireAuth,
     }),
-    [status, token, user, workspaces, workspaceId, setWorkspaceId, login, logout, refreshMe, requireAuth],
+    [status, token, user, workspaces, workspaceId, setWorkspaceId, login, register, logout, refreshMe, requireAuth],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

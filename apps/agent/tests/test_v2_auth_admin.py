@@ -837,3 +837,59 @@ async def test_kb_put_rejects_oversized_file() -> None:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert resp.status_code == 413
+
+
+@pytest.mark.asyncio
+async def test_register_password_strength_and_role_lock() -> None:
+    """自助注册：过短/含空格密码拦截(422) + 普通合规密码放行 + 强制普通客服角色(防越权) + 重复用户名(409)。"""
+    run_pending_migrations()
+    app = create_app()
+    transport = httpx.ASGITransport(app=app)
+    suffix = uuid.uuid4().hex[:8]
+    username = f"reg_user_{suffix}"
+    normal_pw = "z320459118"
+
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            for invalid_pw in ("12345", "123456", "12345678", "abc 1234"):
+                resp_bad = await client.post(
+                    "/api/auth/register",
+                    json={"username": username, "display_name": "测试客服", "password": invalid_pw},
+                )
+                assert resp_bad.status_code == 422
+
+            resp_ok = await client.post(
+                "/api/auth/register",
+                json={
+                    "username": username,
+                    "display_name": "新注册客服",
+                    "password": normal_pw,
+                    "role": "admin",
+                    "allowed_tenants": ["*"],
+                },
+            )
+            assert resp_ok.status_code == 200
+            body = resp_ok.json()
+            assert body["user"]["username"] == username
+            assert body["user"]["role"] == "operator"
+            token = body["access_token"]
+            assert token
+
+            client.cookies.clear()
+            me_resp = await client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+            assert me_resp.status_code == 200
+
+            admin_resp = await client.get("/api/admin/users", headers={"Authorization": f"Bearer {token}"})
+            assert admin_resp.status_code == 403
+
+            dup_resp = await client.post(
+                "/api/auth/register",
+                json={"username": username, "display_name": "重复用户", "password": normal_pw},
+            )
+            assert dup_resp.status_code == 409
+    finally:
+        def _cleanup(conn: Any) -> None:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM users WHERE username = %s", (username,))
+
+        await db.run_in_transaction(_cleanup)

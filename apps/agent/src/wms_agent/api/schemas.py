@@ -7,6 +7,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from wms_agent.security import validate_password_strength
+
 from wms_agent.config import settings
 
 UserRole = Literal["operator", "developer", "admin"]
@@ -103,6 +105,19 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=128)
 
 
+class RegisterRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    username: str = Field(min_length=3, max_length=64, pattern=r"^[A-Za-z0-9_.\-]+$")
+    display_name: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=6, max_length=128)
+
+    @field_validator("password")
+    @classmethod
+    def _validate_password(cls, value: str) -> str:
+        return validate_password_strength(value)
+
+
 class ThreadUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -120,6 +135,11 @@ class AdminCreateUserRequest(BaseModel):
     role: UserRole
     allowed_tenants: list[str] = Field(default_factory=list)
 
+    @field_validator("password")
+    @classmethod
+    def _validate_password(cls, value: str) -> str:
+        return validate_password_strength(value)
+
 
 class AdminUpdateUserRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -129,6 +149,13 @@ class AdminUpdateUserRequest(BaseModel):
     is_active: bool | None = None
     password: str | None = Field(default=None, min_length=6, max_length=128)
     allowed_tenants: list[str] | None = None
+
+    @field_validator("password")
+    @classmethod
+    def _validate_password(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_password_strength(value)
 
 
 class AdminCreateWorkspaceRequest(BaseModel):

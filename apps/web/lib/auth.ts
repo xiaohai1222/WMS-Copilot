@@ -95,6 +95,12 @@ async function readErrorMessage(response: Response, fallback: string): Promise<s
     const body = (await response.json()) as { message?: unknown; detail?: unknown };
     if (typeof body.message === "string" && body.message) return body.message;
     if (typeof body.detail === "string" && body.detail) return body.detail;
+    if (body.detail && typeof body.detail === "object" && !Array.isArray(body.detail)) {
+      const detailObj = body.detail as { message?: unknown };
+      if (typeof detailObj.message === "string" && detailObj.message) {
+        return detailObj.message;
+      }
+    }
     if (Array.isArray(body.detail)) {
       const parts = body.detail.map((item) => {
         if (typeof item === "string") return item;
@@ -103,8 +109,12 @@ async function readErrorMessage(response: Response, fallback: string): Promise<s
         const loc = Array.isArray(row.loc)
           ? row.loc.filter((part) => part !== "body").join(".")
           : "";
-        const msg = typeof row.msg === "string" ? row.msg : JSON.stringify(item);
-        return loc ? `${loc}: ${msg}` : msg;
+        const rawMsg = typeof row.msg === "string" ? row.msg : JSON.stringify(item);
+        const cleanMsg = rawMsg.replace(/^Value error,\s*/i, "").trim();
+        if (/[\u4e00-\u9fa5]/.test(cleanMsg)) {
+          return cleanMsg;
+        }
+        return loc ? `${loc}: ${cleanMsg}` : cleanMsg;
       });
       if (parts.length > 0) return parts.join("；");
     }
@@ -122,6 +132,22 @@ export async function loginRequest(username: string, password: string): Promise<
   });
   if (!response.ok) {
     throw new Error(await readErrorMessage(response, "登录失败"));
+  }
+  return (await response.json()) as LoginResponse;
+}
+
+export async function registerRequest(
+  username: string,
+  displayName: string,
+  password: string,
+): Promise<LoginResponse> {
+  const response = await fetch(`${AGENT_API_URL}/api/auth/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ username, display_name: displayName, password }),
+  });
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, "注册失败"));
   }
   return (await response.json()) as LoginResponse;
 }

@@ -1,0 +1,31 @@
+{
+  "agent-hub-orchestrator": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python ../.agent-hub/bin/agy_hook.py --event SessionStart",
+        "timeout": 15
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ../.agent-hub/bin/agy_hook.py --event PreToolUse",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python ../.agent-hub/bin/agy_hook.py --event PreInvocation",
+        "timeout": 10
+      }
+    ]
+  }
+}

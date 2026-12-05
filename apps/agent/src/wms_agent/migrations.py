@@ -27,8 +27,8 @@ MIGRATION_ADVISORY_LOCK_KEY = 88421001
 
 DEFAULT_WORKSPACE = {
     "slug": "wms-demo",
-    "name": "跨境云仓 WMS（脱敏演示）",
-    "description": "默认脱敏跨境云仓运维演示工作区（含 OMS/WMS/TMS 订单、账单、物流与知识库场景）",
+    "name": "跨境云仓 WMS",
+    "description": "默认跨境云仓智能运维工作区（OMS/WMS/TMS 订单、账单、物流与知识库）",
 }
 
 DEFAULT_DEMO_USERS: tuple[dict[str, Any], ...] = (

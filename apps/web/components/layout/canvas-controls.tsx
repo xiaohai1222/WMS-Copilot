@@ -1,14 +1,11 @@
 "use client";
 
 import { Menu, PanelRight } from "lucide-react";
-import { AGENT_API_URL } from "@/lib/constants";
 import { cn } from "@/lib/utils";
-import { useDataMode } from "@/components/providers/data-mode";
 import { useShellChrome } from "@/components/providers/shell-chrome";
 import { useWorkbenchState } from "@/components/providers/workbench-state";
 
 export function CanvasControls({ showTrace }: { showTrace: boolean }) {
-  const { mode, setMode } = useDataMode();
   const shell = useShellChrome();
   const desk = useWorkbenchState();
   const title = showTrace ? (desk.activeSession?.title ?? "新的排查") : "评测看板";
@@ -24,33 +21,6 @@ export function CanvasControls({ showTrace }: { showTrace: boolean }) {
         <Menu className="size-4" />
       </button>
       <p className="mr-auto min-w-0 truncate text-[13px] text-muted">{title}</p>
-      <div
-        className="flex shrink-0 gap-0.5 rounded-lg bg-fill p-0.5"
-        title={mode === "real" ? AGENT_API_URL : "本地 SSE 脚本"}
-      >
-        <button
-          type="button"
-          aria-pressed={mode === "mock"}
-          className={cn(
-            "rounded-md px-2.5 py-0.5 text-xs whitespace-nowrap",
-            mode === "mock" ? "bg-canvas text-ink shadow-[0_1px_2px_rgb(0_0_0/0.07)]" : "text-muted",
-          )}
-          onClick={() => setMode("mock")}
-        >
-          Mock
-        </button>
-        <button
-          type="button"
-          aria-pressed={mode === "real"}
-          className={cn(
-            "rounded-md px-2.5 py-0.5 text-xs whitespace-nowrap",
-            mode === "real" ? "bg-canvas text-ink shadow-[0_1px_2px_rgb(0_0_0/0.07)]" : "text-muted",
-          )}
-          onClick={() => setMode("real")}
-        >
-          直连网关
-        </button>
-      </div>
       {showTrace ? (
         <button
           type="button"
