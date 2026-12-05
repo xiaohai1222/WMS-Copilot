@@ -60,7 +60,8 @@ jobs:
           script: |
             set -e
             cd /srv/apps/WMS-Copilot
-            git pull origin main
+            git fetch origin main
+            git reset --hard origin/main
             docker compose --env-file .env -f infra/docker-compose.prod.yml up -d --build
             sleep 10
             curl -fsS http://127.0.0.1:8100/api/health
