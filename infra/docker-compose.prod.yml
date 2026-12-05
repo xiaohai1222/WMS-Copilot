@@ -10,7 +10,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-wms_dev_password_change_me}
       POSTGRES_DB: ${POSTGRES_DB:-wms_copilot}
     ports:
-      - "${POSTGRES_PORT:-5435}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5435}:5432"
     volumes:
       - wms_pgdata:/var/lib/postgresql/data
       - ./init_sql:/docker-entrypoint-initdb.d:ro
@@ -28,7 +28,7 @@ services:
       postgres:
         condition: service_healthy
     ports:
-      - "${LANGFUSE_PORT:-3100}:3000"
+      - "127.0.0.1:${LANGFUSE_PORT:-3100}:3000"
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-wms_admin}:${POSTGRES_PASSWORD:-wms_dev_password_change_me}@postgres:5432/langfuse
       NEXTAUTH_URL: ${LANGFUSE_NEXTAUTH_URL:-http://localhost:3100}
@@ -59,7 +59,7 @@ services:
       MCP_SERVER_PORT: 8101
       DATABASE_URL: postgresql://${POSTGRES_USER:-wms_admin}:${POSTGRES_PASSWORD:-wms_dev_password_change_me}@postgres:5432/${POSTGRES_DB:-wms_copilot}
     ports:
-      - "${MCP_SERVER_PORT:-8101}:8101"
+      - "127.0.0.1:${MCP_SERVER_PORT:-8101}:8101"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8101/health', timeout=3)"]
       interval: 10s
@@ -89,7 +89,7 @@ services:
       - ../data/kb_docs:/app/data/kb_docs
       - ../infra/migrations:/app/infra/migrations:ro
     ports:
-      - "${AGENT_API_PORT:-8100}:8100"
+      - "127.0.0.1:${AGENT_API_PORT:-8100}:8100"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/api/health', timeout=5)"]
       interval: 10s
@@ -111,7 +111,7 @@ services:
     volumes:
       - ../evals/reports:/app/evals/reports:ro
     ports:
-      - "3001:3001"
+      - "127.0.0.1:3001:3001"
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 10s
