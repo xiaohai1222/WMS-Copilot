@@ -5,20 +5,26 @@
   "roles": {
     "backend": {
       "title": "后端与 AI 编排（FastAPI / LangGraph / RAG / MCP）",
-      "prefer": ["antigravity", "claude", "codex", "self"],
+      "prefer": ["codex", "cursor", "antigravity", "claude", "self"],
       "scope": ["apps/agent/**", "apps/mcp-server/**", "data/kb_docs/**", "infra/**"],
       "readonly_only": false
     },
     "frontend": {
       "title": "前端工作台（Next.js Agentic UI）",
-      "prefer": ["cursor", "claude", "antigravity", "self"],
+      "prefer": ["cursor", "codex", "claude", "antigravity", "self"],
       "scope": ["apps/web/**"],
       "readonly_only": false
     },
     "reviewer": {
       "title": "独立质检与自动化评测（Code Review / Eval）",
-      "prefer": ["codex", "claude", "antigravity", "self"],
+      "prefer": ["codex", "cursor", "claude", "antigravity", "self"],
       "scope": ["evals/**", "data/eval_dataset.jsonl", "docs/review_*.md"],
+      "readonly_only": false
+    },
+    "tooling": {
+      "title": "工程底座与调度系统（Agent Hub / 控制台 / 脚本）",
+      "prefer": ["codex", "cursor", "antigravity", "self"],
+      "scope": [".agent-hub/**", "dev-control/**", "scripts/**", "docs/05_*"],
       "readonly_only": false
     }
   }

@@ -49,6 +49,10 @@ class AgentState(TypedDict, total=False):
     retrieval_mode: str  # hybrid_rerank | vector_only | hybrid
 
     # 服务端可信身份与租户范围（P1-#1 收口：只由网关注入，不信客户端伪造）
+    workspace_id: int | None
+    user_id: int | None
+    bypass_l1: bool
+    l1_hit_case: dict[str, Any] | None
     operator_id: str
     allowed_tenants: list[str]
 

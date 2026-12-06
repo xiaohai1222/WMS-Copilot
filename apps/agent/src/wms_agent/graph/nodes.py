@@ -1,4 +1,4 @@
-"""LangGraph 7 大核心业务节点实现（路由 / 只读MCP排查 / Hybrid RAG / 提案 / HITL中断 / 写库执行 / 流式汇总）。"""
+"""LangGraph 核心业务节点实现（路由 / 只读MCP排查 / Hybrid RAG / 提案 / HITL中断 / 写库执行 / 流式汇总）。"""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 import uuid
 from decimal import Decimal
 from typing import Any
@@ -18,9 +19,16 @@ from langgraph.config import get_stream_writer
 from langgraph.types import interrupt
 
 from wms_agent.config import settings
+from wms_agent.db import db
 from wms_agent.graph.state import AgentState
 from wms_agent.mcp_client import mcp_client
 from wms_agent.observability import log_event
+from wms_agent.rag.case_retriever import (
+    check_case_capture_suggestion,
+    normalize_query_pattern,
+    record_query_analytics,
+    search_l1_case,
+)
 from wms_agent.rag.retriever import RetrievalMode, retriever
 
 logger = logging.getLogger("wms_agent.graph.nodes")
@@ -254,6 +262,75 @@ def _check_tenant_allowed(
             "message": "当前操作账号无权访问目标租户的数据，已按租户隔离策略拦截。",
         }
     return summary
+
+
+async def case_short_circuit_node(state: AgentState) -> dict[str, Any]:
+    started_at = time.monotonic()
+    query = state.get("user_query", "").strip()
+    workspace_id = state.get("workspace_id")
+    if state.get("bypass_l1") or workspace_id is None or not query:
+        return {"l1_hit_case": None}
+
+    case = await search_l1_case(query, workspace_id, settings.l1_short_circuit_threshold)
+    if case is None:
+        return {"l1_hit_case": None}
+
+    try:
+        updated = await db.fetch_one(
+            """
+            UPDATE resolved_cases SET hit_count = hit_count + 1
+            WHERE id = %s AND workspace_id = %s AND status = 'published'
+            RETURNING hit_count
+            """,
+            (case["id"], workspace_id),
+        )
+    except Exception:
+        logger.warning("更新案例命中次数失败，继续常规处理", exc_info=True)
+        return {"l1_hit_case": None}
+    if updated is None:
+        return {"l1_hit_case": None}
+
+    log_id = await record_query_analytics(
+        workspace_id=workspace_id,
+        query=query,
+        thread_id=state.get("thread_id"),
+        user_id=state.get("user_id"),
+        hit_case_id=case["id"],
+        l1_short_circuited=True,
+        latency_ms=int((time.monotonic() - started_at) * 1000),
+    )
+    notes = case["notes_preview"]
+    hit = {
+        "case_id": case["id"],
+        "title": case["title"],
+        "category": case["category"],
+        "similarity": case["score"],
+        "hit_count": updated["hit_count"],
+        "query_log_id": log_id,
+        "notes_preview": notes,
+    }
+    _emit(
+        "node_status",
+        {"node": "case_short_circuit_node", "status": "done", "label": "已匹配已发布案例"},
+    )
+    _emit("case_hit", hit)
+    chunks = [case["resolution"]]
+    if notes:
+        chunks.append("\n\n**最新批注**\n")
+        chunks.extend(f"\n- {note['content']}" for note in notes)
+    for chunk in chunks:
+        _emit("token", {"content": chunk})
+
+    answer = "".join(chunks)
+    return {
+        "final_answer": answer,
+        "messages": [AIMessage(content=answer)],
+        "l1_hit_case": hit,
+        "citations": [],
+        "pending_action": None,
+        "approval_decision": None,
+        "execution_result": None,
+    }
 
 
 # ============================================================
@@ -1154,6 +1231,26 @@ async def synthesize_node(
             _emit("token", {"content": suffix})
 
     final_answer = "".join(chunks).strip()
+    workspace_id = state.get("workspace_id")
+    if final_answer and not degraded and workspace_id is not None:
+        query = state["user_query"]
+        log_id = await record_query_analytics(
+            workspace_id=workspace_id,
+            query=query,
+            thread_id=state.get("thread_id"),
+            user_id=state.get("user_id"),
+            l1_short_circuited=False,
+            bypass_l1=state.get("bypass_l1", False),
+        )
+        if log_id is not None:
+            _, pattern_key, category = normalize_query_pattern(query)
+            suggestion = await check_case_capture_suggestion(
+                workspace_id, pattern_key, category, query, final_answer,
+                settings.case_suggest_threshold,
+            )
+            if suggestion is not None:
+                _emit("case_suggestion", suggestion)
+
     _emit(
         "node_status",
         {

@@ -26,9 +26,11 @@ from wms_agent.api.auth import (
     get_verified_operator,
     verify_resume_authorization,
 )
+from wms_agent.api.routes_cases import router as cases_router
 from wms_agent.api.routes_v2 import (
     claim_or_update_user_thread,
     ensure_thread_access,
+    resolve_workspace_id,
     router as v2_router,
     serialize_thread_meta,
     touch_thread_preview,
@@ -281,6 +283,7 @@ def create_app() -> FastAPI:
 
     # 挂载 V2.1 认证、工作区、会话元数据变更与 /api/admin/** 管理后台路由
     app.include_router(v2_router)
+    app.include_router(cases_router)
 
     # ============================================================
     # 3. 会话历史与 Checkpointer 状态查询（支持多账号 A/B 严格隔离与断点恢复）
@@ -393,16 +396,20 @@ def create_app() -> FastAPI:
         thread_id = (req.thread_id or "").strip() or f"thread-{uuid.uuid4().hex[:12]}"
         trace_id = f"trace-{uuid.uuid4().hex[:12]}"
         retrieval_mode = req.resolved_retrieval_mode()
+        workspace_id = req.workspace_id
+        if workspace_id is None or operator.user_id is None:
+            workspace_id = await resolve_workspace_id(workspace_id)
 
         if operator.user_id is not None:
             # P0-02 + P1-08 + P0-01：原子认领/续聊（防并发抢占、防接管历史无归属线程、强校验工作区一致）
-            await claim_or_update_user_thread(
+            thread = await claim_or_update_user_thread(
                 thread_id=thread_id,
                 user_id=operator.user_id,
                 owner_operator_id=operator.operator_id,
-                requested_workspace_id=req.workspace_id,
+                requested_workspace_id=workspace_id,
                 message=req.message,
             )
+            workspace_id = thread["workspace_id"]
         else:
             # 匿名兼容路径：严禁触碰任何已有归属或已软删会话
             await ensure_thread_access(
@@ -462,6 +469,9 @@ def create_app() -> FastAPI:
                 "retrieval_mode": retrieval_mode,
                 "operator_id": operator.operator_id,
                 "allowed_tenants": operator.allowed_tenants,
+                "workspace_id": workspace_id,
+                "user_id": operator.user_id,
+                "bypass_l1": bool(req.bypass_l1),
             }
 
             interrupted = False

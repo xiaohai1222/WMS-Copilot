@@ -19,6 +19,7 @@ import {
   fetchThreads,
   patchGroup,
   patchThread,
+  submitCaseFeedback,
   type ThreadPendingAction,
   type ThreadStatePayload,
 } from "@/lib/api";
@@ -31,6 +32,7 @@ import {
   type Scenario,
   type Session,
   type SessionGroupOut,
+  type SseEvent,
   type ThreadMetaOut,
   type TicketPayload,
   type UserMessage,
@@ -310,9 +312,35 @@ function sortSessions(list: Session[]): Session[] {
   });
 }
 
+/** 本地空草稿：尚无消息且无服务端预览，不应进入会话列表。 */
+function isEmptyLocalDraft(session: Session): boolean {
+  return session.messages.length === 0 && !session.lastMessagePreview?.trim();
+}
+
 function pickActiveId(list: Session[], preferred: string | null): string | null {
   if (preferred && list.some((item) => item.id === preferred)) return preferred;
-  return list.find((item) => !item.isArchived)?.id ?? list[0]?.id ?? null;
+  return (
+    list.find((item) => !item.isArchived && !isEmptyLocalDraft(item))?.id ??
+    null
+  );
+}
+
+/** 挂载 case_hit / case_suggestion；其余事件走通用 reducer。 */
+function applyStreamEvent(session: Session, messageId: string, event: SseEvent): Session {
+  if (event.event === "case_hit" || event.event === "case_suggestion") {
+    return {
+      ...session,
+      updatedAt: Date.now(),
+      messages: session.messages.map((message) => {
+        if (message.id !== messageId || message.role !== "assistant") return message;
+        if (event.event === "case_hit") {
+          return { ...message, caseHit: event.data };
+        }
+        return { ...message, caseSuggestion: event.data };
+      }),
+    };
+  }
+  return applyEvent(session, messageId, event);
 }
 
 export function useWorkbench() {
@@ -325,7 +353,21 @@ export function useWorkbench() {
   const [mockPersistReady, setMockPersistReady] = useState(false);
   const [threadsLoading, setThreadsLoading] = useState(false);
   const [threadsError, setThreadsError] = useState<string | null>(null);
+  const threadsErrorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+
+  const reportThreadsError = useCallback((message: string | null) => {
+    if (threadsErrorTimerRef.current) {
+      clearTimeout(threadsErrorTimerRef.current);
+      threadsErrorTimerRef.current = null;
+    }
+    setThreadsError(message);
+    if (!message) return;
+    threadsErrorTimerRef.current = setTimeout(() => {
+      setThreadsError(null);
+      threadsErrorTimerRef.current = null;
+    }, 3000);
+  }, []);
   const historyAbortRef = useRef<AbortController | null>(null);
   const modeRef = useRef(mode);
   const workspaceRef = useRef(workspaceId);
@@ -364,14 +406,14 @@ export function useWorkbench() {
       });
     } catch (error) {
       if (signal?.aborted) return;
-      setThreadsError(error instanceof Error ? error.message : "历史会话加载失败");
+      reportThreadsError(error instanceof Error ? error.message : "历史会话加载失败");
     }
-  }, []);
+  }, [reportThreadsError]);
 
   const loadRemoteThreads = useCallback(
     async (wsId: number, signal?: AbortSignal) => {
       setThreadsLoading(true);
-      setThreadsError(null);
+      reportThreadsError(null);
       try {
         const [rows, remoteGroups] = await Promise.all([
           fetchThreads({ workspaceId: wsId, includeArchived: true, signal }),
@@ -397,12 +439,12 @@ export function useWorkbench() {
         }
       } catch (error) {
         if (signal?.aborted) return;
-        setThreadsError(error instanceof Error ? error.message : "会话列表加载失败");
+        reportThreadsError(error instanceof Error ? error.message : "会话列表加载失败");
       } finally {
         if (!signal?.aborted) setThreadsLoading(false);
       }
     },
-    [loadSessionHistory],
+    [loadSessionHistory, reportThreadsError],
   );
 
   // 切换模式 / 账号 / 工作区：中止请求、清空内存态，再按作用域重新加载
@@ -425,7 +467,7 @@ export function useWorkbench() {
       activeIdRef.current = null;
       setHydrated(false);
       setMockPersistReady(false);
-      setThreadsError(null);
+      reportThreadsError(null);
       setThreadsLoading(false);
 
       if (authStatus !== "ready") return;
@@ -443,8 +485,10 @@ export function useWorkbench() {
         return;
       }
 
-      // Mock：仅在本作用域加载完成后再允许写入 localStorage
-      const restored = restoreSessions(window.localStorage.getItem(SESSION_STORAGE_KEY));
+      // Mock：仅在本作用域加载完成后再允许写入 localStorage；丢弃历史遗留空草稿
+      const restored = restoreSessions(window.localStorage.getItem(SESSION_STORAGE_KEY)).filter(
+        (session) => !isEmptyLocalDraft(session),
+      );
       const restoredGroups = restoreGroups(
         window.localStorage.getItem(SESSION_GROUPS_STORAGE_KEY),
         groupsStorageKey(user?.id, workspaceId),
@@ -455,7 +499,7 @@ export function useWorkbench() {
       setActiveId(nextActive);
       activeIdRef.current = nextActive;
       setThreadsLoading(false);
-      setThreadsError(null);
+      reportThreadsError(null);
       setMockPersistReady(true);
       setHydrated(true);
     });
@@ -464,7 +508,7 @@ export function useWorkbench() {
       cancelled = true;
       listController.abort();
     };
-  }, [authStatus, mode, token, workspaceId, user?.id, scopeKey, loadRemoteThreads]);
+  }, [authStatus, mode, token, workspaceId, user?.id, scopeKey, loadRemoteThreads, reportThreadsError]);
 
   // 仅 Mock 且本作用域 Mock 数据已就绪时才持久化，杜绝 Real 会话污染
   useEffect(() => {
@@ -487,7 +531,7 @@ export function useWorkbench() {
         setSessions((current) =>
           sortSessions(
             current.map((session) =>
-              session.id === sessionId ? applyEvent(session, messageId, event) : session,
+              session.id === sessionId ? applyStreamEvent(session, messageId, event) : session,
             ),
           ),
         );
@@ -498,7 +542,7 @@ export function useWorkbench() {
       setSessions((current) =>
         current.map((session) =>
           session.id === sessionId
-            ? applyEvent(session, messageId, {
+            ? applyStreamEvent(session, messageId, {
                 event: "error",
                 data: { code: "STREAM_INTERRUPTED", message },
               })
@@ -515,7 +559,7 @@ export function useWorkbench() {
   }, []);
 
   const begin = useCallback(
-    (session: Session, content: string, scenarioId?: string) => {
+    (session: Session, content: string, scenarioId?: string, options?: { bypassL1?: boolean }) => {
       const userMessage = createUser(content);
       const assistant = createAssistant();
       const titled = session.messages.length === 0 ? content.slice(0, 24) : session.title;
@@ -540,6 +584,7 @@ export function useWorkbench() {
         threadId: session.id,
         scenarioId: scenarioId ?? session.scenarioId,
         workspaceId: nextSession.workspaceId,
+        bypassL1: options?.bypassL1,
       });
     },
     [consume],
@@ -611,12 +656,66 @@ export function useWorkbench() {
     [consume, sessions],
   );
 
+  const confirmCaseHit = useCallback(
+    async (messageId: string, caseId: number, queryLogId: number | null) => {
+      try {
+        if (modeRef.current === "real") {
+          await submitCaseFeedback(caseId, {
+            action: "confirm",
+            query_log_id: queryLogId,
+          });
+        }
+        setSessions((current) =>
+          current.map((session) => ({
+            ...session,
+            messages: session.messages.map((message) => {
+              if (message.id !== messageId || message.role !== "assistant") return message;
+              return { ...message, caseConfirmed: true };
+            }),
+            updatedAt: Date.now(),
+          })),
+        );
+      } catch (error) {
+        reportThreadsError(error instanceof Error ? error.message : "案例确认失败");
+      }
+    },
+    [reportThreadsError],
+  );
+
+  const resendBypassL1 = useCallback(
+    async (userQuery: string, caseId: number, queryLogId: number | null) => {
+      const text = userQuery.trim();
+      if (!text) return;
+
+      try {
+        if (modeRef.current === "real") {
+          await submitCaseFeedback(caseId, {
+            action: "bypass",
+            query_log_id: queryLogId,
+          });
+        }
+      } catch (error) {
+        reportThreadsError(error instanceof Error ? error.message : "案例反馈提交失败");
+        return;
+      }
+
+      const current = sessions.find((session) => session.id === activeId);
+      begin(
+        current ?? createSession(text.slice(0, 24), { workspaceId }),
+        text,
+        current?.scenarioId,
+        { bypassL1: true },
+      );
+    },
+    [activeId, begin, reportThreadsError, sessions, workspaceId],
+  );
+
   const newChat = useCallback(() => {
     abortRef.current?.abort();
-    const session = createSession("新的排查", { workspaceId });
-    setSessions((current) => sortSessions([session, ...current]).slice(0, 50));
-    setActiveId(session.id);
-  }, [workspaceId]);
+    // Lazy Draft：不插入空会话，进入右侧欢迎页，首条消息发送时再真正建 Session
+    setActiveId(null);
+    activeIdRef.current = null;
+  }, []);
 
   const selectSession = useCallback(
     (sessionId: string) => {
@@ -656,10 +755,10 @@ export function useWorkbench() {
             current.map((item) => (item.id === sessionId ? snapshot : item)),
           );
         }
-        setThreadsError(error instanceof Error ? error.message : "重命名失败");
+        reportThreadsError(error instanceof Error ? error.message : "重命名失败");
       }
     }
-  }, []);
+  }, [reportThreadsError]);
 
   const togglePinSession = useCallback(async (sessionId: string) => {
     let previous: Session | undefined;
@@ -683,10 +782,10 @@ export function useWorkbench() {
             sortSessions(current.map((item) => (item.id === sessionId ? snapshot : item))),
           );
         }
-        setThreadsError(error instanceof Error ? error.message : "置顶更新失败");
+        reportThreadsError(error instanceof Error ? error.message : "置顶更新失败");
       }
     }
-  }, []);
+  }, [reportThreadsError]);
 
   const toggleArchiveSession = useCallback(async (sessionId: string) => {
     let previous: Session | undefined;
@@ -725,10 +824,10 @@ export function useWorkbench() {
           );
           setActiveId(previousActive);
         }
-        setThreadsError(error instanceof Error ? error.message : "归档更新失败");
+        reportThreadsError(error instanceof Error ? error.message : "归档更新失败");
       }
     }
-  }, []);
+  }, [reportThreadsError]);
 
   const deleteSession = useCallback(
     async (sessionId: string) => {
@@ -738,41 +837,54 @@ export function useWorkbench() {
         removed = current.find((session) => session.id === sessionId);
         return current.filter((session) => session.id !== sessionId);
       });
-      if (modeRef.current === "real") {
+
+      const localDraft = removed ? isEmptyLocalDraft(removed) : false;
+
+      if (modeRef.current === "real" && !localDraft) {
         try {
           await deleteThread(sessionId);
         } catch (error) {
-          if (removed) {
+          const message = error instanceof Error ? error.message : "删除失败";
+          // 404 / 不存在：视为已删除，不回滚、不报错
+          if (/\b404\b/.test(message) || /不存在|not found/i.test(message)) {
+            /* keep removed */
+          } else if (removed) {
             const snapshot = removed;
             setSessions((current) => sortSessions([snapshot, ...current]));
-            if (wasActive) setActiveId(sessionId);
+            if (wasActive) {
+              setActiveId(sessionId);
+              activeIdRef.current = sessionId;
+            }
+            reportThreadsError(message);
+            return;
+          } else {
+            reportThreadsError(message);
+            return;
           }
-          setThreadsError(error instanceof Error ? error.message : "删除失败");
-          return;
         }
       }
+
       if (wasActive) {
-        const session = createSession("新的排查", { workspaceId });
-        setSessions((current) => sortSessions([session, ...current]).slice(0, 50));
-        setActiveId(session.id);
+        setActiveId(null);
+        activeIdRef.current = null;
       }
     },
-    [activeId, workspaceId],
+    [activeId, reportThreadsError],
   );
 
   const createSessionGroup = useCallback(
     async (name: string): Promise<boolean> => {
       const nextName = normalizeGroupName(name);
       if (!nextName) {
-        setThreadsError("分组名称需为 1～20 个字");
+        reportThreadsError("分组名称需为 1～20 个字");
         return false;
       }
       if (groupsRef.current.length >= MAX_SESSION_GROUPS_PER_WORKSPACE) {
-        setThreadsError(`每个工作区最多 ${MAX_SESSION_GROUPS_PER_WORKSPACE} 个分组`);
+        reportThreadsError(`每个工作区最多 ${MAX_SESSION_GROUPS_PER_WORKSPACE} 个分组`);
         return false;
       }
       if (workspaceId == null) {
-        setThreadsError("请先选择工作区");
+        reportThreadsError("请先选择工作区");
         return false;
       }
 
@@ -780,10 +892,10 @@ export function useWorkbench() {
         try {
           const created = await createGroup({ workspace_id: workspaceId, name: nextName });
           setGroups((current) => [...current, created]);
-          setThreadsError(null);
+          reportThreadsError(null);
           return true;
         } catch (error) {
-          setThreadsError(error instanceof Error ? error.message : "创建分组失败");
+          reportThreadsError(error instanceof Error ? error.message : "创建分组失败");
           return false;
         }
       }
@@ -797,16 +909,16 @@ export function useWorkbench() {
         updated_at: now,
       };
       setGroups((current) => [...current, mockGroup]);
-      setThreadsError(null);
+      reportThreadsError(null);
       return true;
     },
-    [workspaceId],
+    [workspaceId, reportThreadsError],
   );
 
   const renameSessionGroup = useCallback(async (groupId: number, name: string): Promise<boolean> => {
     const nextName = normalizeGroupName(name);
     if (!nextName) {
-      setThreadsError("分组名称需为 1～20 个字");
+      reportThreadsError("分组名称需为 1～20 个字");
       return false;
     }
     let previous: SessionGroupOut | undefined;
@@ -822,20 +934,20 @@ export function useWorkbench() {
       try {
         const updated = await patchGroup(groupId, { name: nextName });
         setGroups((current) => current.map((item) => (item.id === groupId ? updated : item)));
-        setThreadsError(null);
+        reportThreadsError(null);
         return true;
       } catch (error) {
         if (previous) {
           const snapshot = previous;
           setGroups((current) => current.map((item) => (item.id === groupId ? snapshot : item)));
         }
-        setThreadsError(error instanceof Error ? error.message : "重命名分组失败");
+        reportThreadsError(error instanceof Error ? error.message : "重命名分组失败");
         return false;
       }
     }
-    setThreadsError(null);
+    reportThreadsError(null);
     return true;
-  }, []);
+  }, [reportThreadsError]);
 
   const removeSessionGroup = useCallback(async (groupId: number): Promise<boolean> => {
     let previousGroups: SessionGroupOut[] = [];
@@ -853,18 +965,18 @@ export function useWorkbench() {
     if (modeRef.current === "real") {
       try {
         await deleteGroup(groupId);
-        setThreadsError(null);
+        reportThreadsError(null);
         return true;
       } catch (error) {
         setGroups(previousGroups);
         setSessions(previousSessions);
-        setThreadsError(error instanceof Error ? error.message : "删除分组失败");
+        reportThreadsError(error instanceof Error ? error.message : "删除分组失败");
         return false;
       }
     }
-    setThreadsError(null);
+    reportThreadsError(null);
     return true;
-  }, []);
+  }, [reportThreadsError]);
 
   const moveSessionToGroup = useCallback(async (sessionId: string, groupId: number | null) => {
     let previous: Session | undefined;
@@ -877,7 +989,7 @@ export function useWorkbench() {
     if (modeRef.current === "real") {
       try {
         await patchThread(sessionId, { group_id: groupId });
-        setThreadsError(null);
+        reportThreadsError(null);
       } catch (error) {
         if (previous) {
           const snapshot = previous;
@@ -885,10 +997,10 @@ export function useWorkbench() {
             current.map((item) => (item.id === sessionId ? snapshot : item)),
           );
         }
-        setThreadsError(error instanceof Error ? error.message : "移动分组失败");
+        reportThreadsError(error instanceof Error ? error.message : "移动分组失败");
       }
     }
-  }, []);
+  }, [reportThreadsError]);
 
   const activeSession = sessions.find((session) => session.id === activeId) ?? null;
 
@@ -915,6 +1027,8 @@ export function useWorkbench() {
     sendMessage,
     retry,
     submitApproval,
+    confirmCaseHit,
+    resendBypassL1,
     newChat,
     reloadThreads: () => {
       if (workspaceId != null && mode === "real") void loadRemoteThreads(workspaceId);

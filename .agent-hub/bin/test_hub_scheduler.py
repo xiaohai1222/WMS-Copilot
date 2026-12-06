@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -25,6 +27,7 @@ import hub  # noqa: E402
 DEFAULT_REGISTRY = {
     "agents": {
         "antigravity": {
+            "weight": 20,
             "display_name": "Antigravity",
             "kind": "host_or_cli",
             "detect_commands": ["agy"],
@@ -33,6 +36,7 @@ DEFAULT_REGISTRY = {
             "capabilities": ["backend", "frontend", "reviewer"],
         },
         "codex": {
+            "weight": 40,
             "display_name": "Codex CLI",
             "kind": "cli",
             "detect_commands": ["codex"],
@@ -42,6 +46,7 @@ DEFAULT_REGISTRY = {
             "capabilities": ["backend", "reviewer"],
         },
         "claude": {
+            "weight": 30,
             "display_name": "Claude CLI",
             "kind": "cli",
             "detect_commands": ["claude"],
@@ -50,6 +55,7 @@ DEFAULT_REGISTRY = {
             "capabilities": ["backend", "frontend", "reviewer"],
         },
         "cursor": {
+            "weight": 40,
             "display_name": "Cursor CLI",
             "kind": "cli",
             "detect_commands": ["cursor-agent"],
@@ -130,6 +136,177 @@ class HubSchedulerTestBase(unittest.TestCase):
         return mock.patch.object(hub, "_find_binary", side_effect=fake_find)
 
 
+class TestFileLeases(HubSchedulerTestBase):
+    def test_infer_concrete_paths_and_scope_priority(self) -> None:
+        prompt = "修改 `.agent-hub/bin/hub.py`、scripts\\check.ps1 和 .agent-hub/bin/hub.py。"
+        paths = [".agent-hub/bin/hub.py", "scripts/check.ps1"]
+        self.assertEqual(hub._extract_prompt_paths(prompt), paths)
+        self.assertEqual(hub._extract_prompt_paths(prompt, limit=1), paths[:1])
+        self.assertEqual(hub._extract_prompt_paths(prompt, limit=0), [])
+        self.assertEqual(hub._resolve_lock_scope(["scripts/**"], [], prompt), paths)
+        self.assertEqual(hub._resolve_lock_scope([], ["scripts/own.py"], prompt), ["scripts/own.py"])
+        self.assertEqual(hub._resolve_lock_scope(["scripts/**"], [], "运行测试"), ["scripts/**"])
+
+    def test_disjoint_runs_and_wait_timeout(self) -> None:
+        first = hub.acquire_file_lock("first", "tooling", "codex", ["scripts/a.py"])
+        self.assertTrue(first["ok"])
+        second = hub.acquire_file_lock("second", "tooling", "claude", ["scripts/b.py"])
+        self.assertTrue(second["ok"])
+        self.assertEqual(second["blocked_files"], ["scripts/a.py"])
+
+        with mock.patch.object(hub.time, "sleep", wraps=time.sleep) as sleep:
+            result = hub.acquire_file_lock(
+                "third", "tooling", "cursor", ["scripts/a.py"], wait_timeout=0.06, poll_interval=0.01
+            )
+        sleep.assert_called()
+        self.assertEqual(result["error_code"], "LOCK_CONFLICT")
+        self.assertEqual(result["conflicts"], ["first"])
+        runs = {run["run_id"]: run for run in hub.load_active_runs()["runs"]}
+        self.assertEqual(runs["third"]["status"], "failed")
+        self.assertEqual(runs["third"]["blocked_by"], [])
+        self.assertEqual(runs["first"]["workspace_mode"], "shared")
+
+    def test_waiter_takes_lock_after_release(self) -> None:
+        hub.acquire_file_lock("owner", "tooling", "codex", ["scripts/a.py"])
+        result = {}
+        waiter = threading.Thread(target=lambda: result.update(hub.acquire_file_lock(
+            "waiter", "tooling", "claude", ["scripts/a.py"], wait_timeout=3, poll_interval=0.01
+        )))
+        waiter.start()
+        try:
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                waiting = [run for run in hub.load_active_runs()["runs"]
+                           if run["run_id"] == "waiter"]
+                if waiting:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(waiting[0]["status"], "waiting_lock")
+            self.assertEqual(waiting[0]["blocked_by"], ["owner"])
+            self.assertTrue(hub.force_release_lock("owner"))
+            self.assertFalse(hub.force_release_lock("owner"))
+        finally:
+            waiter.join(timeout=4)
+        self.assertTrue(result["ok"])
+
+    def test_prune_runs_completed_clears_timeout_keeps_active(self) -> None:
+        hub._upsert_active_run({
+            "run_id": "keep_running", "status": "running", "pid": 201,
+            "heartbeat_ts": time.time(), "lock_scope": ["scripts/a.py"],
+        })
+        hub._upsert_active_run({
+            "run_id": "keep_waiting", "status": "waiting_lock", "pid": 202,
+            "heartbeat_ts": time.time(), "blocked_by": ["keep_running"],
+        })
+        hub._upsert_active_run({
+            "run_id": "drop_timeout", "status": "timeout", "pid": 203,
+            "ended_at": "2026-12-06 15:00:00", "returncode": 124,
+        })
+        hub._upsert_active_run({
+            "run_id": "drop_error", "status": "error", "pid": 204,
+            "ended_at": "2026-12-06 15:01:00",
+        })
+        result = hub.prune_runs("completed")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["mode"], "completed")
+        self.assertEqual(result["deleted"], 2)
+        self.assertCountEqual(result["deleted_run_ids"], ["drop_timeout", "drop_error"])
+        remaining = {run["run_id"]: run for run in hub.load_active_runs()["runs"]}
+        self.assertIn("keep_running", remaining)
+        self.assertIn("keep_waiting", remaining)
+        self.assertNotIn("drop_timeout", remaining)
+        self.assertNotIn("drop_error", remaining)
+        # stale 模式仍只清 abandoned / lock_timeout，不影响 timeout 之外的活跃记录
+        hub._upsert_active_run({
+            "run_id": "drop_abandoned", "status": "abandoned", "pid": 205,
+        })
+        hub._upsert_active_run({
+            "run_id": "stay_failed", "status": "failed", "pid": 206,
+        })
+        stale = hub.prune_runs("stale")
+        self.assertTrue(stale["ok"])
+        self.assertEqual(stale["deleted"], 1)
+        self.assertEqual(stale["deleted_run_ids"], ["drop_abandoned"])
+        after_stale = {run["run_id"] for run in hub.load_active_runs()["runs"]}
+        self.assertIn("stay_failed", after_stale)
+        self.assertIn("keep_running", after_stale)
+
+    def test_reap_dead_and_expired_runs_before_acquisition(self) -> None:
+        with mock.patch.object(hub, "_is_pid_alive", side_effect=lambda pid: pid != 101):
+            hub._upsert_active_run({
+                "run_id": "dead", "status": "running", "pid": 101,
+                "heartbeat_ts": time.time(), "lock_scope": ["scripts/a.py"],
+            })
+            hub._upsert_active_run({
+                "run_id": "expired", "status": "waiting_lock", "pid": 102,
+                "heartbeat_ts": time.time() - 61, "blocked_by": ["dead"],
+            })
+            result = hub.acquire_file_lock("fresh", "tooling", "codex", ["scripts/a.py"])
+        self.assertTrue(result["ok"])
+        runs = {run["run_id"]: run for run in hub.load_active_runs()["runs"]}
+        self.assertEqual(runs["dead"]["status"], "abandoned")
+        self.assertEqual(runs["expired"]["status"], "abandoned")
+        self.assertEqual(runs["expired"]["blocked_by"], [])
+
+    def test_wait_cycle_is_rejected(self) -> None:
+        hub.acquire_file_lock("owner", "tooling", "codex", ["scripts/a.py"])
+        hub._upsert_active_run({"run_id": "owner", "blocked_by": ["waiter"]})
+        result = hub.acquire_file_lock("waiter", "tooling", "claude", ["scripts/a.py"])
+        self.assertEqual(result["error_code"], "LOCK_DEADLOCK")
+        self.assertEqual(result["conflicts"], ["owner"])
+
+    def test_partial_output_refreshes_idle_timer_and_audits_diff(self) -> None:
+        registry = json.loads(self.registry_path.read_text(encoding="utf-8"))
+        registry["agents"]["codex"]["dispatch_cmd"] = [
+            "{bin}", "-u", "-c",
+            "import time; exec(\"for i in range(12): print('x', end='', flush=True); time.sleep(0.05)\")",
+        ]
+        self.registry_path.write_text(json.dumps(registry), encoding="utf-8")
+        with (
+            self._mock_binaries({"codex": sys.executable}),
+            mock.patch.object(hub, "_dispatch_diff_files", side_effect=[
+                {"apps/preexisting.py"}, {"apps/preexisting.py", "apps/extra.py", "evals/current.py"},
+            ]),
+        ):
+            code, result = hub.execute_dispatch(
+                "reviewer", "检查 evals/current.py", host="antigravity", forced_agent="codex",
+                timeout=5, idle_timeout=0.4,
+            )
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["output_tail"], "x" * 12)
+        self.assertEqual(result["out_of_scope_files"], ["apps/extra.py"])
+        run = next(run for run in hub.load_active_runs()["runs"] if run["run_id"] == result["run_id"])
+        self.assertGreater(run["last_output_ts"], run["started_ts"])
+        self.assertEqual(run["out_of_scope_files"], ["apps/extra.py"])
+
+    def test_silent_process_stalls_and_releases_lease(self) -> None:
+        args = hub.build_parser().parse_args(["dispatch", "--role", "reviewer"])
+        self.assertEqual(args.idle_timeout, 180)
+        self.assertEqual(args.wait_timeout, 60)
+        registry = json.loads(self.registry_path.read_text(encoding="utf-8"))
+        registry["agents"]["codex"]["dispatch_cmd"] = [
+            "{bin}", "-c", "import time; time.sleep(30)",
+        ]
+        self.registry_path.write_text(json.dumps(registry), encoding="utf-8")
+        hub.acquire_file_lock("parallel", "reviewer", "claude", ["evals/other.py"])
+        with self._mock_binaries({"codex": sys.executable}):
+            code, result = hub.execute_dispatch(
+                "reviewer", "检查 evals/current.py", host="antigravity", forced_agent="codex",
+                timeout=5, idle_timeout=0.2,
+            )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(result["error_code"], "STALLED_NO_OUTPUT")
+        self.assertIn("无输出卡死", result["output_tail"])
+        run = next(run for run in hub.load_active_runs()["runs"] if run["run_id"] == result["run_id"])
+        self.assertEqual(run["status"], "stalled")
+        self.assertFalse(hub._is_pid_alive(run["pid"]))
+        prompt = next(self.runs_dir.glob("*.prompt.md")).read_text(encoding="utf-8")
+        self.assertIn("[当前被其他并发任务锁定的禁碰文件清单]\n- evals/other.py", prompt)
+        self.assertTrue(hub.acquire_file_lock(
+            "next", "reviewer", "codex", ["evals/current.py"], on_conflict="fail"
+        )["ok"])
+
+
 class TestConcurrencyAndProbe(HubSchedulerTestBase):
     """① 并发槽位读取、覆盖、clamp 校验与活跃槽位统计。"""
 
@@ -174,10 +351,116 @@ class TestConcurrencyAndProbe(HubSchedulerTestBase):
             self.assertEqual(probe3["agents"]["claude"]["max_concurrency"], 1)
 
 
+class TestAgentWeightsAndUsage(HubSchedulerTestBase):
+    def test_probe_weight_components_and_excluded_agents(self) -> None:
+        hub.set_agent_weight("codex", 80, "local")
+        hub.set_quota_level("codex", "yellow")
+        usage = {"external": {"codex": {"dispatch_5h": 2}, "antigravity_subagent": {"dispatch_5h": 1}}}
+        running = {"runs": [{"agent": "codex", "status": "running"}]}
+        with (
+            self._mock_binaries({"codex": "/bin/codex", "cursor-agent": "/bin/cursor-agent"}),
+            mock.patch.object(hub, "_get_usage_summary_cached", return_value=usage),
+            mock.patch.object(hub, "load_active_runs", return_value=running),
+        ):
+            hub.set_cooldown("cursor", seconds=60)
+            agents = hub.probe_agents("antigravity")["agents"]
+            codex = 80 * 0.4 * 0.5 / 1.3
+            host = 20 * 0.75 / 1.15
+            self.assertEqual(agents["codex"]["weight"], 80)
+            self.assertEqual(agents["codex"]["default_weight"], 40)
+            self.assertAlmostEqual(agents["codex"]["effective_weight"], codex)
+            self.assertAlmostEqual(agents["antigravity"]["effective_weight"], host)
+            self.assertEqual(agents["codex"]["effective_share_pct"], round(100 * codex / (codex + host), 1))
+            for aid in ("claude", "cursor"):
+                self.assertEqual(agents[aid]["effective_weight"], 0.0)
+                self.assertEqual(agents[aid]["effective_share_pct"], 0.0)
+
+            hub.set_quota_level("codex", "red")
+            hub.update_local_override(lambda override: override.update(disabled_agents=["antigravity"]))
+            agents = hub.probe_agents("antigravity")["agents"]
+            self.assertTrue(all(info["effective_share_pct"] == 0.0 for info in agents.values()))
+            self.assertIsNone(hub.compute_plan("antigravity")["assignments"]["backend"]["assigned_to"])
+
+    def test_weight_storage_scope_and_validation(self) -> None:
+        hub.set_agent_weight("codex", 0, "local")
+        self.assertEqual(hub.get_agent_weight("codex", hub.load_registry(), hub.load_local_override()), 0)
+        hub.set_agent_weight("codex", 75, "repo")
+        self.assertNotIn("codex", hub.load_local_override()["agent_weights"])
+        self.assertEqual(hub.load_registry()["agents"]["codex"]["weight"], 75)
+        for invalid in (True, -1, 101, 2.0, "2"):
+            with self.assertRaises(ValueError):
+                hub.set_agent_weight("codex", invalid, "local")
+        with self.assertRaises(ValueError):
+            hub.set_agent_weight("codex", 10, "invalid")
+        with self.assertRaises(KeyError):
+            hub.set_agent_weight("missing", 10, "local")
+
+    def test_agent_weight_endpoint_returns_updated_state(self) -> None:
+        import ui_server
+
+        handler = ui_server.HubUIHandler.__new__(ui_server.HubUIHandler)
+        handler.path = "/api/config/agent-weight"
+        handler._read_json_body = mock.Mock(return_value={
+            "agent_id": "codex", "weight": 65, "save_scope": "local", "host": "antigravity",
+        })
+        handler._send_json = mock.Mock()
+        with mock.patch.object(hub, "read_handoff", return_value=""):
+            handler.do_POST()
+            status, state = handler._send_json.call_args.args
+            self.assertEqual(status, 200)
+            self.assertTrue(state["ok"])
+            self.assertEqual(state["probe"]["host"], "antigravity")
+            self.assertEqual(state["probe"]["agents"]["codex"]["weight"], 65)
+            self.assertIn("plan", state)
+            self.assertIn("active_runs", state)
+
+            handler._read_json_body.return_value["weight"] = True
+            handler.do_POST()
+            self.assertEqual(handler._send_json.call_args.args[0], 400)
+            handler._read_json_body.return_value.update(agent_id="missing", weight=65)
+            handler.do_POST()
+            self.assertEqual(handler._send_json.call_args.args[0], 404)
+
+    def test_external_usage_recovers_logs_after_lane_is_cleared(self) -> None:
+        import datetime as dt
+        import usage_stats
+
+        now = int(time.time())
+        self.runs_dir.mkdir()
+        logs = {}
+        for hours, suffix, duration in (
+            (1, "backend_codex_ab12", 12),
+            (8, "task_with_underscores_backend_codex_cd34", 5000),
+            (25, "backend_codex_ef56", 60),
+            (2, "backend_cursor_gh78", -10),
+        ):
+            started = now - hours * 3600
+            stamp = dt.datetime.fromtimestamp(started).strftime("%Y%m%d_%H%M%S")
+            path = self.runs_dir / f"{stamp}_{suffix}.log"
+            path.touch()
+            os.utime(path, (started + duration, started + duration))
+            logs[hours] = path
+        self.live_log_path.touch()
+        (self.runs_dir / "20261399_120000_backend_codex_bad.log").touch()
+        active = {"agent": "codex", "started_ts": now - 3600, "duration_seconds": 25, "log_file": str(logs[1])}
+        with mock.patch.object(hub, "load_active_runs", return_value={"runs": [active]}):
+            self.assertEqual(usage_stats._summarize_external_runs(now)["codex"], {
+                "dispatch_5h": 1, "dispatch_24h": 2, "duration_seconds_24h": 3625.0,
+            })
+
+        self.active_runs_path.write_text('{"runs": []}', encoding="utf-8")
+        recovered = usage_stats._summarize_external_runs(now)
+        self.assertEqual(recovered["codex"], {
+            "dispatch_5h": 1, "dispatch_24h": 2, "duration_seconds_24h": 3612.0,
+        })
+        self.assertEqual(recovered["cursor"]["duration_seconds_24h"], 0.0)
+
+
 class TestDynamicCapabilityRoutingAndLoadBalancing(HubSchedulerTestBase):
     """② 动态能力路由（Cursor 勾上 backend 后与 Antigravity / Codex 负载均衡）。"""
 
     def test_cursor_enabled_for_backend_receives_overflow_tasks(self) -> None:
+        hub.set_external_first(False)
         # 模拟本机：host=antigravity，在线外部 CLI=codex + cursor（claude 未装）
         # 并通过 local.override.json 给 cursor 勾上 backend 能力、调整槽位上限验证溢出
         ov = hub.load_local_override()
@@ -202,13 +485,13 @@ class TestDynamicCapabilityRoutingAndLoadBalancing(HubSchedulerTestBase):
         tasks = res["waves"][0]["tasks"]
         assigned_seq = [t["assigned_to"] for t in tasks]
 
-        # 候选顺序：antigravity (2) -> codex (2) -> cursor (2)，第 7 个三者负载比均为 1.0，回到首选 antigravity
+        # Codex 与 Cursor 同分，按 prefer 顺序分配；总控接手溢出任务。
         self.assertEqual(
             assigned_seq,
-            ["antigravity", "antigravity", "codex", "codex", "cursor", "cursor", "antigravity"],
+            ["codex", "codex", "cursor", "cursor", "antigravity", "antigravity", "codex"],
         )
         # 检查 execution_mode 与 fallback_candidates
-        t5 = tasks[4]
+        t5 = tasks[2]
         self.assertEqual(t5["assigned_to"], "cursor")
         self.assertEqual(t5["execution_mode"], "dispatch_cli")
         self.assertIn("codex", t5["fallback_candidates"])
@@ -216,8 +499,8 @@ class TestDynamicCapabilityRoutingAndLoadBalancing(HubSchedulerTestBase):
 
         # 检查负载均衡汇总
         summary = res["agent_load_summary"]
-        self.assertEqual(summary["antigravity"]["assigned"], 3)
-        self.assertEqual(summary["codex"]["assigned"], 2)
+        self.assertEqual(summary["antigravity"]["assigned"], 2)
+        self.assertEqual(summary["codex"]["assigned"], 3)
         self.assertEqual(summary["cursor"]["assigned"], 2)
 
 
@@ -297,6 +580,7 @@ class TestRunPlanParallelAndFailover(HubSchedulerTestBase):
     """⑤ run_plan 多线程并发执行、Failover 故障转移、host_self 与越界告警。"""
 
     def test_parallel_cli_failover_host_pending_and_boundary_violation(self) -> None:
+        hub.set_external_first(False)
         # 让 host=antigravity，在线 CLI=codex, claude, cursor
         ov = hub.load_local_override()
         ov["agent_capabilities_overrides"] = {
@@ -512,7 +796,76 @@ class TestQuotaCooldownAndComplexityRouting(HubSchedulerTestBase):
         # 旧版 override 文件无新字段
         self.override_path.write_text(json.dumps({"default_host": "antigravity"}), encoding="utf-8")
         self.assertEqual(hub.get_quota_level("cursor"), "green")
-        self.assertEqual(self._backend_pool(None)[0], "antigravity")
+        self.assertTrue(hub.get_external_first())
+        self.assertEqual(self._backend_pool(None)[0], "codex")
+
+    def test_external_first_balances_recent_dispatches_and_includes_host(self) -> None:
+        override = hub.load_local_override()
+        override["agent_capabilities_overrides"] = {"cursor": ["backend"]}
+        override["role_prefer_overrides"] = {"backend": ["codex", "cursor", "self"]}
+        hub.save_local_override(override)
+        usage = {"external": {"codex": {"dispatch_5h": 8}, "cursor": {"dispatch_5h": 2}}}
+        with (
+            self._mock_binaries(self.BINS),
+            mock.patch.object(hub, "_get_usage_summary_cached", return_value=usage),
+        ):
+            plan = hub.compute_plan(host="antigravity")
+            self.assertTrue(plan["external_first"])
+            self.assertEqual(plan["assignments"]["backend"]["assigned_to"], "cursor")
+            self.assertIn("动态权重 30.77", plan["assignments"]["backend"]["decision_trace"][0])
+            for complexity in ("low", "medium", "high"):
+                with self.subTest(complexity=complexity):
+                    self.assertEqual(self._backend_pool(complexity), ["cursor", "codex", "antigravity"])
+
+            hub.set_quota_level("codex", "yellow")
+            self.assertEqual(self._backend_pool("medium"), ["cursor", "antigravity", "codex"])
+            hub.set_cooldown("cursor", seconds=600)
+            self.assertEqual(self._backend_pool("high"), ["antigravity", "codex"])
+            hub.set_cooldown("codex", seconds=600)
+            plan = hub.compute_plan(host="antigravity")
+            self.assertEqual(plan["online_cli_workers"], [])
+            self.assertEqual(plan["assignments"]["backend"]["assigned_to"], "antigravity")
+
+    def test_extract_prompt_paths_filters_css_and_ratios(self) -> None:
+        prompt = (
+            "样式类 .topbar .brand-dot .slot-badge.busy .agent-card.is-host "
+            "比值 13px/1.45；真实路径 .agent-hub/ui/index.html 与 apps/agent/app.py "
+            "以及点文件 .env .gitignore"
+        )
+        paths = hub._extract_prompt_paths(prompt)
+        self.assertEqual(
+            paths,
+            [".agent-hub/ui/index.html", "apps/agent/app.py", ".env", ".gitignore"],
+        )
+        self.assertNotIn(".topbar", paths)
+        self.assertNotIn(".brand-dot", paths)
+        self.assertNotIn(".slot-badge.busy", paths)
+        self.assertNotIn(".agent-card.is-host", paths)
+        self.assertTrue(all("1.45" not in p and "13px" not in p for p in paths))
+
+    def test_codex_network_stalled_detects_reconnect_errors(self) -> None:
+        self.assertFalse(hub._codex_network_stalled([]))
+        self.assertFalse(hub._codex_network_stalled(["ok\n", "tokens used\n"]))
+        self.assertTrue(
+            hub._codex_network_stalled(
+                ["stream...\n", "ERROR: Reconnecting... waiting for network\n"]
+            )
+        )
+        self.assertTrue(
+            hub._codex_network_stalled(["retry\n", "ERROR: Reconnecting... 5/5\n"])
+        )
+
+    def test_config_cli_set_external_first(self) -> None:
+        parser = hub.build_parser()
+        for enabled in ("false", "true"):
+            args = parser.parse_args(["config", "set-external-first", "--enabled", enabled])
+            self.assertEqual(args.func(args), 0)
+            self.assertIs(hub.get_external_first(), enabled == "true")
+        with self._mock_binaries(self.BINS):
+            hub.set_external_first(False)
+            plan = hub.compute_plan(host="antigravity")
+            self.assertFalse(plan["external_first"])
+            self.assertEqual(plan["assignments"]["backend"]["assigned_to"], "codex")
 
     def test_config_cli_set_quota_and_clear_cooldown(self) -> None:
         parser = hub.build_parser()
@@ -540,21 +893,15 @@ class TestQuotaCooldownAndComplexityRouting(HubSchedulerTestBase):
         hub.set_cooldown("codex", until=time.time() - 1)  # 已过期自动恢复
         self.assertIn("codex", self._backend_pool("medium"))
 
-    def test_low_prefers_green_then_host(self) -> None:
-        self.assertEqual(self._backend_pool("low")[0], "antigravity")
+    def test_all_complexities_use_weight_and_skip_red(self) -> None:
+        hub.set_external_first(False)
+        hub.set_agent_weight("antigravity", 100, "local")
+        for complexity in ("low", "medium", "high"):
+            self.assertEqual(self._backend_pool(complexity)[0], "antigravity")
         hub.set_quota_level("antigravity", "yellow")
-        self.assertEqual(self._backend_pool("low")[0], "codex")
-
-    def test_medium_overflows_when_first_is_yellow(self) -> None:
-        self.assertEqual(self._backend_pool("medium")[0], "antigravity")
-        hub.set_quota_level("antigravity", "yellow")
-        self.assertEqual(self._backend_pool("medium")[0], "codex")
-
-    def test_high_keeps_flagship_on_yellow_demotes_on_red(self) -> None:
-        hub.set_quota_level("antigravity", "yellow")
-        self.assertEqual(self._backend_pool("high")[0], "antigravity")
+        self.assertEqual(self._backend_pool("high"), ["antigravity", "codex"])
         hub.set_quota_level("antigravity", "red")
-        self.assertEqual(self._backend_pool("high")[0], "codex")
+        self.assertEqual(self._backend_pool("high"), ["codex"])
 
     def test_invalid_complexity_rejected(self) -> None:
         with self._mock_binaries(self.BINS):
@@ -796,6 +1143,580 @@ class TestSoftThresholdAutoDegrade(HubSchedulerTestBase):
 
         with self.assertRaises(ValueError):
             hub.set_quota_threshold("antigravity", -1)
+
+
+class TestR1LockParsingAndRealtimeCooldown(HubSchedulerTestBase):
+    """⑧ R1 阻塞项修复：ISO/epoch 冷却解析、损坏 JSON 防护与 run_plan 实时冷却跳过。"""
+
+    def test_parse_cooldown_until_iso_and_invalid_values(self) -> None:
+        future_utc = hub.dt.datetime.now(hub.dt.timezone.utc) + hub.dt.timedelta(minutes=15)
+        iso_z = future_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        iso_tz = (future_utc + hub.dt.timedelta(hours=8)).strftime("%Y-%m-%dT%H:%M:%S+08:00")
+        iso_naive = (hub.dt.datetime.now() + hub.dt.timedelta(minutes=15)).isoformat(timespec="seconds")
+
+        now_ts = time.time()
+        self.assertGreater(hub.parse_cooldown_until(iso_z), now_ts)
+        self.assertGreater(hub.parse_cooldown_until(iso_tz), now_ts)
+        self.assertGreater(hub.parse_cooldown_until(iso_naive), now_ts)
+        self.assertEqual(hub.parse_cooldown_until(1765000000), 1765000000.0)
+        self.assertEqual(hub.parse_cooldown_until("1765000000.5"), 1765000000.5)
+        self.assertEqual(hub.parse_cooldown_until(0), 0.0)
+
+        # 显式拒绝 bool、NaN、inf、负数与非法字符串
+        for bad in (True, False, float("nan"), float("inf"), float("-inf"), -10, -0.5, "nan", "inf", "bad-date", "", None):
+            with self.subTest(bad=bad):
+                self.assertEqual(hub.parse_cooldown_until(bad), 0.0)
+
+        # get_cooldown_until 统一走 parse_cooldown_until，且 cooldowns 非 dict 时安全返回 0.0
+        self.assertEqual(hub.get_cooldown_until("codex", {"cooldowns": ["invalid"]}), 0.0)
+        self.assertTrue(hub.is_in_cooldown("codex", override={"cooldowns": {"codex": iso_z}}))
+        self.assertFalse(hub.is_in_cooldown("codex", override={"cooldowns": {"codex": True}}))
+
+    def test_corrupt_override_json_refuses_overwrite(self) -> None:
+        corrupt_raw = "{broken json!!!"
+        self.override_path.write_text(corrupt_raw, encoding="utf-8")
+
+        with self.assertRaises(ValueError):
+            hub.update_local_override(lambda ov: ov.__setitem__("default_host", "codex"))
+        with self.assertRaises(ValueError):
+            hub.set_quota_level("codex", "yellow")
+        with self.assertRaises(ValueError):
+            hub.set_cooldown("codex", seconds=60)
+        with self.assertRaises(ValueError):
+            hub.clear_cooldown("codex")
+        with self.assertRaises(ValueError):
+            hub.set_quota_threshold("antigravity", 1000)
+
+        self.assertEqual(self.override_path.read_text(encoding="utf-8"), corrupt_raw)
+
+        # 正常更新后锁文件存在且无残留 .tmp 临时文件
+        self.override_path.unlink()
+        updated = hub.update_local_override(lambda ov: ov.__setitem__("default_host", "codex"))
+        self.assertEqual(updated["default_host"], "codex")
+        self.assertEqual(hub.load_local_override()["default_host"], "codex")
+        self.assertTrue((self.tmp_dir / "local.override.json.lock").exists())
+        self.assertEqual(list(self.tmp_dir.glob("local.override.json.*.tmp")), [])
+
+    def test_run_plan_wave1_429_skips_cooled_cli_in_wave2_and_failovers(self) -> None:
+        hub.set_external_first(False)
+        ov = hub.load_local_override()
+        ov["agent_capabilities_overrides"] = {
+            "codex": ["reviewer"],
+            "claude": ["reviewer"],
+        }
+        hub.save_local_override(ov)
+
+        plan_spec = {
+            "plan_id": "plan_w1_429_w2_skip",
+            "failover": True,
+            "tasks": [
+                {
+                    "id": "w1_review",
+                    "title": "Wave 1 触发 429",
+                    "capability": "reviewer",
+                    "preferred_agent": "codex",
+                    "owned_files": ["evals/w1.py"],
+                },
+                {
+                    "id": "w2_review",
+                    "title": "Wave 2 应跳过已冷却 codex",
+                    "capability": "reviewer",
+                    "preferred_agent": "codex",
+                    "depends_on": ["w1_review"],
+                    "owned_files": ["evals/w2.py"],
+                },
+            ],
+        }
+
+        dispatched_calls: list[tuple[str, str]] = []
+
+        def fake_execute_dispatch(
+            role: str,
+            prompt: str,
+            host: str | None = None,
+            forced_agent: str | None = None,
+            timeout: int | None = None,
+            dry_run: bool = False,
+            task_id: str | None = None,
+            plan_id: str | None = None,
+            title: str | None = None,
+            owned_files: list[str] | None = None,
+            depends_on: list[str] | None = None,
+            wave: int | None = None,
+        ):
+            dispatched_calls.append((str(task_id), str(forced_agent)))
+            if task_id == "w1_review" and forced_agent == "codex":
+                hub.set_cooldown("codex", seconds=600)
+                return 1, {
+                    "ok": False,
+                    "mode": "dispatch_cli",
+                    "assigned_to": "codex",
+                    "rate_limited": True,
+                    "error": "codex 触发 429/quota/rate limit",
+                }
+            return 0, {
+                "ok": True,
+                "mode": "dispatch_cli",
+                "assigned_to": forced_agent,
+                "run_id": f"run_{task_id}_{forced_agent}",
+            }
+
+        with (
+            self._mock_binaries({"codex": "/bin/codex", "claude": "/bin/claude"}),
+            mock.patch.object(hub, "execute_dispatch", side_effect=fake_execute_dispatch),
+            mock.patch.object(hub, "_git_status_files", return_value=set()),
+        ):
+            code, res = hub.run_plan(plan_spec, host="antigravity", dry_run=False)
+
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(
+            dispatched_calls,
+            [("w1_review", "codex"), ("w1_review", "claude"), ("w2_review", "claude")],
+        )
+        w2_task = res["waves"][1]["tasks"][0]
+        self.assertEqual(w2_task["id"], "w2_review")
+        self.assertEqual(w2_task["assigned_to"], "codex")
+        self.assertEqual(w2_task["final_agent"], "claude")
+        self.assertEqual(w2_task["status"], "done")
+        self.assertEqual(
+            w2_task["failover_history"],
+            [{"agent": "codex", "returncode": None, "error": "冷却中，跳过"}],
+        )
+
+    def test_run_plan_all_cooled_skips_subprocess_and_fallbacks_to_host(self) -> None:
+        plan_spec = {
+            "plan_id": "plan_all_cooled",
+            "failover": True,
+            "tasks": [
+                {
+                    "id": "w1_429",
+                    "title": "Wave 1 触发唯一 CLI 冷却",
+                    "capability": "reviewer",
+                    "preferred_agent": "codex",
+                    "owned_files": ["evals/a.py"],
+                },
+                {
+                    "id": "w2_skip_all",
+                    "title": "Wave 2 全部候选冷却直降 host",
+                    "capability": "reviewer",
+                    "preferred_agent": "codex",
+                    "depends_on": ["w1_429"],
+                    "owned_files": ["evals/b.py"],
+                },
+            ],
+        }
+
+        dispatched_calls: list[tuple[str, str]] = []
+
+        def fake_execute_dispatch(
+            role: str,
+            prompt: str,
+            host: str | None = None,
+            forced_agent: str | None = None,
+            **kwargs: object,
+        ):
+            tid = str(kwargs.get("task_id"))
+            dispatched_calls.append((tid, str(forced_agent)))
+            hub.set_cooldown("codex", seconds=600)
+            return 1, {"ok": False, "mode": "dispatch_cli", "assigned_to": forced_agent, "error": "429"}
+
+        with (
+            self._mock_binaries({"codex": "/bin/codex"}),
+            mock.patch.object(hub, "execute_dispatch", side_effect=fake_execute_dispatch),
+            mock.patch.object(hub, "_git_status_files", return_value=set()),
+        ):
+            code, res = hub.run_plan(plan_spec, host="antigravity", dry_run=False)
+
+        self.assertEqual(code, 1)
+        self.assertFalse(res["ok"])
+        # Wave 2 未启动任何 codex 子进程
+        self.assertEqual(dispatched_calls, [("w1_429", "codex")])
+        w2_task = res["waves"][1]["tasks"][0]
+        self.assertEqual(w2_task["status"], "fallback_to_host")
+        self.assertEqual(w2_task["final_agent"], "antigravity")
+        self.assertEqual(
+            w2_task["failover_history"],
+            [{"agent": "codex", "returncode": None, "error": "冷却中，跳过"}],
+        )
+
+
+class TestSubagentLifecycleRecording(HubSchedulerTestBase):
+    """⑨ Antigravity 内置子 Agent 生命周期落盘、文件锁与今日派单统计。"""
+
+    def test_subagent_start_file_stop_and_count_today_dispatches(self) -> None:
+        start_dt = hub.dt.datetime(2026, 12, 6, 10, 15, 30)
+        start_ts = start_dt.timestamp()
+        end_ts = start_ts + 12.345
+
+        entry = hub.record_subagent_start(
+            run_id="conv_sa_001",
+            role="backend_worker",
+            model="flash",
+            owned_files=["apps/agent/a.py", "apps/agent/a.py"],
+            prompt_preview="修复库存锁单逻辑并补单测",
+            started_ts=start_ts,
+        )
+
+        self.assertEqual(entry["run_id"], "conv_sa_001")
+        self.assertEqual(entry["task_id"], "backend_worker")
+        self.assertEqual(entry["title"], "backend_worker")
+        self.assertEqual(entry["agent"], "antigravity_subagent")
+        self.assertEqual(entry["model"], "flash")
+        self.assertEqual(entry["capability"], "subagent")
+        self.assertEqual(entry["execution_mode"], "invoke_subagent")
+        self.assertEqual(entry["status"], "running")
+        self.assertEqual(entry["owned_files"], ["apps/agent/a.py"])
+        self.assertEqual(entry["started_ts"], start_ts)
+        self.assertIsNone(entry["duration_seconds"])
+        self.assertRegex(entry["log_file"], r"^20261206_101530_subagent_antigravity_[0-9a-f]{6}\.log$")
+
+        # 验证锁文件存在且无残留临时文件
+        self.assertTrue((self.runs_dir / "active_runs.json.lock").exists())
+        self.assertEqual(list(self.runs_dir.glob("active_runs.json.*.tmp")), [])
+
+        log_path = self.runs_dir / entry["log_file"]
+        self.assertTrue(log_path.exists())
+        log_text = log_path.read_text(encoding="utf-8")
+        self.assertIn("backend_worker", log_text)
+        self.assertIn("flash", log_text)
+        self.assertIn("apps/agent/a.py", log_text)
+        self.assertIn("修复库存锁单逻辑并补单测", log_text)
+
+        live_text = self.live_log_path.read_text(encoding="utf-8")
+        self.assertIn("conv_sa_001", live_text)
+        self.assertIn("subagent:start", live_text)
+
+        # 验证 record_subagent_file 去重追加 owned_files 并写 [edit] 行
+        hub.record_subagent_file("conv_sa_001", "apps/agent/b.py")
+        hub.record_subagent_file("conv_sa_001", "apps/agent/b.py")
+        hub.record_subagent_file("missing_run_id", "apps/agent/ignored.py")
+
+        mid_runs = hub.load_active_runs(limit=10)["runs"]
+        self.assertEqual(len(mid_runs), 1)
+        self.assertEqual(mid_runs[0]["owned_files"], ["apps/agent/a.py", "apps/agent/b.py"])
+        self.assertIn("[edit] apps/agent/b.py", log_path.read_text(encoding="utf-8"))
+
+        # 验证 record_subagent_stop (done)
+        stopped = hub.record_subagent_stop("conv_sa_001", status="done", finished_ts=end_ts)
+        self.assertIsNotNone(stopped)
+        assert stopped is not None
+        self.assertEqual(stopped["status"], "done")
+        self.assertEqual(stopped["duration_seconds"], 12.35)
+        self.assertEqual(stopped["finished_at"], hub.dt.datetime.fromtimestamp(end_ts).strftime("%Y-%m-%d %H:%M:%S"))
+        self.assertNotIn("error", stopped)
+
+        self.assertIn("耗时 12.35s", log_path.read_text(encoding="utf-8"))
+        live_after = self.live_log_path.read_text(encoding="utf-8")
+        self.assertIn("subagent:stop", live_after)
+        self.assertIn("status=done", live_after)
+
+        # 验证 failed 与 error 记录及未知 run_id 返回 None
+        self.assertIsNone(hub.record_subagent_stop("nonexistent_run"))
+        fail_entry = hub.record_subagent_start(
+            run_id="conv_sa_002",
+            role="reviewer_worker",
+            model="pro",
+            started_ts=start_ts + 20.0,
+        )
+        failed_stop = hub.record_subagent_stop(
+            "conv_sa_002",
+            status="failed",
+            error="unit test failed",
+            finished_ts=start_ts + 25.5,
+        )
+        self.assertIsNotNone(failed_stop)
+        assert failed_stop is not None
+        self.assertEqual(failed_stop["status"], "failed")
+        self.assertEqual(failed_stop["duration_seconds"], 5.5)
+        self.assertEqual(failed_stop["error"], "unit test failed")
+        self.assertIn("error=unit test failed", (self.runs_dir / fail_entry["log_file"]).read_text(encoding="utf-8"))
+
+        # 验证 count_today_dispatches 将 subagent_antigravity 计入 antigravity
+        counts = hub.count_today_dispatches(now=start_dt)
+        self.assertEqual(counts["antigravity"], 2)
+
+
+class TestGitWorktreeLifecycle(HubSchedulerTestBase):
+    """第三层 Git Worktree 物理隔离生命周期（独立临时仓库，不污染真实仓）。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.repo_dir = self.tmp_dir / "repo"
+        self.worktrees_dir = self.tmp_dir / "worktrees"
+        self.repo_dir.mkdir(parents=True, exist_ok=True)
+        self.worktrees_dir.mkdir(parents=True, exist_ok=True)
+
+        self._git(["init", "-b", "main"])
+        self._git(["config", "user.email", "worktree-test@example.com"])
+        self._git(["config", "user.name", "Worktree Tester"])
+        (self.repo_dir / "owned.txt").write_text("base-owned\n", encoding="utf-8")
+        (self.repo_dir / "other.txt").write_text("base-other\n", encoding="utf-8")
+        self._git(["add", "-A"])
+        self._git(["commit", "-m", "init worktree fixture"])
+
+        self._wt_patches = [
+            mock.patch.object(hub, "REPO_ROOT", self.repo_dir),
+            mock.patch.object(hub, "WORKTREES_DIR", self.worktrees_dir),
+        ]
+        for p in self._wt_patches:
+            p.start()
+
+    def tearDown(self) -> None:
+        # 尽量清理本测试创建的 worktree / 分支，避免残留锁文件
+        with hub.contextlib.suppress(Exception):
+            listed = subprocess.run(
+                ["git", "worktree", "list", "--porcelain"],
+                cwd=self.repo_dir,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            for line in listed.stdout.splitlines():
+                if line.startswith("worktree "):
+                    path = line[len("worktree "):].strip()
+                    if path and Path(path) != self.repo_dir.resolve():
+                        subprocess.run(
+                            ["git", "worktree", "remove", "--force", path],
+                            cwd=self.repo_dir,
+                            capture_output=True,
+                            check=False,
+                        )
+            subprocess.run(
+                ["git", "worktree", "prune"],
+                cwd=self.repo_dir,
+                capture_output=True,
+                check=False,
+            )
+        for p in reversed(getattr(self, "_wt_patches", [])):
+            p.stop()
+        super().tearDown()
+
+    def _git(self, args: list[str], *, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", *args],
+            cwd=str(cwd or self.repo_dir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
+
+    def _register_worktree_run(self, run_id: str, wt_info: dict) -> None:
+        hub._upsert_active_run(
+            {
+                "run_id": run_id,
+                "role": "tooling",
+                "agent": "cursor",
+                "status": "done",
+                "workspace_mode": "worktree",
+                "worktree_path": wt_info["worktree_path"],
+                "branch": wt_info["branch"],
+                "worktree_status": "ready_to_merge",
+                "owned_files": ["owned.txt"],
+                "started_ts": time.time(),
+            }
+        )
+
+    def test_same_safe_id_preserves_existing_checkout(self) -> None:
+        created = hub.create_worktree("run:collision", ["owned.txt"], repo_root=self.repo_dir)
+        self.assertTrue(created["ok"], created)
+        wt_path = Path(created["worktree_path"])
+        (wt_path / "owned.txt").write_text("keep this edit", encoding="utf-8")
+        duplicate = hub.create_worktree("run/collision", ["owned.txt"], repo_root=self.repo_dir)
+        self.assertFalse(duplicate["ok"], duplicate)
+        self.assertEqual((wt_path / "owned.txt").read_text(encoding="utf-8"), "keep this edit")
+
+    def test_merge_without_changes_removes_checkout_and_branch(self) -> None:
+        run_id = "run_clean"
+        created = hub.create_worktree(run_id, ["owned.txt"], repo_root=self.repo_dir)
+        self.assertTrue(created["ok"], created)
+        self._register_worktree_run(run_id, created)
+
+        merged = hub.merge_worktree(run_id, repo_root=self.repo_dir)
+
+        self.assertTrue(merged["ok"], merged)
+        self.assertEqual(merged["merged_files"], [])
+        self.assertEqual(merged["message"], "无改动")
+        self.assertFalse(Path(created["worktree_path"]).exists())
+        self.assertEqual(self._git(["branch", "--list", created["branch"]]).stdout, "")
+
+    def test_merge_preserves_binary_content_and_unicode_filename(self) -> None:
+        run_id = "run_binary"
+        filename = "库存 明细.bin"
+        content = bytes(range(256))
+        created = hub.create_worktree(run_id, [filename], repo_root=self.repo_dir)
+        self.assertTrue(created["ok"], created)
+        self._register_worktree_run(run_id, created)
+        (Path(created["worktree_path"]) / filename).write_bytes(content)
+
+        [listed] = hub.list_worktrees(repo_root=self.repo_dir)
+        self.assertEqual(listed["changed_files"], [filename])
+        merged = hub.merge_worktree(run_id, repo_root=self.repo_dir)
+
+        self.assertTrue(merged["ok"], merged)
+        self.assertEqual(merged["merged_files"], [filename])
+        self.assertEqual((self.repo_dir / filename).read_bytes(), content)
+
+    def test_dispatch_uses_worktree_when_shared_files_are_locked(self) -> None:
+        registry = json.loads(self.registry_path.read_text(encoding="utf-8"))
+        registry["agents"]["codex"]["dispatch_cmd"] = [
+            "{bin}", "-c", "from pathlib import Path; Path('owned.txt').write_text('from worker')",
+        ]
+        self.registry_path.write_text(json.dumps(registry), encoding="utf-8")
+        self.assertTrue(hub.acquire_file_lock("shared", "tooling", "cursor", ["owned.txt"])["ok"])
+
+        for options in ({"worktree": True}, {"worktree_on_conflict": True}):
+            with self.subTest(options=options), self._mock_binaries({"codex": sys.executable}):
+                code, result = hub.execute_dispatch(
+                    "tooling", "修改 owned.txt", host="antigravity", forced_agent="codex",
+                    timeout=10, owned_files=["owned.txt"], **options,
+                )
+                self.assertEqual(code, 0, result)
+                item = next(item for item in hub.list_worktrees() if item["run_id"] == result["run_id"])
+                self.assertEqual(item["worktree_status"], "ready_to_merge")
+                self.assertEqual(item["changed_files"], ["owned.txt"])
+                self.assertEqual((self.repo_dir / "owned.txt").read_text(encoding="utf-8"), "base-owned\n")
+
+    @unittest.skipUnless(os.name == "nt", "需要 Windows Junction")
+    def test_discard_unlinks_windows_dependency_without_touching_source(self) -> None:
+        source = self.repo_dir / "apps/web/node_modules"
+        source.mkdir(parents=True)
+        sentinel = source / "keep.txt"
+        sentinel.write_text("dependency", encoding="utf-8")
+        created = hub.create_worktree("run_junction", ["owned.txt"], repo_root=self.repo_dir)
+        self.assertTrue(created["ok"], created)
+        self.assertEqual(created["warnings"], [])
+        self._register_worktree_run("run_junction", created)
+        wt_path = Path(created["worktree_path"])
+        self.assertEqual((wt_path / "apps/web/node_modules/keep.txt").read_text(encoding="utf-8"), "dependency")
+
+        discarded = hub.discard_worktree("run_junction", repo_root=self.repo_dir)
+
+        self.assertTrue(discarded["ok"], discarded)
+        self.assertFalse(wt_path.exists())
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "dependency")
+
+    def test_dirty_worktree_base_blocked(self) -> None:
+        (self.repo_dir / "owned.txt").write_text("dirty-in-main\n", encoding="utf-8")
+        res = hub.create_worktree(
+            "run_dirty_1",
+            ["owned.txt"],
+            allow_dirty_base=False,
+            repo_root=self.repo_dir,
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error_code"], "DIRTY_WORKTREE_BASE")
+        self.assertTrue(any("owned.txt" in f for f in res["dirty_files"]))
+
+    def test_create_and_list_worktrees(self) -> None:
+        run_id = "run_create_list_1"
+        created = hub.create_worktree(
+            run_id,
+            ["owned.txt"],
+            allow_dirty_base=False,
+            repo_root=self.repo_dir,
+        )
+        self.assertTrue(created["ok"], msg=str(created))
+        self.assertTrue(Path(created["worktree_path"]).exists())
+        self.assertTrue(str(created["branch"]).startswith("hub/"))
+
+        self._register_worktree_run(run_id, created)
+        (Path(created["worktree_path"]) / "owned.txt").write_text("wt-edit\n", encoding="utf-8")
+
+        listed = hub.list_worktrees(repo_root=self.repo_dir)
+        self.assertEqual(len(listed), 1)
+        item = listed[0]
+        self.assertEqual(item["run_id"], run_id)
+        self.assertTrue(item["exists"])
+        self.assertIn("owned.txt", item["changed_files"])
+        self.assertEqual(item["worktree_status"], "ready_to_merge")
+
+    def test_merge_worktree_clean_apply_and_cleanup(self) -> None:
+        run_id = "run_merge_ok_1"
+        created = hub.create_worktree(
+            run_id,
+            ["owned.txt"],
+            repo_root=self.repo_dir,
+        )
+        self.assertTrue(created["ok"], msg=str(created))
+        wt_path = Path(created["worktree_path"])
+        (wt_path / "owned.txt").write_text("merged-by-worktree\n", encoding="utf-8")
+        self._register_worktree_run(run_id, created)
+
+        merged = hub.merge_worktree(run_id, repo_root=self.repo_dir)
+        self.assertTrue(merged["ok"], msg=str(merged))
+        self.assertIn("owned.txt", merged["merged_files"])
+        self.assertEqual(
+            (self.repo_dir / "owned.txt").read_text(encoding="utf-8"),
+            "merged-by-worktree\n",
+        )
+        self.assertFalse(wt_path.exists())
+
+        runs = hub.load_active_runs(limit=10)["runs"]
+        self.assertEqual(runs[0]["worktree_status"], "merged")
+
+        branches = self._git(["branch"]).stdout
+        self.assertNotIn(created["branch"], branches)
+
+    def test_merge_conflict_keeps_main_intact(self) -> None:
+        run_id = "run_merge_conflict_1"
+        created = hub.create_worktree(
+            run_id,
+            ["owned.txt"],
+            repo_root=self.repo_dir,
+        )
+        self.assertTrue(created["ok"], msg=str(created))
+        wt_path = Path(created["worktree_path"])
+        (wt_path / "owned.txt").write_text("from-worktree\n", encoding="utf-8")
+        (self.repo_dir / "owned.txt").write_text("from-main-diverged\n", encoding="utf-8")
+        self._register_worktree_run(run_id, created)
+
+        conflicted = hub.merge_worktree(run_id, repo_root=self.repo_dir)
+        self.assertFalse(conflicted["ok"])
+        self.assertEqual(conflicted["error_code"], "MERGE_CONFLICT")
+        self.assertTrue(conflicted.get("conflicts"))
+        self.assertEqual(
+            (self.repo_dir / "owned.txt").read_text(encoding="utf-8"),
+            "from-main-diverged\n",
+        )
+        self.assertTrue(wt_path.exists())
+
+        runs = hub.load_active_runs(limit=10)["runs"]
+        self.assertEqual(runs[0]["worktree_status"], "conflict")
+
+    def test_discard_and_prune_worktrees(self) -> None:
+        run_id = "run_discard_1"
+        created = hub.create_worktree(
+            run_id,
+            ["owned.txt"],
+            repo_root=self.repo_dir,
+        )
+        self.assertTrue(created["ok"], msg=str(created))
+        wt_path = Path(created["worktree_path"])
+        (wt_path / "owned.txt").write_text("will-discard\n", encoding="utf-8")
+        self._register_worktree_run(run_id, created)
+
+        discarded = hub.discard_worktree(run_id, repo_root=self.repo_dir)
+        self.assertTrue(discarded["ok"], msg=str(discarded))
+        self.assertEqual(discarded["worktree_status"], "discarded")
+        self.assertFalse(wt_path.exists())
+        self.assertEqual(
+            (self.repo_dir / "owned.txt").read_text(encoding="utf-8"),
+            "base-owned\n",
+        )
+
+        # 制造未被 git 引用的孤儿目录，验证 prune 清理
+        orphan = self.worktrees_dir / "orphan_dir"
+        orphan.mkdir(parents=True, exist_ok=True)
+        (orphan / "junk.txt").write_text("x", encoding="utf-8")
+        pruned = hub.prune_worktrees(repo_root=self.repo_dir)
+        self.assertTrue(pruned["ok"])
+        self.assertFalse(orphan.exists())
+        self.assertGreaterEqual(pruned["removed_count"], 1)
 
 
 if __name__ == "__main__":

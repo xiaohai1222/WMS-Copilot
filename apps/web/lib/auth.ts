@@ -7,7 +7,6 @@ export const WORKSPACE_ID_KEY = "wms-copilot-workspace-id";
 export const DEMO_PASSWORD = "Demo1234!";
 
 export const DEMO_ACCOUNTS = [
-  { username: "admin", displayName: "系统管理员", roleLabel: "超管" },
   { username: "dev_li", displayName: "李研发", roleLabel: "研发" },
   { username: "ops_alice", displayName: "客服 Alice", roleLabel: "客服" },
   { username: "ops_bob", displayName: "客服 Bob", roleLabel: "客服" },

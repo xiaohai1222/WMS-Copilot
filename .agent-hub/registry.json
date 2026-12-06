@@ -2,6 +2,7 @@
   "$schema_note": "多智能体插件注册表：新增任意未来 CLI 工具只需在此加一段配置，无需修改 Python 代码",
   "agents": {
     "antigravity": {
+      "weight": 20,
       "display_name": "Antigravity (反重力)",
       "kind": "host_or_cli",
       "description": "支持内置子Agent并行、Docker实测与长链路后端架构总控",
@@ -14,10 +15,12 @@
       "capabilities": [
         "backend",
         "frontend",
+        "tooling",
         "reviewer"
       ]
     },
     "codex": {
+      "weight": 40,
       "display_name": "OpenAI Codex CLI",
       "kind": "cli",
       "description": "擅长跨模型 Code Review、边界单测、Eval 评测与后端脚本",
@@ -31,16 +34,23 @@
       "dispatch_cmd": [
         "codex",
         "exec",
-        "--approve-for-me",
+        "-s",
+        "workspace-write",
+        "-c",
+        "approval_policy=\"never\"",
+        "-c",
+        "mcp_servers.node_repl.enabled=false",
         "-"
       ],
-      "max_concurrency": 2,
+      "max_concurrency": 3,
       "capabilities": [
         "backend",
+        "tooling",
         "reviewer"
       ]
     },
     "claude": {
+      "weight": 30,
       "display_name": "Claude Code CLI",
       "kind": "cli",
       "description": "擅长复杂代码重构、前后端全栈开发与深度架构审查",
@@ -59,10 +69,12 @@
       "capabilities": [
         "backend",
         "frontend",
+        "tooling",
         "reviewer"
       ]
     },
     "cursor": {
+      "weight": 40,
       "display_name": "Cursor CLI (Agent)",
       "kind": "cli",
       "description": "擅长 React / Next.js 前端 UI、组件样式与交互打磨",
@@ -83,9 +95,12 @@
       "gui_fallback_commands": [
         "cursor"
       ],
-      "max_concurrency": 2,
+      "max_concurrency": 4,
       "capabilities": [
-        "frontend"
+        "frontend",
+        "backend",
+        "tooling",
+        "reviewer"
       ]
     }
   }

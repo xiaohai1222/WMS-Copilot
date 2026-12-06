@@ -19,10 +19,15 @@ button.primary { background: #0f766e; border-color: #0f766e; color: #fff; font-w
 button.primary:hover:not(:disabled) { background: #115e59; }
 button.dark { background: #0f172a; border-color: #0f172a; color: #e2e8f0; font-weight: 500; }
 button.dark:hover:not(:disabled) { background: #1e293b; }
+button.start { color: #15803d; border-color: #bbf7d0; }
+button.start:hover:not(:disabled) { background: #f0fdf4; }
+button.publish { color: #1d4ed8; border-color: #bfdbfe; }
+button.publish:hover:not(:disabled) { background: #eff6ff; }
 button.danger { color: #b91c1c; border-color: #f3d0d0; }
 button.danger:hover:not(:disabled) { background: #fef2f2; }
 button:disabled { opacity: .48; cursor: wait; }
 .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+header .actions > button { background: #fff; font-weight: 500; }
 .panel { background: #fff; border: 1px solid #dce6e3; border-radius: 12px; margin-bottom: 10px; overflow: hidden; }
 .toolbar { padding: 8px 14px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; background: #fafcfb; }
 .service { padding: 9px 14px; display: flex; justify-content: space-between; align-items: center; border-top: 1px solid #edf2f0; gap: 10px; flex-wrap: wrap; }
@@ -68,6 +73,13 @@ dialog::backdrop { background: rgba(16, 36, 32, 0.45); }
 .log-head { padding: 14px 16px; display: flex; justify-content: space-between; gap: 10px; align-items: center; flex-wrap: wrap; border-bottom: 1px solid #edf2f0; }
 dialog pre { margin: 0; padding: 16px; background: #0f172a; color: #d8e6f8; max-height: 65vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.75 Consolas, "Microsoft YaHei", monospace; }
 #log-status { padding: 6px 16px; margin: 0; background: #f8faf9; }
+#publish-dialog { width: min(460px, 92vw); }
+.publish-body { padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+.publish-meta { margin: 0; color: #3d5550; font-size: 13px; }
+.publish-files { margin: 0; padding: 8px 10px; max-height: 120px; overflow: auto; background: #f8faf9; border: 1px solid #e4ece9; border-radius: 8px; color: #526762; font: 12px/1.55 Consolas, "Microsoft YaHei", monospace; white-space: pre-wrap; }
+.publish-label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: #3d5550; }
+.publish-label input { font: inherit; padding: 7px 9px; border: 1px solid #d1ddd9; border-radius: 8px; color: #162925; background: #fff; }
+.publish-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 0 16px 14px; }
 footer { font-size: 12px; color: #6b817c; padding: 2px 2px 12px; }
 </style>
 </head>
@@ -79,9 +91,10 @@ footer { font-size: 12px; color: #6b817c; padding: 2px 2px 12px; }
       <p>一键管理 PG / Langfuse / MCP(8101) / 网关(8100) / 前端(3001) / 调度中心(8200)，关闭此窗口不影响后台运行</p>
     </div>
     <div class="actions">
-      <button class="command" id="sync-env-btn">同步环境</button>
-      <button class="dark" id="open-terminal-top">弹出 Agent 实时黑框 ↗</button>
-      <button class="primary command" data-verb="start">一键启动</button>
+      <button class="command" id="sync-env-btn" title="换电脑 git pull 后点击，自动核对 .env 并执行幂等数据库迁移">同步环境</button>
+      <button class="command publish" id="git-publish-btn">推送发布</button>
+      <button class="command" id="open-terminal-top">弹出 Agent 实时黑框 ↗</button>
+      <button class="command start" data-verb="start">一键启动</button>
       <button class="danger command" data-verb="stop">一键停止</button>
       <button class="command" data-verb="restart">一键重启</button>
     </div>
@@ -155,6 +168,24 @@ footer { font-size: 12px; color: #6b817c; padding: 2px 2px 12px; }
   </div>
   <p id="log-status" class="muted"></p>
   <pre id="log-content"></pre>
+</dialog>
+
+<dialog id="publish-dialog">
+  <div class="log-head">
+    <b>确认推送发布</b>
+    <button type="button" id="publish-cancel-x">取消</button>
+  </div>
+  <div class="publish-body">
+    <p id="publish-meta" class="publish-meta">正在读取 Git 状态…</p>
+    <pre id="publish-files" class="publish-files muted">—</pre>
+    <label class="publish-label">提交说明
+      <input id="publish-message" type="text" maxlength="200" value="chore: publish updates" autocomplete="off">
+    </label>
+  </div>
+  <div class="publish-actions">
+    <button type="button" id="publish-cancel">取消</button>
+    <button type="button" class="primary" id="publish-confirm">确认推送并部署</button>
+  </div>
 </dialog>
 
 <script nonce="__NONCE__">
@@ -368,6 +399,55 @@ $('sync-env-btn').onclick = async () => {
     await refresh();
   }
 };
+
+function closePublishDialog() {
+  $('publish-dialog').close();
+}
+
+function fillPublishDialog(summary) {
+  const count = Number(summary.changedCount) || 0;
+  const ahead = Number(summary.ahead) || 0;
+  const files = Array.isArray(summary.changedFiles) ? summary.changedFiles : [];
+  $('publish-meta').textContent =
+    `分支 ${summary.branch || '—'} · 待提交 ${count} 个文件 · 领先远程 ${ahead} 个提交`;
+  if (count === 0) {
+    $('publish-files').textContent = '工作区干净，无待提交文件';
+  } else {
+    const more = count > files.length ? `\n… 另有 ${count - files.length} 个文件未列出` : '';
+    $('publish-files').textContent = files.join('\n') + more;
+  }
+  $('publish-message').value = 'chore: publish updates';
+}
+
+$('git-publish-btn').onclick = async () => {
+  try {
+    const summary = await api('/api/git-status');
+    fillPublishDialog(summary);
+    $('publish-dialog').showModal();
+    $('publish-message').focus();
+    $('publish-message').select();
+  } catch (e) {
+    notice('读取 Git 状态失败：' + e.message, true);
+  }
+};
+
+$('publish-cancel').onclick = closePublishDialog;
+$('publish-cancel-x').onclick = closePublishDialog;
+
+$('publish-confirm').onclick = async () => {
+  const message = $('publish-message').value.trim() || 'chore: publish updates';
+  closePublishDialog();
+  document.querySelectorAll('.command').forEach((b) => { b.disabled = true; });
+  try {
+    await api('/api/git-publish', { message });
+    notice('已开始推送发布，进度见顶部状态条与操作记录');
+    await refresh();
+  } catch (e) {
+    notice('推送发布启动失败：' + e.message, true);
+    await refresh();
+  }
+};
+
 $('open-terminal-top').onclick = () => openTerminal('both');
 $('open-terminal-pane').onclick = () => openTerminal(liveMode);
 $('clear-events').onclick = async () => { await api('/api/events/clear', {}); await refresh(); };

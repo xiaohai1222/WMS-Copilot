@@ -12,12 +12,18 @@ const RETRIEVAL_MODES: AdminSettings["default_retrieval_mode"][] = [
   "hybrid_rerank",
 ];
 
+const PUBLISH_MODES: AdminSettings["case_publish_mode"][] = ["direct", "review"];
+
 const TEMPERATURE_MIN = 0;
 const TEMPERATURE_MAX = 2;
 const LLM_TIMEOUT_MIN = 5;
 const LLM_TIMEOUT_MAX = 300;
 const REQUEST_TIMEOUT_MIN = 10;
 const REQUEST_TIMEOUT_MAX = 600;
+const SUGGEST_THRESHOLD_MIN = 2;
+const SUGGEST_THRESHOLD_MAX = 10;
+const L1_THRESHOLD_MIN = 0.5;
+const L1_THRESHOLD_MAX = 0.98;
 
 function parseDecimal(raw: string, fallback: number): number {
   const value = Number.parseFloat(raw);
@@ -47,6 +53,23 @@ function validateSettings(settings: AdminSettings): string | null {
   ) {
     return `请求超时须在 ${REQUEST_TIMEOUT_MIN}–${REQUEST_TIMEOUT_MAX} 秒之间`;
   }
+  if (
+    !Number.isFinite(settings.case_suggest_threshold) ||
+    settings.case_suggest_threshold < SUGGEST_THRESHOLD_MIN ||
+    settings.case_suggest_threshold > SUGGEST_THRESHOLD_MAX
+  ) {
+    return `高频建议沉淀阈值须在 ${SUGGEST_THRESHOLD_MIN}–${SUGGEST_THRESHOLD_MAX} 之间`;
+  }
+  if (
+    !Number.isFinite(settings.l1_short_circuit_threshold) ||
+    settings.l1_short_circuit_threshold < L1_THRESHOLD_MIN ||
+    settings.l1_short_circuit_threshold > L1_THRESHOLD_MAX
+  ) {
+    return `L1 短路相似度阈值须在 ${L1_THRESHOLD_MIN.toFixed(2)}–${L1_THRESHOLD_MAX.toFixed(2)} 之间`;
+  }
+  if (settings.case_publish_mode !== "direct" && settings.case_publish_mode !== "review") {
+    return "案例发布模式无效";
+  }
   return null;
 }
 
@@ -61,7 +84,17 @@ export function SettingsPanel() {
     setLoading(true);
     setError(null);
     try {
-      setSettings(await adminGetSettings());
+      const raw = await adminGetSettings();
+      setSettings({
+        ...raw,
+        case_publish_mode: raw.case_publish_mode === "review" ? "review" : "direct",
+        case_suggest_threshold: Number.isFinite(raw.case_suggest_threshold)
+          ? raw.case_suggest_threshold
+          : 3,
+        l1_short_circuit_threshold: Number.isFinite(raw.l1_short_circuit_threshold)
+          ? raw.l1_short_circuit_threshold
+          : 0.85,
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : "加载失败");
     } finally {
@@ -99,6 +132,9 @@ export function SettingsPanel() {
         default_retrieval_mode: settings.default_retrieval_mode,
         llm_timeout_seconds: settings.llm_timeout_seconds,
         request_timeout_seconds: settings.request_timeout_seconds,
+        case_publish_mode: settings.case_publish_mode,
+        case_suggest_threshold: Math.round(settings.case_suggest_threshold),
+        l1_short_circuit_threshold: settings.l1_short_circuit_threshold,
       });
       setSettings(next);
       setFeedback("配置已热更新并持久化");
@@ -225,7 +261,7 @@ export function SettingsPanel() {
               </label>
             </div>
 
-            <div className="rounded-xl border border-line bg-surface p-3 text-xs text-ink-2">
+            <div className="rounded-md border border-line bg-fill/30 p-3 text-xs text-ink-2">
               <p>
                 Base URL：<span className="font-mono">{settings.llm_base_url || "—"}</span>
               </p>
@@ -247,6 +283,73 @@ export function SettingsPanel() {
                   {settings.api_key_configured ? "已配置" : "未配置"}
                 </span>
               </p>
+            </div>
+
+            <div className="space-y-4 border-t border-line pt-4">
+              <p className="text-[12px] font-medium text-ink">案例与 L1 热配置</p>
+
+              <label className="block">
+                <span className="mb-1 block text-xs text-muted">案例发布模式</span>
+                <select
+                  className="h-9 w-full rounded-md border border-border bg-card px-3 text-sm"
+                  value={settings.case_publish_mode}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      case_publish_mode: e.target.value as AdminSettings["case_publish_mode"],
+                    })
+                  }
+                >
+                  {PUBLISH_MODES.map((mode) => (
+                    <option key={mode} value={mode}>
+                      {mode === "direct" ? "direct（方案 A：提交即生效）" : "review（审核制）"}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="block">
+                <span className="mb-1 block text-xs text-muted">
+                  高频建议沉淀阈值（{SUGGEST_THRESHOLD_MIN}–{SUGGEST_THRESHOLD_MAX}）
+                </span>
+                <Input
+                  type="number"
+                  step="1"
+                  min={SUGGEST_THRESHOLD_MIN}
+                  max={SUGGEST_THRESHOLD_MAX}
+                  value={settings.case_suggest_threshold}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      case_suggest_threshold: Math.round(
+                        parseDecimal(e.target.value, settings.case_suggest_threshold),
+                      ),
+                    })
+                  }
+                />
+              </label>
+
+              <label className="block">
+                <span className="mb-1 block text-xs text-muted">
+                  L1 短路相似度阈值（{L1_THRESHOLD_MIN.toFixed(2)}–{L1_THRESHOLD_MAX.toFixed(2)}）
+                </span>
+                <Input
+                  type="number"
+                  step="0.01"
+                  min={L1_THRESHOLD_MIN}
+                  max={L1_THRESHOLD_MAX}
+                  value={settings.l1_short_circuit_threshold}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      l1_short_circuit_threshold: parseDecimal(
+                        e.target.value,
+                        settings.l1_short_circuit_threshold,
+                      ),
+                    })
+                  }
+                />
+              </label>
             </div>
 
             <Button type="submit" disabled={saving}>

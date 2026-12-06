@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import {
   Archive,
+  BarChart3,
   BookMarked,
   ChartNoAxesColumn,
   Check,
@@ -40,6 +41,8 @@ const ADMIN_TABS = [
   { id: "users", label: "账号权限", href: "/admin?tab=users", icon: Users },
   { id: "workspaces", label: "工作区", href: "/admin?tab=workspaces", icon: Workflow },
   { id: "kb", label: "知识库", href: "/admin?tab=kb", icon: Database },
+  { id: "analytics", label: "高频统计", href: "/admin?tab=analytics", icon: BarChart3 },
+  { id: "cases", label: "案例管理", href: "/admin?tab=cases", icon: BookMarked },
   { id: "settings", label: "模型与策略", href: "/admin?tab=settings", icon: Settings2 },
 ] as const;
 
@@ -125,7 +128,6 @@ export function SessionSidebar({
   const adminActive = pathname.startsWith("/admin");
   const adminTab = searchParams.get("tab") ?? "users";
   const isAdmin = user?.role === "admin";
-  const isDeveloper = user?.role === "developer";
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [openGroupIds, setOpenGroupIds] = useState<Record<number, boolean>>({});
   const [menuSessionId, setMenuSessionId] = useState<string | null>(null);
@@ -311,18 +313,16 @@ export function SessionSidebar({
             >
               <ChartNoAxesColumn className="size-4" />
             </Link>
-            {isDeveloper ? (
-              <Link
-                href="/cases"
-                aria-label="案例库"
-                className={cn(
-                  "mt-1 inline-flex size-9 items-center justify-center rounded-lg text-ink-2 hover:bg-fill",
-                  casesActive && "bg-fill text-ink",
-                )}
-              >
-                <BookMarked className="size-4" />
-              </Link>
-            ) : null}
+            <Link
+              href="/cases"
+              aria-label="案例库"
+              className={cn(
+                "mt-1 inline-flex size-9 items-center justify-center rounded-lg text-ink-2 hover:bg-fill",
+                casesActive && "bg-fill text-ink",
+              )}
+            >
+              <BookMarked className="size-4" />
+            </Link>
           </>
         )}
         <div className="mt-auto pb-1">
@@ -452,25 +452,19 @@ export function SessionSidebar({
               <ChartNoAxesColumn className="size-4 shrink-0" />
               评测看板
             </Link>
-            {isDeveloper ? (
-              <Link
-                href="/cases"
-                className={cn(
-                  "flex h-[38px] items-center gap-2.5 rounded-lg px-2.5 text-[14px] text-ink-2 hover:bg-fill",
-                  casesActive && "border border-line bg-fill font-medium text-ink",
-                )}
-              >
-                <BookMarked className="size-4 shrink-0" />
-                案例库
-              </Link>
-            ) : null}
+            <Link
+              href="/cases"
+              className={cn(
+                "flex h-[38px] items-center gap-2.5 rounded-lg px-2.5 text-[14px] text-ink-2 hover:bg-fill",
+                casesActive && "border border-line bg-fill font-medium text-ink",
+              )}
+            >
+              <BookMarked className="size-4 shrink-0" />
+              案例库
+            </Link>
           </nav>
 
           <div className="thin-scroll mt-2.5 min-h-0 flex-1 overflow-y-auto">
-            {threadsError ? (
-              <p className="mb-1.5 px-2.5 text-[12px] leading-[1.45] text-over">{threadsError}</p>
-            ) : null}
-
             <SessionSection label="置顶" sessions={pinned} activeId={activeId} {...rowProps} />
 
             <div className="mb-2.5">
@@ -593,7 +587,15 @@ export function SessionSidebar({
                             />
                             <Folder className="size-3.5 shrink-0 text-muted" />
                             <span className="min-w-0 flex-1 truncate">{group.name}</span>
-                            <span className="text-[11px] text-faint">{groupSessions.length}</span>
+                            <span
+                              className={cn(
+                                "text-[11px] text-faint transition-opacity",
+                                "group-hover/folder:opacity-0",
+                                groupMenuId === group.id && "opacity-0",
+                              )}
+                            >
+                              {groupSessions.length}
+                            </span>
                           </button>
                           <button
                             type="button"
@@ -706,7 +708,15 @@ export function SessionSidebar({
 
       {isAdmin ? <div className="min-h-0 flex-1" /> : null}
 
-      <div className="mt-auto border-t border-line pt-3">
+      <div className="relative mt-auto border-t border-line pt-3">
+        {threadsError ? (
+          <div
+            role="status"
+            className="absolute right-0 bottom-full left-0 z-30 mb-2 rounded-lg border border-line bg-canvas px-2.5 py-2 text-[12px] leading-[1.45] text-ink-2 shadow-[var(--shadow-float)]"
+          >
+            {threadsError}
+          </div>
+        ) : null}
         <div className="flex items-center gap-2.5 rounded-lg border border-line bg-canvas px-2.5 py-2.5">
           <span className="flex size-9 shrink-0 items-center justify-center rounded-full bg-fill text-ink-2">
             <UserRound className="size-4" />
@@ -863,7 +873,6 @@ function SessionRow({
   onMoveToGroup: (sessionId: string, groupId: number | null) => void;
 }) {
   const menuRef = useRef<HTMLDivElement>(null);
-  const subtitle = sessionSubtitle(session);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -919,11 +928,6 @@ function SessionRow({
           {session.isPinned ? <Pin className="size-3 shrink-0 text-muted" /> : null}
           <span className="truncate">{session.title}</span>
         </span>
-        {subtitle ? (
-          <small className="mt-0.5 block truncate text-[12px] leading-[1.45] text-faint">
-            {subtitle}
-          </small>
-        ) : null}
       </button>
       <button
         type="button"
@@ -954,14 +958,23 @@ function SessionRow({
               onTogglePin(session.id);
             }}
           />
-          <div className="relative">
-            <MenuItem
-              icon={<FolderInput className="size-3.5" />}
-              label="移到分组"
+          <div>
+            <button
+              type="button"
+              className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-[12px] text-ink-2 hover:bg-fill"
               onClick={() => onMoveMenuToggle(moveMenuOpen ? null : session.id)}
-            />
+            >
+              <FolderInput className="size-3.5 shrink-0" />
+              <span className="min-w-0 flex-1 truncate">移到分组</span>
+              <ChevronDown
+                className={cn(
+                  "size-3 shrink-0 text-muted transition-transform",
+                  !moveMenuOpen && "-rotate-90",
+                )}
+              />
+            </button>
             {moveMenuOpen ? (
-              <div className="absolute top-0 right-full z-30 mr-1 w-40 overflow-hidden rounded-lg border border-line bg-canvas py-1 shadow-[var(--shadow-float)]">
+              <div className="border-t border-line py-1 pl-2">
                 {groups.length === 0 ? (
                   <p className="px-2.5 py-1.5 text-[12px] leading-[1.45] text-muted">
                     暂无分组，请先点上方 + 新建
@@ -976,11 +989,13 @@ function SessionRow({
                     />
                   ))
                 )}
-                <MenuItem
-                  icon={<FolderInput className="size-3.5" />}
-                  label="移出分组"
-                  onClick={() => onMoveToGroup(session.id, null)}
-                />
+                {session.groupId != null ? (
+                  <MenuItem
+                    icon={<FolderInput className="size-3.5" />}
+                    label="移出分组"
+                    onClick={() => onMoveToGroup(session.id, null)}
+                  />
+                ) : null}
               </div>
             ) : null}
           </div>

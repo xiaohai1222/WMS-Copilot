@@ -57,10 +57,17 @@ class _FakeGraph:
         return SimpleNamespace(values=values, next=(), tasks=())
 
 
-async def _login(client: httpx.AsyncClient, username: str, password: str = DEFAULT_DEMO_PASSWORD) -> dict[str, Any]:
+def _expected_demo_password(username: str) -> str:
+    if username == "admin":
+        return settings.admin_seed_password.strip() or DEFAULT_DEMO_PASSWORD
+    return DEFAULT_DEMO_PASSWORD
+
+
+async def _login(client: httpx.AsyncClient, username: str, password: str | None = None) -> dict[str, Any]:
+    pwd = password if password is not None else _expected_demo_password(username)
     resp = await client.post(
         "/api/auth/login",
-        json={"username": username, "password": password},
+        json={"username": username, "password": pwd},
     )
     assert resp.status_code == 200, f"登录失败 {username}: {resp.status_code} {resp.text}"
     return resp.json()
@@ -116,7 +123,7 @@ async def test_demo_accounts_login_and_wrong_password() -> None:
         for uname, expected_role in expected_roles.items():
             login_resp = await client.post(
                 "/api/auth/login",
-                json={"username": uname, "password": DEFAULT_DEMO_PASSWORD},
+                json={"username": uname, "password": _expected_demo_password(uname)},
             )
             assert login_resp.status_code == 200
             assert "wms_access_token" in login_resp.cookies
@@ -1190,3 +1197,81 @@ async def test_chat_groups_crud_limits_isolation_and_thread_binding() -> None:
                     cur.execute("DELETE FROM workspaces WHERE id = %s", (created_ws_id,))
 
         await db.run_in_transaction(_cleanup)
+
+
+def test_admin_seed_password_upgrade_and_custom_preservation() -> None:
+    """跨机平滑升级：ADMIN_SEED_PASSWORD 仅升级仍为默认弱口令的 admin 并递增 token_version，且幂等不覆盖自定义密码。"""
+    from wms_agent.security import hash_password, verify_password
+
+    run_pending_migrations()
+    orig_seed_pwd = settings.admin_seed_password
+    orig_row: dict[str, Any] | None = None
+
+    with db._get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, password_hash, token_version FROM users WHERE username = %s LIMIT 1", ("admin",))
+            orig_row = cur.fetchone()
+    assert orig_row is not None
+
+    synthetic_seed = "SyntheticAdminSeed!99"
+    synthetic_custom = "CustomOperatorPass!88"
+
+    try:
+        # 1. 模拟存量 admin 仍为默认弱口令 -> 配置 ADMIN_SEED_PASSWORD 后自动平滑升级并递增 token_version
+        with db._get_pool().connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE users SET password_hash = %s WHERE id = %s",
+                    (hash_password(DEFAULT_DEMO_PASSWORD), int(orig_row["id"])),
+                )
+            conn.commit()
+
+        settings.admin_seed_password = synthetic_seed
+        run_pending_migrations()
+
+        with db._get_pool().connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT password_hash, token_version FROM users WHERE id = %s", (int(orig_row["id"]),))
+                after_upgrade = cur.fetchone()
+        assert after_upgrade is not None
+        assert verify_password(synthetic_seed, str(after_upgrade["password_hash"]))
+        assert not verify_password(DEFAULT_DEMO_PASSWORD, str(after_upgrade["password_hash"]))
+        assert int(after_upgrade["token_version"]) == int(orig_row["token_version"]) + 1
+
+        # 2. 再次执行迁移幂等，不重复递增 token_version
+        run_pending_migrations()
+        with db._get_pool().connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT token_version FROM users WHERE id = %s", (int(orig_row["id"]),))
+                after_second = cur.fetchone()
+        assert after_second is not None
+        assert int(after_second["token_version"]) == int(after_upgrade["token_version"])
+
+        # 3. 模拟用户已设置自定义密码 -> 绝不被 ADMIN_SEED_PASSWORD 覆盖
+        with db._get_pool().connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE users SET password_hash = %s WHERE id = %s",
+                    (hash_password(synthetic_custom), int(orig_row["id"])),
+                )
+            conn.commit()
+
+        run_pending_migrations()
+        with db._get_pool().connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT password_hash, token_version FROM users WHERE id = %s", (int(orig_row["id"]),))
+                after_custom = cur.fetchone()
+        assert after_custom is not None
+        assert verify_password(synthetic_custom, str(after_custom["password_hash"]))
+        assert not verify_password(synthetic_seed, str(after_custom["password_hash"]))
+        assert int(after_custom["token_version"]) == int(after_upgrade["token_version"])
+    finally:
+        settings.admin_seed_password = orig_seed_pwd
+        if orig_row is not None:
+            with db._get_pool().connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE users SET password_hash = %s, token_version = %s WHERE id = %s",
+                        (orig_row["password_hash"], int(orig_row["token_version"]), int(orig_row["id"])),
+                    )
+                conn.commit()

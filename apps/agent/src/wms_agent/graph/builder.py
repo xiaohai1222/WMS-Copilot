@@ -9,6 +9,7 @@ from langgraph.graph import END, START, StateGraph
 from wms_agent.graph.checkpointer import checkpointer_manager
 from wms_agent.graph.nodes import (
     action_proposal_node,
+    case_short_circuit_node,
     diagnose_agent_node,
     execute_action_node,
     human_approval_node,
@@ -40,9 +41,10 @@ def _route_after_approval(state: AgentState) -> str:
 
 
 def build_wms_graph(*, checkpointer: Any | None = None) -> Any:
-    """构建并编译 7 节点跨境云仓 Copilot 状态机。"""
+    """构建并编译 8 节点跨境云仓 Copilot 状态机。"""
     builder: StateGraph[AgentState] = StateGraph(AgentState)
 
+    builder.add_node("case_short_circuit_node", case_short_circuit_node)
     builder.add_node("router_node", router_node)
     builder.add_node("diagnose_agent_node", diagnose_agent_node)
     builder.add_node("rag_node", rag_node)
@@ -51,7 +53,12 @@ def build_wms_graph(*, checkpointer: Any | None = None) -> Any:
     builder.add_node("execute_action_node", execute_action_node)
     builder.add_node("synthesize_node", synthesize_node)
 
-    builder.add_edge(START, "router_node")
+    builder.add_edge(START, "case_short_circuit_node")
+    builder.add_conditional_edges(
+        "case_short_circuit_node",
+        lambda state: END if state.get("l1_hit_case") else "router_node",
+        {END: END, "router_node": "router_node"},
+    )
     builder.add_conditional_edges(
         "router_node",
         _route_after_router,

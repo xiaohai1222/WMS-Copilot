@@ -81,6 +81,113 @@ export interface ErrorData {
   message: string;
 }
 
+export type CaseNoteType = "operator_tip" | "dev_fix" | "root_cause";
+
+export type CaseStatus = "draft" | "pending_review" | "published" | "rejected" | "archived";
+
+export interface CaseNoteOut {
+  id: number;
+  case_id: number;
+  author_id: number | null;
+  author_name: string;
+  author_role: UserRole | string;
+  note_type: CaseNoteType;
+  content: string;
+  created_at: string;
+  updated_at?: string;
+}
+
+export interface CaseOut {
+  id: number;
+  workspace_id: number;
+  source_thread_id: string | null;
+  title: string;
+  category: string;
+  pattern_key: string | null;
+  symptom: string;
+  resolution: string;
+  tags: string[];
+  status: CaseStatus | string;
+  hit_count: number;
+  confirmed_hit_count: number;
+  created_by: number | null;
+  reviewed_by: number | null;
+  created_at: string;
+  updated_at: string;
+  notes_count?: number;
+  notes?: CaseNoteOut[];
+}
+
+export interface CaseDraftOut {
+  title: string;
+  category: string;
+  pattern_key: string;
+  symptom: string;
+  resolution: string;
+  tags: string[];
+}
+
+export interface CaseNotePreview {
+  id?: number;
+  note_type: CaseNoteType | string;
+  content: string;
+  author_name?: string;
+  author_role?: string;
+  created_at?: string;
+}
+
+export interface CaseHitData {
+  case_id: number;
+  title: string;
+  category: string;
+  similarity: number;
+  hit_count: number;
+  query_log_id: number | null;
+  notes_preview: CaseNotePreview[];
+}
+
+export interface CaseSuggestionData {
+  pattern_key: string;
+  category: string;
+  repeat_count: number;
+  threshold: number;
+  suggested_title: string;
+  suggested_symptom: string;
+  suggested_resolution: string;
+}
+
+export interface AnalyticsTopPattern {
+  pattern_key: string;
+  category: string;
+  count: number;
+  has_case: boolean;
+  case_id: number | null;
+}
+
+export interface AnalyticsCategoryBreakdown {
+  category: string;
+  count: number;
+}
+
+export interface AnalyticsDailyTrend {
+  date: string;
+  total_queries: number;
+  l1_hit_count: number;
+}
+
+export interface AnalyticsOverviewOut {
+  total_queries: number;
+  l1_hit_count: number;
+  l1_confirmed_count: number;
+  l1_bypass_count: number;
+  l1_interception_rate: number;
+  published_case_count: number;
+  pending_case_count: number;
+  top_patterns: AnalyticsTopPattern[];
+  category_breakdown: AnalyticsCategoryBreakdown[];
+  daily_trend: AnalyticsDailyTrend[];
+}
+
 export type SseEvent =
   | { event: "node_status"; data: NodeStatusData }
   | { event: "tool_start"; data: ToolStartData }
@@ -88,6 +195,8 @@ export type SseEvent =
   | { event: "citations"; data: CitationsData }
   | { event: "token"; data: TokenData }
   | { event: "interrupt_approval"; data: InterruptApprovalData }
+  | { event: "case_hit"; data: CaseHitData }
+  | { event: "case_suggestion"; data: CaseSuggestionData }
   | { event: "done"; data: DoneData }
   | { event: "error"; data: ErrorData };
 
@@ -159,6 +268,9 @@ export interface AssistantMessage {
   done?: DoneData;
   error?: ErrorData;
   streaming: boolean;
+  caseHit?: CaseHitData;
+  caseSuggestion?: CaseSuggestionData;
+  caseConfirmed?: boolean;
 }
 
 export type ChatMessage = UserMessage | AssistantMessage;
@@ -222,6 +334,9 @@ export interface AdminSettings {
   embedding_model: string;
   rerank_model: string;
   api_key_configured: boolean;
+  case_publish_mode: "direct" | "review";
+  case_suggest_threshold: number;
+  l1_short_circuit_threshold: number;
 }
 
 export interface KbDocMeta {
@@ -263,6 +378,7 @@ export interface ChatStreamRequest {
   threadId: string;
   scenarioId?: string;
   workspaceId?: number;
+  bypassL1?: boolean;
 }
 
 export interface ResumeStreamRequest {

@@ -4,729 +4,507 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Agent Hub · 去中心化多智能体中控台</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap">
   <style>
-    :root {
-      --bg: #0b1020;
-      --panel: #131a2e;
-      --panel-2: #19223c;
-      --border: #263252;
-      --text: #e5ecff;
-      --muted: #8e9ec2;
-      --primary: #4f8cff;
-      --primary-hover: #3b78f2;
-      --green: #22c55e;
-      --purple: #a855f7;
-      --amber: #f59e0b;
-      --red: #ef4444;
-      --gray: #64748b;
-      --quota-green: #3d8f5a;
-      --quota-yellow: #b8860b;
-      --quota-red: #b54a4a;
-      --quota-green-bg: rgba(61, 143, 90, 0.18);
-      --quota-yellow-bg: rgba(184, 134, 11, 0.18);
-      --quota-red-bg: rgba(181, 74, 74, 0.18);
-    }
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      font-size: 13.5px;
-      line-height: 1.55;
-      min-height: 100vh;
-    }
-    .topbar {
-      position: sticky;
-      top: 0;
-      z-index: 20;
-      background: rgba(11, 16, 32, 0.92);
-      backdrop-filter: blur(10px);
-      border-bottom: 1px solid var(--border);
-      padding: 12px 24px;
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-    }
-    .brand { display: flex; align-items: center; gap: 10px; }
-    .brand-dot {
-      width: 10px; height: 10px; border-radius: 50%;
-      background: var(--green); box-shadow: 0 0 10px var(--green);
-    }
-    .brand h1 { font-size: 16px; font-weight: 700; letter-spacing: 0.3px; }
-    .brand span { font-size: 12px; color: var(--muted); }
-    .top-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-    .ctrl-group {
-      display: flex; align-items: center; gap: 6px;
-      background: var(--panel); border: 1px solid var(--border);
-      padding: 5px 10px; border-radius: 8px;
-    }
-    .ctrl-group label { font-size: 12px; color: var(--muted); white-space: nowrap; }
-    select, input[type="text"], input[type="number"], textarea {
-      background: var(--panel-2);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 5px 9px;
-      font-size: 13px;
-      font-family: inherit;
-      outline: none;
-    }
-    select:focus, input[type="text"]:focus, input[type="number"]:focus, textarea:focus { border-color: var(--primary); }
-    button {
-      background: var(--primary);
-      color: #fff;
-      border: none;
-      border-radius: 6px;
-      padding: 6px 12px;
-      font-size: 12.5px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: background 0.15s, opacity 0.15s;
-    }
-    button:hover { background: var(--primary-hover); }
-    button.secondary { background: var(--panel-2); border: 1px solid var(--border); color: var(--text); }
-    button.secondary:hover { border-color: var(--primary); }
-    button.danger { background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.45); color: #fca5a5; }
-    button.success { background: rgba(34, 197, 94, 0.16); border: 1px solid rgba(34, 197, 94, 0.45); color: #86efac; }
-    button.small { padding: 4px 9px; font-size: 12px; }
-    button:disabled { opacity: 0.5; cursor: not-allowed; }
+:root{
+  --bg:#EAEEF4; --surface:#F4F6FA; --card:#FFFFFF; --line:#D8E0EA; --line2:#E6ECF2;
+  --ink:#0F172A; --ink2:#475569; --ink3:#94A3B8;
+  --accent:#2563EB; --accent-h:#1D4ED8; --accent-bg:#EFF6FF;
+  --ok:#15803D; --ok-bg:#F0FDF4; --warn:#B45309; --warn-bg:#FFFBEB; --bad:#B91C1C; --bad-bg:#FEF2F2;
+  --sans:"Inter",-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif;
+  --mono:"JetBrains Mono",ui-monospace,"SF Mono",Consolas,monospace;
+  color-scheme:light;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--ink);font:13px/1.45 var(--sans);font-variant-numeric:tabular-nums;min-height:100vh}
+button,input,select,textarea{font:inherit;color:inherit}
+.mono,code{font-family:var(--mono);font-size:12px}
+.num{font-family:var(--mono);font-size:12px;font-variant-numeric:tabular-nums}
+svg.i{width:14px;height:14px;flex:none;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
 
-    .container { max-width: 1380px; margin: 0 auto; padding: 20px 24px 48px; display: flex; flex-direction: column; gap: 20px; }
-    .section {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 16px 18px;
-    }
-    .section-head {
-      display: flex; justify-content: space-between; align-items: center;
-      margin-bottom: 14px; gap: 10px; flex-wrap: wrap;
-    }
-    .section-title { font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
-    .section-sub { font-size: 12px; color: var(--muted); }
+.bar{position:sticky;top:0;z-index:20;height:52px;background:var(--card);border-bottom:1px solid var(--line);box-shadow:0 1px 2px rgba(15,23,42,.03);
+  display:flex;align-items:center;gap:16px;padding:0 20px}
+.brand{display:flex;align-items:baseline;gap:10px;min-width:0;flex:1}
+.brand b{font-size:15px;font-weight:650;white-space:nowrap}
+.brand .repo{color:var(--ink3);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--ok);display:inline-block;flex:none}
+.tools{display:flex;align-items:center;gap:8px;flex-wrap:nowrap}
+.fld{display:flex;align-items:center;gap:6px;color:var(--ink2);font-size:12px;white-space:nowrap}
+.sep{width:1px;height:20px;background:var(--line)}
+input[type=text],input[type=number],select,textarea{height:28px;border:1px solid var(--line);border-radius:6px;background:#fff;padding:0 8px;outline:none}
+textarea{height:auto;padding:8px;resize:vertical;line-height:1.5}
+input:focus,select:focus,textarea:focus,button:focus-visible{outline:2px solid var(--accent);outline-offset:-1px;border-color:var(--accent)}
+.btn{height:28px;display:inline-flex;align-items:center;gap:6px;padding:0 10px;border:1px solid var(--line);background:#fff;border-radius:6px;cursor:pointer;white-space:nowrap;color:var(--ink)}
+.btn:hover{background:var(--bg);border-color:#CBD5E1}
+.btn.pri{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.pri:hover{background:var(--accent-h);border-color:var(--accent-h)}
+.btn.sm{height:24px;padding:0 8px;font-size:12px}
+.btn.danger{color:var(--bad)} .btn.danger:hover{background:var(--bad-bg);border-color:#FECACA}
+.btn.ghost{border-color:transparent;color:var(--ink2)}.btn.ghost:hover{background:var(--bg);border-color:transparent}
+.btn.soft{background:var(--accent-bg);border-color:#DBEAFE;color:var(--accent)}.btn.soft:hover{background:#DBEAFE;border-color:#BFDBFE}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.sw{position:relative;width:30px;height:18px;border-radius:9px;background:#CBD5E1;border:0;cursor:pointer;padding:0;flex:none;transition:background .15s}
+.sw::after{content:"";position:absolute;left:2px;top:2px;width:14px;height:14px;border-radius:50%;background:#fff;transition:transform .15s}
+.sw[aria-checked=true],.sw[aria-pressed=true]{background:var(--accent)}
+.sw[aria-checked=true]::after,.sw[aria-pressed=true]::after{transform:translateX(12px)}
+.sw.sm{width:26px;height:16px}.sw.sm::after{width:12px;height:12px}
+.sw.sm[aria-checked=true]::after,.sw.sm[aria-pressed=true]::after{transform:translateX(10px)}
+.sw:disabled{opacity:.55;cursor:wait}
 
-    .grid-agents {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-      gap: 14px;
-    }
-    .agent-card {
-      background: var(--panel-2);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 14px;
-      display: flex; flex-direction: column; gap: 10px;
-      transition: border-color 0.15s;
-    }
-    .agent-card.is-host { border-color: rgba(168, 85, 247, 0.7); box-shadow: 0 0 0 1px rgba(168, 85, 247, 0.25) inset; }
-    .agent-card.is-disabled { opacity: 0.72; border-style: dashed; }
-    .agent-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
-    .agent-name { font-size: 14.5px; font-weight: 700; }
-    .agent-id { font-size: 11.5px; color: var(--muted); font-family: Consolas, monospace; }
-    .badge {
-      display: inline-flex; align-items: center; gap: 4px;
-      padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; white-space: nowrap;
-    }
-    .badge.host { background: rgba(168, 85, 247, 0.2); color: #d8b4fe; border: 1px solid rgba(168, 85, 247, 0.5); }
-    .badge.online { background: rgba(34, 197, 94, 0.16); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.45); }
-    .badge.gui { background: rgba(245, 158, 11, 0.16); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.45); }
-    .badge.disabled { background: rgba(239, 68, 68, 0.14); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35); }
-    .badge.offline { background: rgba(100, 116, 139, 0.2); color: #cbd5e1; border: 1px solid rgba(100, 116, 139, 0.4); }
-    .badge.running { background: rgba(34, 197, 94, 0.2); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.6); }
-    .badge.failed { background: rgba(239, 68, 68, 0.2); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.55); }
-    .badge.failover { background: rgba(245, 158, 11, 0.2); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.55); }
-    .badge.pending { background: rgba(79, 140, 255, 0.16); color: #93c5fd; border: 1px solid rgba(79, 140, 255, 0.45); }
+main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:flex;flex-direction:column;gap:14px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:10px;box-shadow:0 1px 2px rgba(15,23,42,.04);min-width:0}
+.ph{display:flex;align-items:center;gap:8px;background:#F8FAFC;padding:6px 14px;border-radius:10px 10px 0 0;min-height:36px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.ph h2{margin:0;font-size:13px;font-weight:650}
+.ph .meta{color:var(--ink3);font-size:12px}
+.ph .sp{flex:1}
+.pb{padding:10px 12px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden}
+.seg button{border:0;background:#fff;height:24px;padding:0 10px;cursor:pointer;font-size:12px;color:var(--ink2);border-right:1px solid var(--line)}
+.seg button:last-child{border-right:0}
+.seg button:hover{background:var(--bg)}
+.seg button.on,.seg button.active{background:var(--accent-bg);color:var(--accent);font-weight:600}
 
-    @keyframes hubPulse {
-      0%, 100% { opacity: 1; transform: scale(1); box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.7); }
-      50% { opacity: 0.75; transform: scale(1.12); box-shadow: 0 0 0 6px rgba(34, 197, 94, 0); }
-    }
-    .pulse-dot {
-      display: inline-block; width: 7px; height: 7px; border-radius: 50%;
-      background: var(--green); animation: hubPulse 1.6s infinite;
-    }
-    .slot-row {
-      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-    }
-    .slot-badge {
-      display: inline-flex; align-items: center; gap: 6px;
-      padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
-      background: rgba(100, 116, 139, 0.16); color: #cbd5e1; border: 1px solid rgba(100, 116, 139, 0.35);
-    }
-    .slot-badge.busy {
-      background: rgba(34, 197, 94, 0.18); color: #86efac; border-color: rgba(34, 197, 94, 0.6);
-      box-shadow: 0 0 10px rgba(34, 197, 94, 0.16);
-    }
-    .conc-box {
-      border-top: 1px solid rgba(255, 255, 255, 0.06);
-      padding-top: 9px;
-      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-    }
-    .conc-ctrl {
-      display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
-    }
-    .conc-ctrl input[type="number"] {
-      width: 58px; padding: 3px 6px; text-align: center; font-family: Consolas, monospace; font-size: 12.5px;
-    }
+.bd{display:inline-flex;align-items:center;gap:5px;height:18px;padding:0 7px;border-radius:9px;font-size:11px;font-weight:550;white-space:nowrap;background:var(--bg);color:var(--ink2);border:1px solid var(--line)}
+.bd::before{content:"";width:5px;height:5px;border-radius:50%;background:currentColor}
+.bd.ok{color:var(--ok);background:var(--ok-bg);border-color:#DCFCE7}
+.bd.warn{color:var(--warn);background:var(--warn-bg);border-color:#FEF3C7}
+.bd.bad{color:var(--bad);background:var(--bad-bg);border-color:#FEE2E2}
+.bd.run{color:var(--accent);background:var(--accent-bg);border-color:#DBEAFE}
+.bd.off{color:var(--ink3)}
+.bd.plain::before{display:none}
+.tag{display:inline-block;font-family:var(--mono);font-size:11px;padding:0 5px;border-radius:4px;background:var(--bg);border:1px solid var(--line);color:var(--ink2);line-height:17px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle}
 
-    /* 动态并发任务泳道 + DAG 预演器 */
-    .sub-block {
-      background: #0e1427;
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 14px;
-    }
-    .sub-block + .sub-block { margin-top: 14px; }
-    .sub-head {
-      display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
-      margin-bottom: 12px;
-    }
-    .sub-title { font-size: 13.5px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
-    .poll-pill {
-      display: inline-flex; align-items: center; gap: 6px;
-      font-size: 11.5px; color: var(--muted);
-      background: var(--panel-2); border: 1px solid var(--border);
-      padding: 3px 9px; border-radius: 999px;
-    }
-    .poll-pill.active { color: #86efac; border-color: rgba(34, 197, 94, 0.5); background: rgba(34, 197, 94, 0.12); }
+.top{display:flex;flex-direction:column;gap:10px}
+.lanes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;padding:12px;background:var(--surface);height:auto;max-height:400px;overflow-y:auto;align-content:start}
+.lanes-more{grid-column:1/-1;display:flex;justify-content:center;padding:2px 0 0}
+.lanes-more .btn{width:100%;justify-content:center;color:var(--ink2);background:var(--bg);border-style:dashed}
+.rc{border:1px solid var(--line);border-radius:8px;padding:10px 12px;display:flex;flex-direction:column;gap:4px;min-width:0;cursor:pointer;background:#FFFFFF;box-shadow:0 1px 2px rgba(15,23,42,.03)}
+.rc:hover{border-color:#CBD5E1}
+.rc.open{border-color:var(--accent)}
+.rc.is-running{border-color:#86EFAC;border-left:3px solid var(--ok);background:#FAFFFC}
+.rc.has-violation{border-color:#FECACA;border-left:3px solid var(--bad);background:#FFFBFB}
+.rc .t{display:flex;gap:8px;align-items:flex-start}
+.rc .t b{font-weight:600;flex:1;min-width:0;line-height:1.35}
+.rc .kv{display:flex;gap:6px 12px;flex-wrap:wrap;color:var(--ink2);font-size:12px}
+.rc .kv span b{color:var(--ink);font-weight:500}
+.rc .files{display:flex;flex-wrap:wrap;gap:4px}
+.rc .foot{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:2px}
+.rc .foot .sp{flex:1}
+.fo{font-size:12px;color:var(--warn);background:var(--warn-bg);border:1px solid #FEF3C7;border-radius:5px;padding:3px 7px}
+.vio{font-size:12px;color:var(--bad);background:var(--bad-bg);border:1px solid #FEE2E2;border-radius:5px;padding:3px 7px}
+.log{display:none;background:#0F172A;color:#CBD5E1;border-radius:5px;padding:8px;font:11px/1.55 var(--mono);white-space:pre-wrap;max-height:150px;overflow:auto}
+.rc.open .log{display:block}
+.empty{color:var(--ink3);padding:14px 0;text-align:center}
+.mini{background:none;border:0;color:var(--ink3);cursor:pointer;padding:2px;display:inline-flex;border-radius:4px;line-height:1}
+.mini:hover{color:var(--bad);background:var(--bad-bg)}
+.mini:disabled{opacity:.45;cursor:not-allowed}
 
-    .swimlane-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
-      gap: 12px;
-    }
-    .run-card {
-      background: var(--panel-2);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px 13px;
-      display: flex; flex-direction: column; gap: 8px;
-      cursor: pointer;
-      transition: border-color 0.15s, box-shadow 0.15s;
-    }
-    .run-card:hover { border-color: var(--primary); }
-    .run-card.is-running {
-      border-color: rgba(34, 197, 94, 0.6);
-      box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.2) inset;
-    }
-    .run-card.has-violation {
-      border-color: rgba(239, 68, 68, 0.85);
-      box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.3) inset;
-    }
-    .run-card-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
-    .run-card-title { font-weight: 700; font-size: 13.5px; }
-    .run-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: 12px; color: var(--muted); }
-    .file-tags { display: flex; flex-wrap: wrap; gap: 5px; }
-    .file-tag {
-      font-family: Consolas, Monaco, monospace; font-size: 11.5px;
-      background: rgba(79, 140, 255, 0.1); color: #bfdbfe;
-      border: 1px solid rgba(79, 140, 255, 0.28);
-      padding: 1px 6px; border-radius: 5px; word-break: break-all;
-    }
-    .violation-alert {
-      background: rgba(239, 68, 68, 0.14);
-      border: 1px solid rgba(239, 68, 68, 0.55);
-      color: #fecaca; border-radius: 6px; padding: 6px 9px; font-size: 12px;
-    }
-    .failover-box {
-      background: rgba(245, 158, 11, 0.12);
-      border: 1px solid rgba(245, 158, 11, 0.45);
-      color: #fde68a; border-radius: 6px; padding: 6px 9px; font-size: 12px;
-    }
-    .run-log-inline {
-      margin-top: 4px;
-      background: #070b16; border: 1px solid var(--border); border-radius: 6px;
-      padding: 10px; font-family: Consolas, Monaco, monospace; font-size: 11.5px; color: #cbd5e1;
-      max-height: 240px; overflow: auto; white-space: pre-wrap; word-break: break-word;
-      cursor: text;
-    }
+.lk-sum{display:flex;gap:14px;font-size:12px;color:var(--ink2);padding:8px 12px;border-bottom:1px solid var(--line2)}
+.lk-sum b{color:var(--ink);font-family:var(--mono)}
+.lk-sec{background:var(--surface);padding:10px 12px;border-bottom:1px solid var(--line2)}
+.lk-sec:last-child{border-bottom:0}
+.lk-sec h3{margin:0 0 4px;font-size:12px;font-weight:600;color:var(--ink2);display:flex;gap:6px;align-items:center}
+.lk-sec h3 .c{font-family:var(--mono);color:var(--ink3);font-weight:400}
+.rail .al{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:8px}
+.alr{border:1px solid var(--line);background:#fff;border-radius:7px;padding:8px 10px;display:flex;flex-direction:column;gap:3px;min-width:0}
+.alr.is-alert{border-color:#FECACA;border-left:3px solid var(--bad);background:#FFFBFB}
+.alr .h{display:flex;align-items:center;gap:6px}
+.alr .h b{flex:1;font-weight:600}
+.alr .m{font-size:11px;color:var(--ink2)}
+.alr .m.mono{overflow-wrap:anywhere}
+.alr .f{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.alr .f .sp{flex:1}
+.lk-idle{display:none;padding:8px 12px;color:var(--ink3);font-size:12px}
+.rail.idle .lk-idle{display:block}
+.rail.idle .lk-sec{display:none}
+.poll-pill{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--ink3);background:var(--bg);border:1px solid var(--line);padding:2px 8px;border-radius:999px}
+.poll-pill.active{color:var(--ok);border-color:#BBF7D0;background:var(--ok-bg)}
 
-    .dag-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
-    .dag-editor {
-      width: 100%; font-family: Consolas, Monaco, monospace; font-size: 12.5px;
-      line-height: 1.5; resize: vertical;
-    }
-    .dag-summary {
-      margin-top: 12px; display: flex; flex-direction: column; gap: 10px;
-    }
-    .summary-bar {
-      display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center;
-      background: var(--panel-2); border: 1px solid var(--border);
-      border-radius: 8px; padding: 9px 12px; font-size: 12.5px;
-    }
-    .load-pills { display: flex; flex-wrap: wrap; gap: 6px; }
-    .load-pill {
-      display: inline-flex; align-items: center; gap: 6px;
-      background: rgba(79, 140, 255, 0.12); border: 1px solid rgba(79, 140, 255, 0.35);
-      color: #dbeafe; padding: 3px 9px; border-radius: 999px; font-size: 12px;
-    }
-    .conflict-banner {
-      background: rgba(245, 158, 11, 0.12);
-      border: 1px solid rgba(245, 158, 11, 0.5);
-      border-radius: 8px; padding: 10px 12px; font-size: 12.5px; color: #fde68a;
-    }
-    .conflict-banner ul { margin: 6px 0 0 18px; }
-    .conflict-banner li { margin-bottom: 3px; }
-    .ok-banner {
-      background: rgba(34, 197, 94, 0.1); border: 1px solid rgba(34, 197, 94, 0.35);
-      border-radius: 8px; padding: 8px 12px; font-size: 12.5px; color: #86efac;
-    }
-    .err-banner {
-      background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.5);
-      border-radius: 8px; padding: 10px 12px; font-size: 12.5px; color: #fecaca;
-    }
-    .waves-wrap { display: flex; flex-direction: column; gap: 10px; }
-    .wave-lane {
-      background: var(--panel); border: 1px solid var(--border);
-      border-radius: 10px; padding: 12px;
-    }
-    .wave-head {
-      display: flex; justify-content: space-between; align-items: center;
-      margin-bottom: 10px; gap: 8px; flex-wrap: wrap;
-    }
-    .wave-title { font-weight: 700; font-size: 13.5px; color: #93c5fd; }
-    .wave-tasks {
-      display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 10px;
-    }
-    .wave-task-card {
-      background: var(--panel-2); border: 1px solid var(--border);
-      border-radius: 8px; padding: 10px 12px;
-      display: flex; flex-direction: column; gap: 6px;
-    }
+.clip{overflow:hidden}
+.agents,.roles{display:grid;gap:12px;padding:12px;background:var(--surface)}
+.agents{grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
+.roles{grid-template-columns:repeat(2,minmax(0,1fr))}
+.ag,.rl{background:#FFFFFF;border:1px solid var(--line);border-radius:8px;padding:12px;display:flex;flex-direction:column;gap:8px;min-width:0}
+.ag{transition:border-color .15s,box-shadow .15s}
+.ag.is-host,.ag.ctrl{border-top:2px solid var(--accent)}
+.ag[data-agent="antigravity"]{border-left:3px solid #2563EB;background:#F8FBFF}
+.ag[data-agent="codex"]{border-left:3px solid #059669;background:#F6FBF8}
+.ag[data-agent="cursor"]{border-left:3px solid #4F46E5;background:#F8F8FF}
+.ag[data-agent="claude"]{border-left:3px solid #D97706;background:#FFFBF5}
+.ag[data-agent="antigravity"] .hd .id{color:#2563EB}
+.ag[data-agent="codex"] .hd .id{color:#059669}
+.ag[data-agent="cursor"] .hd .id{color:#4F46E5}
+.ag[data-agent="claude"] .hd .id{color:#D97706}
+.ag.is-host[data-agent="antigravity"]{background:#F3F7FF;border-color:#BFDBFE;border-left:3px solid #2563EB}
+.ag:hover{border-color:#B8C5D6;box-shadow:0 2px 6px rgba(15,23,42,.04)}
+.ag.is-disabled,.ag.dis,.ag.is-unavailable{background:#F1F5F9;border:1px dashed #CBD5E1;box-shadow:none}
+.ag.is-disabled .hd .id,.ag.dis .hd .id,.ag.is-unavailable .hd .id{color:var(--ink3)}
+.bd.ag-antigravity{color:#2563EB;background:#EFF6FF;border-color:#BFDBFE}
+.bd.ag-codex{color:#059669;background:#ECFDF5;border-color:#A7F3D0}
+.bd.ag-cursor{color:#4F46E5;background:#EEF2FF;border-color:#C7D2FE}
+.bd.ag-claude{color:#D97706;background:#FFFBEB;border-color:#FDE68A}
+.rl[data-role="backend"]{border-left:3px solid #059669}
+.rl[data-role="frontend"]{border-left:3px solid #4F46E5}
+.rl[data-role="reviewer"]{border-left:3px solid #D97706}
+.rl[data-role="tooling"]{border-left:3px solid #0891B2}
+.rl[data-role="backend"] .role-tag{color:#059669;background:#ECFDF5;border-color:#A7F3D0}
+.rl[data-role="frontend"] .role-tag{color:#4F46E5;background:#EEF2FF;border-color:#C7D2FE}
+.rl[data-role="reviewer"] .role-tag{color:#B45309;background:#FFFBEB;border-color:#FDE68A}
+.rl[data-role="tooling"] .role-tag{color:#0E7490;background:#ECFEFF;border-color:#A5F3FC}
+.ag .hd{display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:nowrap}
+.ag .hd b{font-weight:650;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:0 1 auto}
+.ag .hd .id{color:var(--ink3);font-family:var(--mono);font-size:11px}
+.ag .hd .sp{flex:1}
+.ag .meta2{display:flex;flex-wrap:wrap;align-items:center;gap:3px 10px;font-size:12px;color:var(--ink3)}
+.nm{display:flex;align-items:baseline;gap:6px;min-width:0;overflow:hidden}
+.nm b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nm .id{white-space:nowrap}
+.ag .meta2 b{color:var(--ink);font-weight:550;font-family:var(--mono);font-size:12px;margin-left:3px}
+.lvl{display:inline-flex;border:1px solid var(--line);border-radius:5px;overflow:hidden}
+.lvl button{border:0;border-right:1px solid var(--line);background:#fff;font-size:11px;height:22px;padding:0 8px;cursor:pointer;color:var(--ink3)}
+.lvl button:last-child{border-right:0}
+.lvl button.g.on,.lvl button.level-green.is-active{background:var(--ok-bg);color:var(--ok);font-weight:600}
+.lvl button.y.on,.lvl button.level-yellow.is-active{background:var(--warn-bg);color:var(--warn);font-weight:600}
+.lvl button.r.on,.lvl button.level-red.is-active{background:var(--bad-bg);color:var(--bad);font-weight:600}
+.lvl button:disabled{opacity:.55;cursor:not-allowed}
+.ag.dis .dimable,.ag.is-disabled .dimable{opacity:.5}
+.ag .ln{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--ink2)}
+.ag .ln .sp{flex:1}
+.ag .ln input[type=number]{width:46px;height:24px}
+.ag .ln input.wt{width:48px}
+.caps{display:flex;gap:4px}
+.caps label{flex:1;display:flex;align-items:center;justify-content:center;gap:4px;border:1px solid var(--line);border-radius:5px;padding:2px 4px;font-size:12px;cursor:pointer;min-width:0;white-space:nowrap}
+.caps label:hover{background:var(--bg)}
+.caps label.on{background:var(--accent-bg);border-color:#BFDBFE;color:var(--accent)}
+.caps input{accent-color:var(--accent);margin:0;width:12px;height:12px}
+.rl .rh{display:flex;align-items:center;gap:6px}
+.rl .rh b{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rl .rh .sp{flex:1}
+.stp{display:flex;flex-wrap:wrap;gap:2px 6px;align-items:center;font-size:12px;line-height:1.5}
+.stp .skip{color:var(--ink3)}.stp .hit{color:var(--ok);font-weight:550}.stp i{font-style:normal;opacity:.85}.stp .arr{color:#CBD5E1}
+.lks{display:flex;flex-wrap:wrap;gap:4px}
+.rl .ln{display:flex;align-items:center;gap:6px;margin-top:auto;justify-content:flex-end}
+.rl .chain{width:100%;height:26px}
+.chain{width:100%;min-width:200px;font-family:var(--mono);font-size:12px}
+.quota-err{font-size:11.5px;color:var(--bad)}
+.usage-hint{font-size:11.5px;color:var(--warn);font-weight:500}
+.usage-err{font-size:11.5px;color:var(--bad);padding:0 12px 8px}
+.cooldown-cell{font-family:var(--mono);font-size:12px}
+.cooldown-cell.is-idle{color:var(--ink3);font-family:inherit}
 
-    .reason { font-size: 12px; color: var(--muted); word-break: break-all; }
-    .cap-box {
-      border-top: 1px solid rgba(255, 255, 255, 0.06);
-      padding-top: 9px;
-      display: flex; flex-direction: column; gap: 7px;
-    }
-    .cap-label { font-size: 12px; color: var(--muted); }
-    .cap-chips { display: flex; flex-wrap: wrap; gap: 6px; }
-    .chip {
-      display: inline-flex; align-items: center; gap: 5px;
-      background: rgba(255, 255, 255, 0.04);
-      border: 1px solid var(--border);
-      padding: 3px 8px; border-radius: 6px; font-size: 12px; cursor: pointer;
-    }
-    .chip input { accent-color: var(--primary); cursor: pointer; }
-    .card-actions { display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; }
+.tabs{display:flex;gap:2px;padding:0 8px;border-bottom:1px solid var(--line);overflow-x:auto}
+.tabs button{border:0;background:none;height:40px;padding:0 12px;cursor:pointer;color:var(--ink2);border-bottom:2px solid transparent;margin-bottom:-1px;white-space:nowrap}
+.tabs button:hover{color:var(--ink)}
+.tabs button.on{color:var(--accent);border-bottom-color:var(--accent);font-weight:600}
+.pane{display:none}.pane.on{display:block}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:28px}
+.uh2{display:flex;align-items:baseline;gap:10px;margin-bottom:6px}.uh2 .sub-h{margin:0}.uh2 .hint{margin-left:auto}
+.pbar{height:6px;background:var(--line2);border-radius:3px;overflow:hidden;min-width:0}
+.pbar i{display:block;height:100%;background:var(--accent);border-radius:3px}
+.pbar.warn i{background:#D97706}.pbar.bad i{background:#DC2626}
+.meter{border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin-bottom:8px;display:flex;flex-direction:column;gap:6px}
+.meter .mt{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--ink2)}
+.meter .mt b{font-size:15px;font-weight:600;color:var(--ink)}
+.meter .mt input{width:92px;height:24px}
+.urow{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(60px,1fr) 80px 44px;gap:10px;align-items:center;padding:6px 0;border-bottom:1px solid var(--line2);font-size:12px}
+.urow:last-child{border-bottom:0}
+.urow .nm2{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.urow .r{text-align:right}
+.urow.c5{grid-template-columns:minmax(96px,140px) minmax(60px,1fr) 52px 52px 72px}
+.urow.hd2{color:var(--ink3);font-size:11px;padding-top:0}
+.sub-h{margin:0 0 8px;font-size:12px;font-weight:600;color:var(--ink2)}
+.wave{border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin-bottom:8px}
+.wave h4{margin:0 0 6px;font-size:12px;font-weight:600}
+.wave .it{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:3px 0;font-size:12px}
+.hint{color:var(--ink3);font-size:12px}
+.out{background:#F8FAFC;border:1px solid var(--line);border-radius:6px;padding:8px 10px;font:12px/1.55 var(--mono);white-space:pre-wrap;min-height:60px;overflow:auto;max-height:260px}
+.ho{background:#F8FAFC;border:1px solid var(--line);border-radius:6px;padding:8px 10px;font:12px/1.6 var(--mono);white-space:pre-wrap;max-height:150px;overflow:auto;margin-top:8px}
+.loglist{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:6px;max-height:190px;overflow:auto}
+.loglist div{display:flex;gap:10px;padding:5px 10px;border-bottom:1px solid var(--line2);font-size:12px;cursor:pointer}
+.loglist div:last-child{border-bottom:0}
+.loglist div:hover{background:var(--accent-bg)}
+.loglist div span:first-child{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--mono)}
+.loglist div span:last-child{color:var(--ink3);white-space:nowrap}
+.form{display:grid;gap:10px}
+.form label{display:grid;gap:4px;color:var(--ink2);font-size:12px}
+.form select{height:30px}
+.form-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px}
+.form-field{display:flex;flex-direction:column;gap:4px}
+.form-field label{font-size:12px;color:var(--ink2)}
+.collapsible{margin:0 12px 12px;padding:12px;background:#F8FAFC;border:1px solid var(--line);border-radius:8px;display:none}
+.collapsible.open{display:block}
+.summary-bar{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 12px;font-size:12.5px;margin-bottom:8px}
+.load-pills{display:flex;flex-wrap:wrap;gap:6px}
+.load-pill{display:inline-flex;align-items:center;gap:6px;background:var(--accent-bg);border:1px solid #BFDBFE;color:var(--accent);padding:3px 9px;border-radius:999px;font-size:12px}
+.conflict-banner{background:var(--warn-bg);border:1px solid #FEF3C7;border-radius:8px;padding:10px 12px;font-size:12.5px;color:var(--warn);margin-bottom:8px}
+.conflict-banner ul{margin:6px 0 0 18px}
+.ok-banner{background:var(--ok-bg);border:1px solid #BBF7D0;border-radius:8px;padding:8px 12px;font-size:12.5px;color:var(--ok);margin-bottom:8px}
+.err-banner{background:var(--bad-bg);border:1px solid #FEE2E2;border-radius:8px;padding:10px 12px;font-size:12.5px;color:var(--bad);margin-bottom:8px}
+.waves-wrap{display:flex;flex-direction:column;gap:8px}
+.wave-lane{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+.wave-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;flex-wrap:wrap}
+.wave-title{font-weight:700;font-size:13px;color:var(--accent)}
+.wave-tasks{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px}
+.wave-task-card{background:#fff;border:1px solid var(--line);border-radius:8px;padding:8px 10px;display:flex;flex-direction:column;gap:6px}
+.subagent-tag{display:inline-block;margin-left:4px;padding:0 5px;font-size:11px;color:var(--ink3);border:1px solid var(--line);border-radius:4px;background:var(--bg)}
+.worktree-badge{background:var(--bg);border:1px solid var(--line);border-radius:5px;padding:1px 6px}
+.worktree-conflict{color:var(--bad)}
+@keyframes hubPulse{0%,100%{opacity:1}50%{opacity:.55}}
+.pulse-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--ok);animation:hubPulse 1.6s infinite}
 
-    /* 额度水位控制列（A4） */
-    .quota-row {
-      border-top: 1px solid rgba(255, 255, 255, 0.06);
-      padding-top: 9px;
-      display: grid;
-      grid-template-columns: 1.4fr 1.1fr 0.7fr;
-      gap: 10px;
-      align-items: start;
-    }
-    @media (max-width: 420px) {
-      .quota-row { grid-template-columns: 1fr; }
-    }
-    .quota-col { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-    .quota-col-label { font-size: 11.5px; color: var(--muted); }
-    .quota-level-group {
-      display: inline-flex; align-items: stretch;
-      border: 1px solid var(--border); border-radius: 6px; overflow: hidden;
-    }
-    .quota-level-btn {
-      background: transparent; color: var(--muted); border: none; border-radius: 0;
-      padding: 4px 8px; font-size: 11.5px; font-weight: 600;
-      border-right: 1px solid var(--border); cursor: pointer;
-    }
-    .quota-level-btn:last-child { border-right: none; }
-    .quota-level-btn:hover { background: rgba(255, 255, 255, 0.04); }
-    .quota-level-btn.is-active.level-green {
-      background: var(--quota-green-bg); color: #9dcca9; border-color: var(--quota-green);
-    }
-    .quota-level-btn.is-active.level-yellow {
-      background: var(--quota-yellow-bg); color: #e0c56a;
-    }
-    .quota-level-btn.is-active.level-red {
-      background: var(--quota-red-bg); color: #e0a0a0;
-    }
-    .quota-level-btn:disabled { opacity: 0.55; cursor: not-allowed; }
-    .cooldown-cell {
-      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-      font-family: Consolas, Monaco, monospace; font-size: 12.5px; min-height: 24px;
-    }
-    .cooldown-cell.is-idle { color: var(--muted); font-family: inherit; }
-    .cooldown-clear {
-      background: none; border: none; color: var(--primary); padding: 0;
-      font-size: 12px; font-weight: 600; cursor: pointer; border-radius: 0;
-    }
-    .cooldown-clear:hover { background: none; text-decoration: underline; color: #93c5fd; }
-    .today-count { font-family: Consolas, Monaco, monospace; font-size: 13px; font-weight: 600; }
-    .quota-err { font-size: 11.5px; color: #fca5a5; grid-column: 1 / -1; }
+.toast{position:fixed;right:20px;bottom:20px;z-index:99;background:#0F172A;color:#fff;padding:10px 16px;border-radius:999px;font-size:13px;box-shadow:0 4px 14px rgba(15,23,42,.18);display:none}
+.toast.show{display:block}
 
-    /* 额度消耗摘要（SB4） */
-    .usage-panel {
-      background: var(--panel-2);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px 14px;
-      margin-bottom: 14px;
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
-    }
-    .usage-head {
-      display: flex; justify-content: space-between; align-items: center;
-      gap: 10px; flex-wrap: wrap;
-    }
-    .usage-title { font-size: 13.5px; font-weight: 700; }
-    .usage-meta { font-size: 11.5px; color: var(--muted); }
-    .usage-err { font-size: 11.5px; color: #fca5a5; }
-    .usage-grid {
-      display: grid;
-      grid-template-columns: 1.4fr 1fr;
-      gap: 12px;
-    }
-    @media (max-width: 860px) {
-      .usage-grid { grid-template-columns: 1fr; }
-    }
-    .usage-block {
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 10px 12px;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      background: #0e1427;
-    }
-    .usage-block-title {
-      font-size: 12.5px; font-weight: 700;
-      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-    }
-    .usage-hint {
-      font-size: 11.5px; color: var(--amber); font-weight: 500;
-    }
-    .usage-stats {
-      display: flex; flex-wrap: wrap; gap: 8px 16px;
-      font-size: 12.5px;
-    }
-    .usage-stat-label { color: var(--muted); margin-right: 4px; }
-    .usage-stat-val {
-      font-family: Consolas, Monaco, monospace; font-weight: 600;
-    }
-    .usage-cache {
-      font-size: 11.5px; color: var(--muted);
-      font-family: Consolas, Monaco, monospace;
-    }
-    .usage-table {
-      width: 100%; border-collapse: collapse; font-size: 12px;
-    }
-    .usage-table th, .usage-table td {
-      text-align: left; padding: 4px 6px;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-    }
-    .usage-table th { color: var(--muted); font-weight: 600; font-size: 11.5px; }
-    .usage-table td.num {
-      font-family: Consolas, Monaco, monospace; font-weight: 600;
-      text-align: right;
-    }
-    .usage-table th.num { text-align: right; }
-    .usage-ext-row {
-      display: grid;
-      grid-template-columns: 1.1fr 0.9fr 0.9fr 1fr;
-      gap: 6px 10px;
-      padding: 5px 0;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-      align-items: center;
-      font-size: 12px;
-    }
-    .usage-ext-row:last-child { border-bottom: none; }
-    .usage-ext-head { color: var(--muted); font-size: 11.5px; font-weight: 600; }
-    .usage-threshold {
-      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-      border-top: 1px solid rgba(255, 255, 255, 0.06);
-      padding-top: 8px;
-    }
-    .usage-threshold label { font-size: 12px; color: var(--muted); white-space: nowrap; }
-    .usage-threshold input[type="number"] {
-      width: 120px; padding: 4px 8px;
-      font-family: Consolas, Monaco, monospace; font-size: 12.5px;
-    }
+@media (max-width:1100px){.two{grid-template-columns:1fr}}
+@media (max-width:960px){.roles{grid-template-columns:1fr}}
+@media (max-width:900px){.lanes{grid-template-columns:repeat(2,minmax(0,1fr))}.bar{height:auto;min-height:52px;flex-wrap:wrap;padding-block:8px}.tools{flex-wrap:wrap}.brand .repo{display:none}}
+@media (max-width:560px){.agents,.roles{grid-template-columns:1fr}.lanes{grid-template-columns:1fr}.form-grid{grid-template-columns:1fr}}
 
-    .role-table { display: flex; flex-direction: column; gap: 10px; }
-    .role-row {
-      background: var(--panel-2);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px 14px;
-      display: grid;
-      grid-template-columns: 1.2fr 1.6fr 1.3fr;
-      gap: 14px;
-      align-items: center;
-    }
-    @media (max-width: 960px) { .role-row { grid-template-columns: 1fr; } }
-    .role-title { font-weight: 700; font-size: 14px; }
-    .mono { font-family: Consolas, Monaco, monospace; font-size: 12px; color: #93c5fd; }
-    .trace-line { font-size: 12px; color: var(--muted); margin-top: 4px; }
-    .inline-edit { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-    .inline-edit input { flex: 1; min-width: 170px; font-family: Consolas, monospace; font-size: 12px; }
-
-    .two-col { display: grid; grid-template-columns: 1.2fr 1fr; gap: 18px; }
-    @media (max-width: 980px) { .two-col { grid-template-columns: 1fr; } }
-    .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
-    .form-field { display: flex; flex-direction: column; gap: 4px; }
-    .form-field label { font-size: 12px; color: var(--muted); }
-    pre.output {
-      background: #070b16;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 12px;
-      font-family: Consolas, Monaco, monospace;
-      font-size: 12px;
-      color: #cbd5e1;
-      max-height: 290px;
-      overflow: auto;
-      white-space: pre-wrap;
-      word-break: break-word;
-      margin-top: 10px;
-    }
-    .runs-list { display: flex; flex-direction: column; gap: 6px; max-height: 150px; overflow: auto; }
-    .run-item {
-      display: flex; justify-content: space-between; align-items: center;
-      background: var(--panel-2); border: 1px solid var(--border);
-      padding: 6px 10px; border-radius: 6px; cursor: pointer; font-size: 12px;
-    }
-    .run-item:hover { border-color: var(--primary); }
-    .collapsible {
-      margin-top: 10px; padding: 12px;
-      background: #0e1427; border: 1px dashed var(--border); border-radius: 8px;
-      display: none;
-    }
-    .collapsible.open { display: block; }
-    .toast {
-      position: fixed; right: 20px; bottom: 20px; z-index: 99;
-      background: #1e293b; color: #f8fafc; border: 1px solid var(--primary);
-      padding: 10px 16px; border-radius: 8px; font-size: 13px;
-      box-shadow: 0 8px 24px rgba(0,0,0,0.45);
-      display: none;
-    }
-    .toast.show { display: block; }
   </style>
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <div class="brand-dot"></div>
-      <div>
-        <h1>Agent Hub · 去中心化多智能体中控台</h1>
-        <span id="repoInfo">加载中...</span>
+
+<header class="bar">
+  <div class="brand">
+    <span class="dot" title="服务在线"></span>
+    <b>Agent Hub</b>
+    <span class="repo mono" id="repoInfo">加载中...</span>
+  </div>
+  <div class="tools">
+    <div class="fld">
+      <label for="hostSelect">总控主体</label>
+      <select id="hostSelect"></select>
+      <button type="button" class="btn sm soft" id="saveHostBtn">设为本机默认</button>
+    </div>
+    <span class="sep"></span>
+    <div class="fld">
+      <label for="machineInput">本机标识</label>
+      <input type="text" id="machineInput" style="width:96px" placeholder="office-pc / home-pc" />
+      <button type="button" class="btn sm ghost" id="saveMachineBtn">保存</button>
+    </div>
+    <span class="sep"></span>
+    <div class="fld">
+      <label id="efl">外部 CLI 优先</label>
+      <button type="button" class="sw" id="externalFirstBtn" role="switch" aria-pressed="true" aria-checked="true" aria-labelledby="efl" title="开启后优先派给外部 CLI，减少反重力消耗"></button>
+    </div>
+    <button type="button" class="btn" id="refreshBtn">重新探测</button>
+  </div>
+</header>
+
+<main>
+  <section class="panel clip">
+    <div class="ph">
+      <h2>智能体池</h2>
+      <span class="meta">能力、水位、冷却决定是否参与调度</span>
+      <span class="sp"></span>
+      <button type="button" class="btn sm" id="toggleAddAgentBtn">+ 接入新智能体</button>
+    </div>
+    <div class="collapsible" id="addAgentBox">
+      <div class="form-grid">
+        <div class="form-field">
+          <label>智能体 ID（英文小写）</label>
+          <input type="text" id="newAgentId" placeholder="例如：gemini_cli" />
+        </div>
+        <div class="form-field">
+          <label>显示名称</label>
+          <input type="text" id="newAgentName" placeholder="例如：Gemini CLI" />
+        </div>
+        <div class="form-field">
+          <label>命令行检测名</label>
+          <input type="text" id="newAgentDetect" placeholder="例如：gemini" />
+        </div>
+        <div class="form-field">
+          <label>派单命令模板（用 {prompt} 占位）</label>
+          <input type="text" id="newAgentCmd" placeholder="例如：{bin} -p {prompt}" />
+        </div>
+      </div>
+      <div class="form-field" style="margin-bottom:10px;">
+        <label>一句话定位说明</label>
+        <input type="text" id="newAgentDesc" placeholder="例如：擅长长上下文代码审查与文档整理" />
+      </div>
+      <button type="button" class="btn pri" id="submitAddAgentBtn">保存接入到仓库 registry.json</button>
+    </div>
+    <div class="agents" id="agentsGrid"></div>
+  </section>
+
+  <section class="panel clip">
+    <div class="ph">
+      <h2>角色路由与目录锁</h2>
+      <span class="meta">工具离线、未授权、已停用时沿优先链降级</span>
+      <span class="sp"></span>
+      <button type="button" class="btn sm" id="toggleAddRoleBtn">+ 新增角色</button>
+    </div>
+    <div class="collapsible" id="addRoleBox">
+      <div class="form-grid">
+        <div class="form-field">
+          <label>角色 ID（英文小写）</label>
+          <input type="text" id="newRoleId" placeholder="例如：docs" />
+        </div>
+        <div class="form-field">
+          <label>角色说明</label>
+          <input type="text" id="newRoleTitle" placeholder="例如：文档与面试题整理" />
+        </div>
+        <div class="form-field">
+          <label>目录边界锁（逗号分隔）</label>
+          <input type="text" id="newRoleScope" placeholder="例如：docs/**, README.md" />
+        </div>
+        <div class="form-field">
+          <label>路由优先顺序（逗号分隔）</label>
+          <input type="text" id="newRolePrefer" placeholder="例如：claude, antigravity, self" />
+        </div>
+      </div>
+      <button type="button" class="btn pri" id="submitAddRoleBtn">保存角色到仓库 routing.json</button>
+    </div>
+    <div class="roles" id="rolesList"></div>
+  </section>
+
+  <section class="top" id="concurrencySection">
+    <div class="panel">
+      <div class="ph">
+        <h2>并发任务泳道</h2>
+        <span class="meta" id="activeRunsMeta">暂无活跃记录</span>
+        <span class="poll-pill" id="pollStatusBadge">空闲 · 已暂停自动轮询</span>
+        <span class="sp"></span>
+        <div class="seg" id="swimlaneFilterBar" role="tablist" aria-label="任务状态筛选">
+          <button type="button" class="on" data-run-filter="all">全部 <span data-filter-count="all">0</span></button>
+          <button type="button" data-run-filter="running">运行中 <span data-filter-count="running">0</span></button>
+          <button type="button" data-run-filter="failed">失败 <span data-filter-count="failed">0</span></button>
+        </div>
+        <button type="button" class="btn sm" id="clearStaleRunsBtn">清理无效</button>
+        <button type="button" class="btn sm" id="pruneWorktreesBtn">清理 Worktree</button>
+        <button type="button" class="btn sm danger" id="clearCompletedRunsBtn">清空历史</button>
+        <button type="button" class="btn sm" id="refreshSwimlaneBtn">刷新泳道</button>
+      </div>
+      <div class="lanes" id="activeRunsGrid">
+        <div class="empty" style="grid-column:1/-1">正在加载并发任务状态...</div>
       </div>
     </div>
-    <div class="top-controls">
-      <div class="ctrl-group">
-        <label>当前总控主体</label>
-        <select id="hostSelect"></select>
-        <button class="small" id="saveHostBtn">设为本机默认主体</button>
+
+    <aside class="panel rail idle" id="lockPanel">
+      <div class="ph">
+        <h2>文件租约锁</h2>
+        <span class="meta" id="lockPanelMeta">等待拉取锁状态...</span>
+        <span class="poll-pill" id="lockPollBadge">空闲 · 已暂停锁状态轮询</span>
+        <span class="sp"></span>
+        <button type="button" class="btn sm" id="refreshLocksBtn">刷新锁状态</button>
       </div>
-      <div class="ctrl-group">
-        <label>本机标识</label>
-        <input type="text" id="machineInput" style="width: 120px;" placeholder="office-pc / home-pc" />
-        <button class="small secondary" id="saveMachineBtn">保存</button>
+      <div class="lk-sum">
+        <span>持锁 <b id="lockActiveCount">0</b></span>
+        <span>排队 <b id="lockWaitingCount">0</b></span>
+        <span>告警 <b id="lockAlertCount">0</b></span>
       </div>
-      <button class="secondary" id="refreshBtn">重新探测</button>
+      <div class="lk-sec" id="lockActiveSec" hidden>
+        <h3>持锁任务 <span class="c" id="cActive">0</span></h3>
+        <div class="al" id="lockActiveList"></div>
+      </div>
+      <div class="lk-sec" id="lockWaitingSec" hidden>
+        <h3>等锁队列 <span class="c" id="cWaiting">0</span></h3>
+        <div class="al" id="lockWaitingList"></div>
+      </div>
+      <div class="lk-sec" id="lockAlertSec" hidden>
+        <h3>卡死 / 锁冲突告警 <span class="c" id="cAlert">0</span></h3>
+        <div class="al" id="lockAlertList"></div>
+      </div>
+      <div class="lk-idle" id="lockIdleHint">无持锁、无排队、无告警</div>
+    </aside>
+  </section>
+
+  <section class="panel">
+    <div class="tabs" id="hubTabs">
+      <button type="button" class="on" data-tab="usage">用量统计</button>
+      <button type="button" data-tab="dag">DAG 预演</button>
+      <button type="button" data-tab="dispatch">单任务派单</button>
+      <button type="button" data-tab="handoff">交接与执行日志</button>
     </div>
-  </header>
 
-  <main class="container">
-    <!-- 模块 1：智能体池 -->
-    <section class="section">
-      <div class="section-head">
+    <div class="pane on" id="p-usage">
+      <div class="pb two" id="usagePanel">
         <div>
-          <div class="section-title">1. 智能体池（识别状态 · 启用/暂不使用 · 配置它能干啥）</div>
-          <div class="section-sub">即使本机已识别到某个智能体，也可以点击「暂不使用」跳过它，默认退回给上方选中的总控主体调度。</div>
-        </div>
-        <button class="secondary" id="toggleAddAgentBtn">+ 接入新智能体</button>
-      </div>
-
-      <div class="collapsible" id="addAgentBox">
-        <div class="form-grid">
-          <div class="form-field">
-            <label>智能体 ID（英文小写，如 gemini_cli / qwen_code）</label>
-            <input type="text" id="newAgentId" placeholder="例如：gemini_cli" />
+          <div class="uh2">
+            <h3 class="sub-h">Antigravity Token</h3>
+            <span class="hint" id="usageMeta">等待拉取...</span>
           </div>
-          <div class="form-field">
-            <label>显示名称</label>
-            <input type="text" id="newAgentName" placeholder="例如：Gemini CLI" />
-          </div>
-          <div class="form-field">
-            <label>命令行检测名（如 gemini / aider）</label>
-            <input type="text" id="newAgentDetect" placeholder="例如：gemini" />
-          </div>
-          <div class="form-field">
-            <label>派单命令模板（用 {prompt} 占位，可留空）</label>
-            <input type="text" id="newAgentCmd" placeholder="例如：{bin} -p {prompt}" />
+          <div class="usage-err" id="usageErr" style="display:none;"></div>
+          <div id="usageBody">
+            <div class="hint">正在加载额度消耗...</div>
           </div>
         </div>
-        <div class="form-field" style="margin-bottom: 10px;">
-          <label>一句话定位说明</label>
-          <input type="text" id="newAgentDesc" placeholder="例如：擅长长上下文代码审查与文档整理" />
-        </div>
-        <button id="submitAddAgentBtn">保存接入到仓库 registry.json</button>
-      </div>
-
-      <!-- 额度消耗只读摘要（SB4） -->
-      <div class="usage-panel" id="usagePanel">
-        <div class="usage-head">
-          <div class="usage-title">额度消耗</div>
-          <div class="usage-meta" id="usageMeta">等待拉取...</div>
-        </div>
-        <div class="usage-err" id="usageErr" style="display:none;"></div>
-        <div class="usage-grid" id="usageBody">
-          <div class="section-sub">正在加载额度消耗...</div>
+        <div id="usageExtCol">
+          <div class="uh2">
+            <h3 class="sub-h">外部 CLI 派单</h3>
+            <span class="hint">每 10 分钟刷新</span>
+          </div>
+          <div id="usageExtBody"><div class="hint">等待数据...</div></div>
         </div>
       </div>
-
-      <div class="grid-agents" id="agentsGrid"></div>
-    </section>
-
-    <!-- 模块 2：角色路由与自动降级 -->
-    <section class="section">
-      <div class="section-head">
-        <div>
-          <div class="section-title">2. 智能路由与优雅降级策略（按角色锁目录防冲突）</div>
-          <div class="section-sub">实时展示当前电脑与当前总控主体下，每类任务会派给谁；工具离线/未授权/已禁用时自动沿优先链降级。</div>
-        </div>
-        <button class="secondary" id="toggleAddRoleBtn">+ 新增任务角色</button>
-      </div>
-
-      <div class="collapsible" id="addRoleBox">
-        <div class="form-grid">
-          <div class="form-field">
-            <label>角色 ID（英文小写，如 docs / devops）</label>
-            <input type="text" id="newRoleId" placeholder="例如：docs" />
-          </div>
-          <div class="form-field">
-            <label>角色说明</label>
-            <input type="text" id="newRoleTitle" placeholder="例如：文档与面试题整理" />
-          </div>
-          <div class="form-field">
-            <label>目录边界锁（逗号分隔）</label>
-            <input type="text" id="newRoleScope" placeholder="例如：docs/**, README.md" />
-          </div>
-          <div class="form-field">
-            <label>路由优先顺序（逗号分隔，末尾建议加 self）</label>
-            <input type="text" id="newRolePrefer" placeholder="例如：claude, antigravity, self" />
-          </div>
-        </div>
-        <button id="submitAddRoleBtn">保存角色到仓库 routing.json</button>
-      </div>
-
-      <div class="role-table" id="rolesList"></div>
-    </section>
-
-    <!-- 模块 3：动态并发任务泳道（实时监控 + DAG 预演） -->
-    <section class="section" id="concurrencySection">
-      <div class="section-head">
-        <div>
-          <div class="section-title">3. 动态并发任务泳道（实时监控 + DAG 预演）</div>
-          <div class="section-sub">实时追踪多智能体并发槽位、独占文件越界检测与 Failover 轨迹，并支持提交 DAG 任务包进行无成本波次预演与后台并发执行。</div>
-        </div>
-        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-          <span class="poll-pill" id="pollStatusBadge">空闲 · 已暂停自动轮询</span>
-          <button class="small secondary" id="refreshSwimlaneBtn">刷新泳道</button>
-        </div>
-      </div>
-
-      <!-- 子区 A：实时并发泳道 -->
-      <div class="sub-block">
-        <div class="sub-head">
-          <div class="sub-title">
-            <span>实时并发泳道</span>
-            <span class="section-sub" id="activeRunsMeta">暂无活跃记录</span>
-          </div>
-          <span class="section-sub">点击任意任务卡片可展开 / 收起独立执行日志</span>
-        </div>
-        <div class="swimlane-grid" id="activeRunsGrid">
-          <div class="section-sub">正在加载并发任务状态...</div>
-        </div>
-      </div>
-
-      <!-- 子区 B：DAG 动态拆包调度预演器 -->
-      <div class="sub-block">
-        <div class="sub-head">
-          <div>
-            <div class="sub-title">DAG 动态拆包调度预演器</div>
-            <div class="section-sub">自动拓扑分波（Wave 1 / Wave 2）、检测文件冲突并自动串行化、动态均衡负载并可一键并发执行外部任务。</div>
-          </div>
-        </div>
-        <div class="dag-actions">
-          <button class="secondary" id="loadSampleDagBtn">载入 4 任务并发示例（含文件冲突自动串行演示）</button>
-          <button class="small secondary" id="formatDagBtn">格式化 JSON</button>
-          <button id="previewDagBtn">预演动态调度（不消耗额度）</button>
-          <button class="success" id="runDagBtn">并发执行外部任务</button>
-        </div>
-        <textarea class="dag-editor" id="dagPlanInput" rows="10" placeholder='粘贴或载入 DAG 计划 JSON，例如：{"name": "...", "tasks": [...]}'></textarea>
-        <div class="dag-summary" id="dagPreviewResult">
-          <div class="section-sub">点击「载入 4 任务并发示例」或输入自定义 DAG JSON 后，点击「预演动态调度」查看 Wave 分波泳道与文件冲突检测。</div>
-        </div>
-      </div>
-    </section>
-
-    <!-- 模块 4：调度台 + 日志 & 下班交接 -->
-    <div class="two-col">
-      <section class="section">
-        <div class="section-head">
-          <div>
-            <div class="section-title">4. 单任务调度派单台</div>
-            <div class="section-sub">默认按上方路由自动选择智能体；如果路由落到总控自身，会生成带目录锁的标准化提示词。</div>
-          </div>
-        </div>
-        <div class="form-grid">
-          <div class="form-field">
-            <label>选择任务角色</label>
-            <select id="dispatchRole"></select>
-          </div>
-          <div class="form-field">
-            <label>执行智能体（默认自动路由）</label>
-            <select id="dispatchAgent"></select>
-          </div>
-        </div>
-        <div class="form-field" style="margin-bottom: 10px;">
-          <label>任务指令内容</label>
-          <textarea id="dispatchPrompt" rows="4" placeholder="例如：请审查 apps/mcp-server 的 SQL 安全与异常兜底，并把结论写入 docs/review_phase1.md"></textarea>
-        </div>
-        <div style="display:flex; gap:8px; flex-wrap:wrap;">
-          <button class="secondary" id="dryRunBtn">预演路由（不消耗额度）</button>
-          <button id="realDispatchBtn">立即派单执行</button>
-        </div>
-        <pre class="output" id="dispatchOutput">等待调度...</pre>
-      </section>
-
-      <section class="section" style="display:flex; flex-direction:column; gap:14px;">
-        <div>
-          <div class="section-head" style="margin-bottom:8px;">
-            <div class="section-title">5. 跨电脑无缝交接（HANDOFF.md）</div>
-          </div>
-          <div class="section-sub" style="margin-bottom:8px;">下班前写一句说明保存，再 `git push` 到 VPS；晚上回家 `git pull`，任何新总控打开即可接班。</div>
-          <textarea id="handoffNote" rows="3" style="width:100%;" placeholder="例如：今天 Phase 2 RAG 与前端 Mock 已验完，晚上回家在家里电脑继续 Phase 3 LangGraph。"></textarea>
-          <div style="margin-top:8px; display:flex; gap:8px;">
-            <button id="saveHandoffBtn">保存交接快照</button>
-          </div>
-          <pre class="output" id="handoffPreview" style="max-height:130px;">暂无交接记录</pre>
-        </div>
-
-        <div>
-          <div class="section-title" style="margin-bottom:8px;">6. 最近派单执行日志（.agent-hub/runs/）</div>
-          <div class="runs-list" id="runsList"></div>
-          <pre class="output" id="runLogViewer" style="max-height:130px; display:none;"></pre>
-        </div>
-      </section>
     </div>
-  </main>
 
-  <div class="toast" id="toast"></div>
+    <div class="pane" id="p-dag">
+      <div class="pb two">
+        <div>
+          <div style="display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap">
+            <button type="button" class="btn sm" id="loadSampleDagBtn">载入 4 任务示例</button>
+            <button type="button" class="btn sm" id="formatDagBtn">格式化 JSON</button>
+            <button type="button" class="btn sm pri" id="previewDagBtn">预演（不消耗额度）</button>
+            <button type="button" class="btn sm" id="runDagBtn">并发执行</button>
+          </div>
+          <textarea id="dagPlanInput" class="mono" rows="14" style="width:100%" placeholder='{"name": "...", "tasks": [...]}' spellcheck="false"></textarea>
+        </div>
+        <div>
+          <h3 class="sub-h">波次预演</h3>
+          <div id="dagPreviewResult" class="hint">载入示例后点击预演，查看波次与文件冲突。</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="pane" id="p-dispatch">
+      <div class="pb two">
+        <div class="form">
+          <label>任务角色<select id="dispatchRole"></select></label>
+          <label>执行智能体<select id="dispatchAgent"></select></label>
+          <label>任务指令<textarea id="dispatchPrompt" rows="5" placeholder="例如：审查 apps/mcp-server 的 SQL 安全与异常兜底，结论写入 docs/review_phase1.md"></textarea></label>
+          <div style="display:flex;gap:6px">
+            <button type="button" class="btn" id="dryRunBtn">预演路由</button>
+            <button type="button" class="btn pri" id="realDispatchBtn">立即派单</button>
+          </div>
+        </div>
+        <div>
+          <h3 class="sub-h">路由结果</h3>
+          <pre class="out" id="dispatchOutput">等待调度...</pre>
+        </div>
+      </div>
+    </div>
+
+    <div class="pane" id="p-handoff">
+      <div class="pb two">
+        <div>
+          <h3 class="sub-h">跨电脑交接 HANDOFF.md</h3>
+          <textarea id="handoffNote" rows="3" style="width:100%" placeholder="例如：Phase 2 前端 Mock 已验完，晚上回家继续 Phase 3 LangGraph。"></textarea>
+          <div style="margin-top:6px"><button type="button" class="btn sm pri" id="saveHandoffBtn">保存交接快照</button></div>
+          <pre class="ho" id="handoffPreview">暂无交接记录</pre>
+        </div>
+        <div>
+          <h3 class="sub-h">最近派单日志 <span class="hint mono">.agent-hub/runs/</span></h3>
+          <div class="loglist" id="runsList"></div>
+          <pre class="out" id="runLogViewer" style="max-height:130px;display:none;margin-top:8px;"></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div class="toast" id="toast"></div>
 
   <script>
+
     let STATE = null;
     let POLL_TIMER = null;
     const OPEN_RUN_LOGS = new Map(); // runKey -> { logName, content, loading }
+    let RUN_STATUS_FILTER = "all"; // "all" | "running" | "failed"
+    let RUN_SHOW_ALL = false;
+    const RUN_DEFAULT_LIMIT = 6;
+    let EXTERNAL_FIRST = true;
+    let EXTERNAL_FIRST_BUSY = false;
 
     // 额度水位：本地倒计时 + 5 秒校准
     let QUOTA = { agents: {} };
@@ -737,11 +515,20 @@
     const QUOTA_LEVELS = ["green", "yellow", "red"];
     const QUOTA_LEVEL_LABEL = { green: "绿", yellow: "黄", red: "红" };
 
-    // 额度消耗摘要（SB4）：30 秒轮询，失败保持原状
+    // 额度消耗摘要（SB4）：10 分钟轮询，失败保持原状
     let USAGE = null;
     let USAGE_ERR = "";
     let USAGE_POLL_TIMER = null;
     let USAGE_THRESHOLD_BUSY = false;
+
+    // 文件租约锁面板：3 秒轮询（有持锁/等锁时）
+    let LOCKS = { active: [], waiting: [], alerts: [], updated_at: "" };
+    let LOCKS_BUSY = {};
+    let LOCKS_POLL_TIMER = null;
+    let RUN_DELETE_BUSY = {};
+    let RUNS_CLEAR_BUSY = false;
+    const LOCK_DIRTY_PREFIXES = ["test_lock_", "http_lock_release_"];
+    const LOCK_ALERT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
     const SAMPLE_DAG_PLAN = {
       name: "WMS-Copilot 4任务并发与文件冲突自动串行演示",
@@ -789,6 +576,50 @@
       el._t = setTimeout(() => el.classList.remove("show"), 2600);
     }
 
+    function syncExternalFirstBtn() {
+      const btn = document.getElementById("externalFirstBtn");
+      if (!btn) return;
+      btn.setAttribute("aria-pressed", EXTERNAL_FIRST ? "true" : "false");
+      btn.setAttribute("aria-checked", EXTERNAL_FIRST ? "true" : "false");
+      btn.disabled = !!EXTERNAL_FIRST_BUSY;
+    }
+
+    function applyExternalFirstFrom(source) {
+      if (typeof source === "boolean") {
+        EXTERNAL_FIRST = source;
+        syncExternalFirstBtn();
+        return;
+      }
+      if (!source || typeof source !== "object") return;
+      if (typeof source.external_first === "boolean") {
+        EXTERNAL_FIRST = source.external_first;
+      } else if (source.local_override && typeof source.local_override.external_first === "boolean") {
+        EXTERNAL_FIRST = source.local_override.external_first;
+      }
+      syncExternalFirstBtn();
+    }
+
+    async function toggleExternalFirst() {
+      if (EXTERNAL_FIRST_BUSY) return;
+      const next = !EXTERNAL_FIRST;
+      EXTERNAL_FIRST_BUSY = true;
+      syncExternalFirstBtn();
+      try {
+        const data = await apiPost("/api/external-first", { enabled: next });
+        if (!data || data.ok === false) {
+          showToast((data && data.error) || "切换外部 CLI 优先失败");
+          return;
+        }
+        EXTERNAL_FIRST = typeof data.external_first === "boolean" ? data.external_first : next;
+        showToast(EXTERNAL_FIRST ? "已开启：外部 CLI 优先" : "已关闭：外部 CLI 优先");
+      } catch (err) {
+        showToast(err && err.message ? err.message : "切换外部 CLI 优先失败");
+      } finally {
+        EXTERNAL_FIRST_BUSY = false;
+        syncExternalFirstBtn();
+      }
+    }
+
     async function apiGet(url) {
       const res = await fetch(url);
       return await res.json();
@@ -816,18 +647,17 @@
     }
 
     function badgeFor(info) {
-      if (info.is_host) return `<span class="badge host">总控主体</span>`;
-      if (info.disabled) return `<span class="badge disabled">已设为暂不使用</span>`;
-      if (info.status === "available_cli") return `<span class="badge online">CLI 在线可派单</span>`;
-      if (info.status === "gui_only") return `<span class="badge gui">仅桌面 GUI</span>`;
-      return `<span class="badge offline">本机未安装</span>`;
+      if (info.is_host) return `<span class="bd run">总控主体</span>`;
+      if (info.disabled) return `<span class="bd off">暂不使用</span>`;
+      if (info.status === "available_cli") return `<span class="bd ok">CLI 在线</span>`;
+      if (info.status === "gui_only") return `<span class="bd warn">仅桌面 GUI</span>`;
+      return `<span class="bd off">本机未安装</span>`;
     }
 
     function slotBadgeHtml(info) {
       const active = Number(info.active_slots ?? 0);
       const maxConc = Number(info.max_concurrency ?? info.default_max_concurrency ?? 2);
-      const isBusy = active > 0;
-      return `<span class="slot-badge ${isBusy ? "busy" : ""}">${isBusy ? '<span class="pulse-dot"></span>' : ""}并发槽位: ${active} / ${maxConc}</span>`;
+      return `<span class="dimable">槽位<b>${active}/${maxConc}</b></span>`;
     }
 
     function normalizeQuotaEntry(raw) {
@@ -883,9 +713,341 @@
       return `${h}h ${rm}m`;
     }
 
+    function formatLockScope(scope) {
+      const list = Array.isArray(scope) ? scope.filter(Boolean) : [];
+      if (!list.length) return `<span class="hint">未声明锁范围</span>`;
+      return list.map(f => {
+        const short = String(f).split(/[\\/]/).slice(-1)[0] || f;
+        return `<span class="tag" title="${escapeHtml(f)}">${escapeHtml(short)}</span>`;
+      }).join("");
+    }
+
+    function isDirtyLockRunId(runId) {
+      const id = String(runId || "").trim().toLowerCase();
+      if (!id) return true;
+      return LOCK_DIRTY_PREFIXES.some(prefix => id.startsWith(prefix));
+    }
+
+    function parseLockItemTs(item) {
+      if (!item || typeof item !== "object") return 0;
+      const numericKeys = ["ended_ts", "finished_ts", "started_ts", "sort_ts"];
+      for (const key of numericKeys) {
+        const raw = item[key];
+        if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+          return raw > 1e12 ? raw : raw * 1000;
+        }
+      }
+      const textKeys = ["ended_at", "finished_at", "started_at", "updated_at"];
+      for (const key of textKeys) {
+        const text = String(item[key] || "").trim();
+        if (!text) continue;
+        const ms = Date.parse(text.replace(" ", "T"));
+        if (Number.isFinite(ms) && ms > 0) return ms;
+      }
+      return 0;
+    }
+
+    function filterLocksPayload(locks) {
+      const src = (locks && typeof locks === "object") ? locks : {};
+      const nowMs = Date.now();
+      const active = (Array.isArray(src.active) ? src.active : []).filter(item =>
+        item && !isDirtyLockRunId(item.run_id)
+      );
+      const waiting = (Array.isArray(src.waiting) ? src.waiting : []).filter(item =>
+        item && !isDirtyLockRunId(item.run_id)
+      );
+      const alerts = (Array.isArray(src.alerts) ? src.alerts : []).filter(item => {
+        if (!item || isDirtyLockRunId(item.run_id)) return false;
+        const ts = parseLockItemTs(item);
+        if (ts <= 0) return true;
+        return (nowMs - ts) <= LOCK_ALERT_MAX_AGE_MS;
+      });
+      return {
+        active,
+        waiting,
+        alerts,
+        updated_at: String(src.updated_at || ""),
+      };
+    }
+
+    function shortTaskId(run) {
+      const taskId = String((run && run.task_id) || "").trim();
+      if (taskId) return taskId;
+      const runId = String((run && run.run_id) || "").trim();
+      if (!runId) return "";
+      if (runId.length <= 10) return runId;
+      const parts = runId.split(/[_\-]/).filter(Boolean);
+      if (parts.length >= 2) {
+        const tail = parts[parts.length - 1];
+        if (tail && tail.length >= 4 && tail.length <= 12) return tail;
+      }
+      return runId.slice(-8);
+    }
+
+    function runCardTitle(run) {
+      const title = String((run && run.title) || "").trim();
+      if (title) return title;
+      const role = String((run && (run.role || run.capability)) || "").trim() || "?";
+      const agent = String((run && run.agent) || "").trim() || "?";
+      return `${role} -> ${agent}`;
+    }
+
+    function runExclusiveFiles(run) {
+      const files = [];
+      const seen = new Set();
+      for (const key of ["lock_scope", "owned_files"]) {
+        const list = Array.isArray(run && run[key]) ? run[key] : [];
+        for (const raw of list) {
+          const text = String(raw || "").trim();
+          if (!text || seen.has(text)) continue;
+          seen.add(text);
+          files.push(text);
+        }
+      }
+      return files;
+    }
+
+    function formatBlockedBy(blocked) {
+      if (blocked == null || blocked === "") return "-";
+      if (Array.isArray(blocked)) {
+        const parts = blocked.map(x => String(x || "").trim()).filter(Boolean);
+        return parts.length ? parts.join(", ") : "-";
+      }
+      if (typeof blocked === "object") {
+        try { return JSON.stringify(blocked); } catch (_) { return String(blocked); }
+      }
+      return String(blocked);
+    }
+
+    function syncLockPollBadge() {
+      const badge = document.getElementById("lockPollBadge");
+      if (!badge) return;
+      const activeN = (LOCKS.active || []).length;
+      const waitN = (LOCKS.waiting || []).length;
+      if (activeN + waitN > 0) {
+        badge.className = "poll-pill active";
+        badge.textContent = `持锁 ${activeN} / 排队 ${waitN} · 每 3 秒刷新`;
+      } else {
+        badge.className = "poll-pill";
+        badge.textContent = "空闲 · 已暂停锁状态轮询";
+      }
+    }
+
+    function ensureLocksTimer() {
+      const needPoll = ((LOCKS.active || []).length + (LOCKS.waiting || []).length) > 0;
+      if (needPoll && !LOCKS_POLL_TIMER) {
+        LOCKS_POLL_TIMER = setInterval(() => { fetchLocks({ silent: true }); }, 3000);
+      } else if (!needPoll && LOCKS_POLL_TIMER) {
+        clearInterval(LOCKS_POLL_TIMER);
+        LOCKS_POLL_TIMER = null;
+      }
+      syncLockPollBadge();
+    }
+
+    function renderLocksPanel() {
+      const meta = document.getElementById("lockPanelMeta");
+      const rail = document.getElementById("lockPanel");
+      const activeList = document.getElementById("lockActiveList");
+      const waitingList = document.getElementById("lockWaitingList");
+      const alertList = document.getElementById("lockAlertList");
+      const activeSec = document.getElementById("lockActiveSec");
+      const waitingSec = document.getElementById("lockWaitingSec");
+      const alertSec = document.getElementById("lockAlertSec");
+      const activeCount = document.getElementById("lockActiveCount");
+      const waitingCount = document.getElementById("lockWaitingCount");
+      const alertCount = document.getElementById("lockAlertCount");
+      if (!activeList || !waitingList || !alertList) return;
+
+      const active = Array.isArray(LOCKS.active) ? LOCKS.active : [];
+      const waiting = Array.isArray(LOCKS.waiting) ? LOCKS.waiting : [];
+      const alerts = Array.isArray(LOCKS.alerts) ? LOCKS.alerts : [];
+
+      if (activeCount) activeCount.textContent = String(active.length);
+      if (waitingCount) waitingCount.textContent = String(waiting.length);
+      if (alertCount) alertCount.textContent = String(alerts.length);
+      const cActive = document.getElementById("cActive");
+      const cWaiting = document.getElementById("cWaiting");
+      const cAlert = document.getElementById("cAlert");
+      if (cActive) cActive.textContent = String(active.length);
+      if (cWaiting) cWaiting.textContent = String(waiting.length);
+      if (cAlert) cAlert.textContent = String(alerts.length);
+
+      if (meta) {
+        const parts = [];
+        if (LOCKS.updated_at) parts.push(LOCKS.updated_at);
+        meta.textContent = parts.join(" ") || "—";
+      }
+
+      const allEmpty = !active.length && !waiting.length && !alerts.length;
+      if (rail) rail.classList.toggle("idle", allEmpty);
+      if (activeSec) activeSec.hidden = !active.length;
+      if (waitingSec) waitingSec.hidden = !waiting.length;
+      if (alertSec) alertSec.hidden = !alerts.length;
+
+      activeList.innerHTML = active.map(item => {
+        const runId = String(item.run_id || "");
+        const busy = !!LOCKS_BUSY[runId];
+        return `<div class="alr">
+          <div class="h"><b>${escapeHtml(item.agent || "-")} · <span class="mono" style="font-weight:500">${escapeHtml(item.role || "-")}</span></b>
+            <button type="button" class="btn sm" ${busy ? "disabled" : ""}
+              onclick="event.stopPropagation(); forceReleaseLock('${encodeURIComponent(runId)}')">强制解锁</button>
+          </div>
+          <div class="m mono" title="${escapeHtml(runId)}">${escapeHtml(runId || "-")}</div>
+          <div class="m">已运行 <span class="num">${escapeHtml(formatDurationSec(item.elapsed_seconds))}</span>
+            · 无输出 <span class="num">${escapeHtml(formatDurationSec(item.idle_seconds))}</span>
+            ${item.pid ? ` · PID <span class="num">${escapeHtml(item.pid)}</span>` : ""}</div>
+          <div class="f">${formatLockScope(item.lock_scope)}</div>
+        </div>`;
+      }).join("");
+
+      waitingList.innerHTML = waiting.map(item => {
+        const runId = String(item.run_id || "");
+        const busy = !!LOCKS_BUSY[runId];
+        return `<div class="alr">
+          <div class="h"><b>${escapeHtml(item.agent || "-")} · <span class="mono" style="font-weight:500">${escapeHtml(item.role || "-")}</span></b>
+            <button type="button" class="btn sm" ${busy ? "disabled" : ""}
+              onclick="event.stopPropagation(); forceReleaseLock('${encodeURIComponent(runId)}')">强制解锁</button>
+          </div>
+          <div class="m mono">${escapeHtml(runId || "-")}</div>
+          <div class="m">等待 <span class="num">${escapeHtml(formatDurationSec(item.elapsed_seconds))}</span>
+            · 阻塞源 <span class="mono">${escapeHtml(formatBlockedBy(item.blocked_by))}</span></div>
+          <div class="f">${formatLockScope(item.lock_scope)}</div>
+        </div>`;
+      }).join("");
+
+      alertList.innerHTML = alerts.map(item => {
+        const st = String(item.status || "alert");
+        const stLabel = st === "stalled" ? "卡死" : (st === "lock_timeout" ? "锁超时" : st);
+        return `<div class="alr is-alert">
+          <div class="h"><b>${escapeHtml(item.agent || "-")} · <span class="mono" style="font-weight:500">${escapeHtml(item.role || "-")}</span></b>
+            <span class="bd bad">${escapeHtml(stLabel)}</span></div>
+          <div class="m mono">${escapeHtml(item.run_id || "-")}</div>
+          <div class="m">耗时 <span class="num">${escapeHtml(formatDurationSec(item.elapsed_seconds))}</span>
+            ${item.ended_at ? ` · 结束 <span class="num">${escapeHtml(item.ended_at)}</span>` : ""}</div>
+          ${item.error ? `<div class="m">${escapeHtml(item.error)}</div>` : ""}
+          <div class="f">${formatLockScope(item.lock_scope)}</div>
+        </div>`;
+      }).join("");
+
+      syncLockPollBadge();
+    }
+
+    async function fetchLocks(opts) {
+      const silent = !!(opts && opts.silent);
+      try {
+        const data = await apiGet("/api/status");
+        if (!data || data.ok === false) {
+          throw new Error((data && data.error) || "锁状态接口失败");
+        }
+        if (typeof data.external_first === "boolean") {
+          applyExternalFirstFrom(data);
+        }
+        const locks = (data.locks && typeof data.locks === "object") ? data.locks : {};
+        LOCKS = filterLocksPayload(locks);
+        renderLocksPanel();
+        ensureLocksTimer();
+        return true;
+      } catch (err) {
+        if (!silent) {
+          showToast(err && err.message ? err.message : "拉取锁状态失败");
+        }
+        ensureLocksTimer();
+        return false;
+      }
+    }
+
+    async function forceReleaseLock(encodedRunId) {
+      const runId = decodeURIComponent(encodedRunId || "");
+      if (!runId) {
+        showToast("缺少 run_id，无法强制解锁");
+        return;
+      }
+      if (LOCKS_BUSY[runId]) return;
+      const okConfirm = window.confirm(`确认强制解锁该任务？\n\n${runId}`);
+      if (!okConfirm) return;
+      LOCKS_BUSY[runId] = true;
+      renderLocksPanel();
+      try {
+        const data = await apiPost("/api/locks/release", { run_id: runId });
+        if (!data || data.ok === false) {
+          showToast((data && data.error) || "强制解锁失败");
+          return;
+        }
+        if (data.locks && typeof data.locks === "object") {
+          LOCKS = filterLocksPayload(data.locks);
+        }
+        showToast(`已强制解锁：${runId}`);
+        await fetchLocks({ silent: true });
+        await lightRefreshState();
+      } catch (err) {
+        showToast(err && err.message ? err.message : "强制解锁失败");
+      } finally {
+        delete LOCKS_BUSY[runId];
+        renderLocksPanel();
+        ensureLocksTimer();
+      }
+    }
+
+    async function deleteActiveRun(encodedRunId) {
+      const runId = decodeURIComponent(encodedRunId || "");
+      if (!runId) {
+        showToast("缺少 run_id，无法删除");
+        return;
+      }
+      if (RUN_DELETE_BUSY[runId] || RUNS_CLEAR_BUSY) return;
+      const okConfirm = window.confirm(`确认删除该任务记录？\n\n${runId}`);
+      if (!okConfirm) return;
+      RUN_DELETE_BUSY[runId] = true;
+      if (STATE) renderActiveRuns(STATE);
+      try {
+        const data = await apiPost("/api/runs/delete", { run_id: runId });
+        if (!data || data.ok === false) {
+          showToast((data && data.error) || "删除任务失败");
+          return;
+        }
+        showToast(`已删除：${shortTaskId({ run_id: runId }) || runId}`);
+        await lightRefreshState();
+      } catch (err) {
+        showToast(err && err.message ? err.message : "删除任务失败");
+      } finally {
+        delete RUN_DELETE_BUSY[runId];
+        if (STATE) renderActiveRuns(STATE);
+      }
+    }
+
+    async function clearActiveRuns(mode) {
+      const clearMode = mode === "completed" ? "completed" : "stale";
+      if (RUNS_CLEAR_BUSY) return;
+      const label = clearMode === "completed" ? "清空历史（已完成/失败等）" : "清理无效/脏数据";
+      const okConfirm = window.confirm(`确认执行「${label}」？`);
+      if (!okConfirm) return;
+      RUNS_CLEAR_BUSY = true;
+      const staleBtn = document.getElementById("clearStaleRunsBtn");
+      const doneBtn = document.getElementById("clearCompletedRunsBtn");
+      if (staleBtn) staleBtn.disabled = true;
+      if (doneBtn) doneBtn.disabled = true;
+      try {
+        const data = await apiPost("/api/runs/clear", { mode: clearMode });
+        if (!data || data.ok === false) {
+          showToast((data && data.error) || `${label}失败`);
+          return;
+        }
+        const removed = data.removed_count ?? data.cleared ?? data.count;
+        const suffix = (removed !== undefined && removed !== null) ? `（${removed} 条）` : "";
+        showToast(`${label}完成${suffix}`);
+        await lightRefreshState();
+      } catch (err) {
+        showToast(err && err.message ? err.message : `${label}失败`);
+      } finally {
+        RUNS_CLEAR_BUSY = false;
+        if (staleBtn) staleBtn.disabled = false;
+        if (doneBtn) doneBtn.disabled = false;
+      }
+    }
+
     function ensureUsageTimer() {
       if (!USAGE_POLL_TIMER) {
-        USAGE_POLL_TIMER = setInterval(() => { fetchUsage({ silent: true }); }, 30000);
+        USAGE_POLL_TIMER = setInterval(() => { fetchUsage({ silent: true }); }, 600000);
       }
     }
 
@@ -904,12 +1066,14 @@
 
     function renderUsagePanel() {
       const body = document.getElementById("usageBody");
+      const extBody = document.getElementById("usageExtBody");
       const meta = document.getElementById("usageMeta");
       if (!body) return;
 
       if (!USAGE || !USAGE.usage) {
         if (!USAGE_ERR) {
-          body.innerHTML = `<div class="section-sub">暂无额度消耗数据</div>`;
+          body.innerHTML = `<div class="hint">暂无额度消耗数据</div>`;
+          if (extBody) extBody.innerHTML = `<div class="hint">暂无外部 CLI 消耗记录</div>`;
         }
         if (meta) meta.textContent = USAGE_ERR ? "拉取失败，保持原状" : "等待拉取...";
         return;
@@ -922,73 +1086,72 @@
       const over = !!ag.over_threshold;
       const threshold = Number(ag.threshold_5h ?? 0) || 0;
       const models = Array.isArray(ag.models) ? ag.models : [];
+      const tokens5h = Number(ag.tokens_5h ?? 0);
+      const tokens24h = Number(ag.tokens_24h ?? 0);
+      const pct = threshold > 0 ? (tokens5h / threshold) * 100 : 0;
+      const barCls = threshold > 0 && pct >= 100 ? "bad" : (pct >= 80 ? "warn" : "");
+      const stateHtml = threshold > 0
+        ? `<span class="num">${pct.toFixed(0)}%</span> ${pct >= 100 ? '<span class="bd bad">已超阈值，降档</span>' : (pct >= 80 ? '<span class="bd warn">接近阈值</span>' : '<span class="bd ok">正常</span>')}`
+        : `<span class="hint">未启用</span>`;
 
       if (meta) {
-        meta.textContent = `已扫描 transcript ${formatThousands(scanned)} 条 · 每 30 秒刷新`;
+        meta.innerHTML = `近 24H <b class="num" style="color:var(--ink)">${formatThousands(tokens24h)}</b>`;
       }
 
+      const modelTot = models.reduce((s, m) => s + Number(m.tokens_24h || 0), 0) || 1;
       const modelRows = models.length
-        ? models.map(m => `
-            <tr>
-              <td>${escapeHtml(m.model || "-")}</td>
-              <td class="num">${formatThousands(m.tokens_5h)}</td>
-              <td class="num">${formatThousands(m.tokens_24h)}</td>
-            </tr>`).join("")
-        : `<tr><td colspan="3" style="color:var(--muted);">暂无按模型明细</td></tr>`;
-
-      const extEntries = Object.entries(ext);
-      const extRows = extEntries.length
-        ? `<div class="usage-ext-row usage-ext-head">
-             <span>Agent</span><span>近 5H 派单</span><span>近 24H 派单</span><span>近 24H 耗时</span>
-           </div>` +
-          extEntries.map(([id, row]) => {
-            const r = row && typeof row === "object" ? row : {};
-            return `<div class="usage-ext-row">
-              <span class="mono">${escapeHtml(id)}</span>
-              <span class="usage-stat-val">${formatThousands(r.dispatch_5h)}</span>
-              <span class="usage-stat-val">${formatThousands(r.dispatch_24h)}</span>
-              <span class="usage-stat-val">${escapeHtml(formatDurationSec(r.duration_seconds_24h))}</span>
+        ? models.map(m => {
+            const t24 = Number(m.tokens_24h || 0);
+            const pc = (t24 / modelTot) * 100;
+            return `<div class="urow" title="5H ${formatThousands(m.tokens_5h)}">
+              <span class="mono nm2">${escapeHtml(m.model || "-")}</span>
+              <div class="pbar"><i style="width:${Math.max(0, Math.min(100, pc)).toFixed(1)}%"></i></div>
+              <span class="num r">${formatThousands(t24)}</span>
+              <span class="num r" style="color:var(--ink3)">${pc.toFixed(1)}%</span>
             </div>`;
           }).join("")
-        : `<div class="section-sub">暂无外部 CLI 消耗记录</div>`;
-
-      const overHint = over
-        ? `<span class="usage-hint">已超阈值，水位自动降为黄</span>`
-        : "";
+        : `<div class="hint">暂无按模型明细</div>`;
 
       body.innerHTML = `
-        <div class="usage-block">
-          <div class="usage-block-title">
-            <span>Antigravity</span>
-            ${overHint}
+        <div class="meter">
+          <div class="mt">
+            <span>近 5H</span><b class="num">${formatThousands(tokens5h)}</b>
+            <span class="hint">/ 软阈值（0 = 不启用）</span>
+            <input type="number" id="usageThresholdInput" min="0" step="1" value="${escapeHtml(threshold)}" class="mono" ${USAGE_THRESHOLD_BUSY ? "disabled" : ""} />
+            <button type="button" class="btn sm soft" id="usageThresholdSaveBtn" ${USAGE_THRESHOLD_BUSY ? "disabled" : ""}>保存</button>
+            <span style="margin-left:auto">${stateHtml}</span>
           </div>
-          <div class="usage-stats">
-            <div><span class="usage-stat-label">近 5H token</span><span class="usage-stat-val">${formatThousands(ag.tokens_5h)}</span></div>
-            <div><span class="usage-stat-label">近 24H token</span><span class="usage-stat-val">${formatThousands(ag.tokens_24h)}</span></div>
-          </div>
-          <div class="usage-cache">缓存读取 · 5H ${formatThousands(ag.cache_read_5h)} / 24H ${formatThousands(ag.cache_read_24h)}</div>
-          <table class="usage-table">
-            <thead>
-              <tr><th>模型</th><th class="num">5H</th><th class="num">24H</th></tr>
-            </thead>
-            <tbody>${modelRows}</tbody>
-          </table>
-          <div class="usage-threshold">
-            <label for="usageThresholdInput">5H 软阈值（0=不启用）</label>
-            <input type="number" id="usageThresholdInput" min="0" step="1" value="${escapeHtml(threshold)}" ${USAGE_THRESHOLD_BUSY ? "disabled" : ""} />
-            <button class="small secondary" id="usageThresholdSaveBtn" ${USAGE_THRESHOLD_BUSY ? "disabled" : ""}>保存</button>
-          </div>
+          <div class="pbar ${barCls}" id="thrBar"><i style="width:${threshold > 0 ? Math.min(100, pct) : 0}%"></i></div>
         </div>
-        <div class="usage-block">
-          <div class="usage-block-title">外部 CLI</div>
-          ${extRows}
-        </div>
+        ${over ? `<div class="usage-hint" style="margin-bottom:6px;">已超阈值，水位自动降为黄 · 缓存读取 5H ${formatThousands(ag.cache_read_5h)} / 24H ${formatThousands(ag.cache_read_24h)}</div>` : `<div class="hint" style="margin-bottom:6px;">缓存读取 · 5H ${formatThousands(ag.cache_read_5h)} / 24H ${formatThousands(ag.cache_read_24h)}</div>`}
+        ${modelRows}
       `;
 
-      const saveBtn = document.getElementById("usageThresholdSaveBtn");
-      if (saveBtn) {
-        saveBtn.addEventListener("click", saveUsageThreshold);
+      const extEntries = Object.entries(ext);
+      const max24 = Math.max(1, ...extEntries.map(([, row]) => Number((row && row.dispatch_24h) || 0)));
+      if (extBody) {
+        const head = `<div class="urow c5 hd2"><span>Agent</span><span>24H 占比</span><span class="r">24H</span><span class="r">5H</span><span class="r">耗时</span></div>`;
+        const rows = extEntries.length
+          ? extEntries.map(([id, row]) => {
+              const r = row && typeof row === "object" ? row : {};
+              const d24 = Number(r.dispatch_24h || 0);
+              const d5 = Number(r.dispatch_5h || 0);
+              const pc = (d24 / max24) * 100;
+              return `<div class="urow c5">
+                <span class="mono nm2" title="${escapeHtml(id)}">${escapeHtml(id)}</span>
+                <div class="pbar"><i style="width:${Math.max(0, Math.min(100, pc)).toFixed(1)}%"></i></div>
+                <span class="num r">${formatThousands(d24)}</span>
+                <span class="num r" style="color:var(--ink3)">${formatThousands(d5)}</span>
+                <span class="num r">${escapeHtml(formatDurationSec(r.duration_seconds_24h))}</span>
+              </div>`;
+            }).join("")
+          : `<div class="hint">暂无外部 CLI 消耗记录</div>`;
+        extBody.innerHTML = (extEntries.length ? head : "") + rows
+          + `<div class="hint" style="margin-top:8px;">已扫描 transcript ${formatThousands(scanned)} 条 · 每 10 分钟刷新</div>`;
       }
+
+      const saveBtn = document.getElementById("usageThresholdSaveBtn");
+      if (saveBtn) saveBtn.addEventListener("click", saveUsageThreshold);
     }
 
     async function fetchUsage(opts) {
@@ -1076,50 +1239,63 @@
       const usageOver = agentId === "antigravity"
         && USAGE && USAGE.usage && USAGE.usage.antigravity
         && !!USAGE.usage.antigravity.over_threshold;
-
+      const lvlMap = { green: "g", yellow: "y", red: "r" };
       const levelBtns = QUOTA_LEVELS.map(lv => {
-        const active = q.level === lv ? "is-active" : "";
-        return `<button type="button" class="quota-level-btn level-${lv} ${active}"
+        const active = q.level === lv ? "on" : "";
+        const cls = lvlMap[lv] || "g";
+        return `<button type="button" class="${cls} ${active}"
           ${busy ? "disabled" : ""}
           onclick="event.stopPropagation(); setQuotaLevel('${escapeHtml(agentId)}', '${lv}')">${QUOTA_LEVEL_LABEL[lv]}</button>`;
       }).join("");
-
-      const cooldownInner = inCooldown
-        ? `<span>${formatCooldownMmSs(remaining)}</span>
-           <button type="button" class="cooldown-clear" ${busy ? "disabled" : ""}
-             onclick="event.stopPropagation(); clearAgentCooldown('${escapeHtml(agentId)}')">解除</button>`
-        : `-`;
-
+      const cdText = inCooldown ? formatCooldownMmSs(remaining) : "-";
       return `
-        <div class="quota-row" data-quota-agent="${escapeHtml(agentId)}">
-          <div class="quota-col">
-            <div class="quota-col-label">额度水位</div>
-            <div class="quota-level-group">${levelBtns}</div>
-            ${usageOver ? `<div class="usage-hint">已超阈值，水位自动降为黄</div>` : ""}
-          </div>
-          <div class="quota-col">
-            <div class="quota-col-label">冷却</div>
-            <div class="cooldown-cell ${inCooldown ? "" : "is-idle"}" data-cooldown-cell="${escapeHtml(agentId)}">
-              ${cooldownInner}
-            </div>
-          </div>
-          <div class="quota-col">
-            <div class="quota-col-label">今日派单</div>
-            <div class="today-count" data-today-count="${escapeHtml(agentId)}">${escapeHtml(q.today_dispatch_count)}</div>
-          </div>
-          ${err ? `<div class="quota-err">${escapeHtml(err)}</div>` : ""}
+        <div class="meta2" data-quota-agent="${escapeHtml(agentId)}" data-quota-meta="1">
+          <span data-slot-agent="${escapeHtml(agentId)}"></span>
+          <span class="dimable">冷却<b class="cooldown-cell ${inCooldown ? "" : "is-idle"}" data-cooldown-cell="${escapeHtml(agentId)}">${escapeHtml(cdText)}</b></span>
+          <span class="dimable">今日<b data-today-count="${escapeHtml(agentId)}">${escapeHtml(q.today_dispatch_count)}</b></span>
         </div>
+        <div class="ln dimable" data-quota-level-row="${escapeHtml(agentId)}">
+          <span>水位</span>
+          <span class="lvl">${levelBtns}</span>
+          <span class="sp"></span>
+          <button type="button" class="btn sm ghost" ${busy ? "disabled" : ""}
+            onclick="event.stopPropagation(); clearAgentCooldown('${escapeHtml(agentId)}')">清除冷却</button>
+        </div>
+        ${usageOver ? `<div class="usage-hint">已超阈值，水位自动降为黄</div>` : ""}
+        ${err ? `<div class="quota-err">${escapeHtml(err)}</div>` : ""}
       `;
     }
 
     function updateQuotaRowDom(agentId) {
       const safeId = (typeof CSS !== "undefined" && CSS.escape) ? CSS.escape(agentId) : String(agentId).replace(/"/g, '\\"');
-      const row = document.querySelector(`[data-quota-agent="${safeId}"]`);
-      if (!row) return;
+      const card = document.querySelector(`.ag[data-agent="${safeId}"]`);
+      if (!card) return;
       const wrap = document.createElement("div");
       wrap.innerHTML = quotaRowHtml(agentId).trim();
-      const next = wrap.firstElementChild;
-      if (next) row.replaceWith(next);
+      const meta = card.querySelector("[data-quota-meta]");
+      const lvl = card.querySelector(`[data-quota-level-row="${safeId}"]`);
+      const nodes = Array.from(wrap.children);
+      const nextMeta = nodes.find(n => n.getAttribute && n.getAttribute("data-quota-meta"));
+      const nextLvl = nodes.find(n => n.getAttribute && n.getAttribute("data-quota-level-row"));
+      const hints = nodes.filter(n => n.classList && (n.classList.contains("usage-hint") || n.classList.contains("quota-err")));
+      if (meta && nextMeta) {
+        const oldBadge = meta.querySelector(".bd");
+        const slotHolder = meta.querySelector("[data-slot-agent]");
+        const slotHtml = slotHolder ? slotHolder.innerHTML : "";
+        meta.replaceWith(nextMeta);
+        if (oldBadge) nextMeta.insertAdjacentElement("afterbegin", oldBadge.cloneNode(true));
+        const newSlot = nextMeta.querySelector("[data-slot-agent]");
+        if (newSlot && slotHtml) newSlot.innerHTML = slotHtml;
+        else if (newSlot && STATE && STATE.probe && STATE.probe.agents && STATE.probe.agents[agentId]) {
+          newSlot.outerHTML = slotBadgeHtml(STATE.probe.agents[agentId]);
+        }
+      }
+      if (lvl && nextLvl) lvl.replaceWith(nextLvl);
+      card.querySelectorAll(":scope > .usage-hint, :scope > .quota-err").forEach(el => el.remove());
+      const anchor = card.querySelector(`[data-quota-level-row="${safeId}"]`);
+      hints.forEach(h => {
+        if (anchor) anchor.insertAdjacentElement("afterend", h);
+      });
     }
 
     function refreshAllQuotaRows() {
@@ -1143,11 +1319,8 @@
         const cell = document.querySelector(`[data-cooldown-cell="${safeId}"]`);
         if (!cell) return;
         if (entry.cooldown_remaining_seconds > 0) {
-          const clearDisabled = QUOTA_BUSY[id] ? "disabled" : "";
           cell.className = "cooldown-cell";
-          cell.innerHTML = `<span>${formatCooldownMmSs(entry.cooldown_remaining_seconds)}</span>
-            <button type="button" class="cooldown-clear" ${clearDisabled}
-              onclick="event.stopPropagation(); clearAgentCooldown('${escapeHtml(id)}')">解除</button>`;
+          cell.textContent = formatCooldownMmSs(entry.cooldown_remaining_seconds);
         } else {
           cell.className = "cooldown-cell is-idle";
           cell.textContent = "-";
@@ -1261,24 +1434,27 @@
     function runStatusBadge(status) {
       const st = String(status || "unknown").toLowerCase();
       if (st === "running") {
-        return `<span class="badge running"><span class="pulse-dot"></span>运行中</span>`;
+        return `<span class="bd run"><span class="pulse-dot"></span>运行中</span>`;
       }
       if (["completed", "succeeded", "success", "done", "ok"].includes(st)) {
-        return `<span class="badge online">已完成</span>`;
+        return `<span class="bd ok">已完成</span>`;
       }
       if (["failed", "error", "timeout", "crashed"].includes(st)) {
-        return `<span class="badge failed">失败</span>`;
+        return `<span class="bd bad">失败</span>`;
       }
       if (["pending_host", "host_required", "manual_host", "awaiting_host", "host_subagent", "host_fallback"].includes(st)) {
-        return `<span class="badge host">待总控执行</span>`;
+        return `<span class="bd run">待总控执行</span>`;
       }
       if (["failed_over", "failover", "retried"].includes(st)) {
-        return `<span class="badge failover">已故障转移</span>`;
+        return `<span class="bd warn">已故障转移</span>`;
       }
       if (["dry_run", "planned", "pending", "queued"].includes(st)) {
-        return `<span class="badge pending">${st === "dry_run" ? "预演" : "排队中"}</span>`;
+        return `<span class="bd run">${st === "dry_run" ? "预演" : "排队中"}</span>`;
       }
-      return `<span class="badge offline">${escapeHtml(status || "未知")}</span>`;
+      if (["ready_to_merge", "worktree"].includes(st) || st === "waiting_lock") {
+        return `<span class="bd warn">${st === "waiting_lock" ? "等锁" : "待合并"}</span>`;
+      }
+      return `<span class="bd off">${escapeHtml(status || "未知")}</span>`;
     }
 
     function formatFailoverItem(item) {
@@ -1293,15 +1469,81 @@
 
     function renderRunsList(runs) {
       const runsList = document.getElementById("runsList");
+      if (!runsList) return;
       if (!runs || !runs.length) {
-        runsList.innerHTML = `<div class="section-sub">暂无外部派单执行记录</div>`;
+        runsList.innerHTML = `<div style="padding:8px 10px;color:var(--ink3);cursor:default;">暂无外部派单执行记录</div>`;
       } else {
         runsList.innerHTML = runs.map(r => `
-          <div class="run-item" onclick="openRunLog('${escapeHtml(r.name)}')">
-            <span class="mono">${escapeHtml(r.name)}</span>
-            <span class="section-sub">${escapeHtml(r.mtime)} (${r.size}B)</span>
+          <div onclick="openRunLog('${escapeHtml(r.name)}')">
+            <span>${escapeHtml(r.name)}</span>
+            <span class="num">${escapeHtml(r.mtime)} (${r.size}B)</span>
           </div>
         `).join("");
+      }
+    }
+
+    function isFailedRunStatus(status) {
+      const st = String(status || "unknown").toLowerCase();
+      return ["failed", "error", "timeout", "crashed"].includes(st);
+    }
+
+    const WORKTREE_STATUS = new Map([
+      ["ready_to_merge", "待合并"],
+      ["merged", "已合并"],
+      ["discarded", "已丢弃"],
+      ["conflict", "冲突"],
+    ]);
+    let worktreeActionPending = false;
+
+    function renderRunWorktree(run) {
+      if (run.workspace_mode !== "worktree") return "";
+      const status = run.worktree_status;
+      const label = WORKTREE_STATUS.get(status);
+      const count = Array.isArray(run.changed_files) ? run.changed_files.length : 0;
+      const disabled = worktreeActionPending ? "disabled" : "";
+      const canAct = run.run_id && (status === "ready_to_merge" || status === "conflict");
+
+      return `
+        <div class="kv">
+          <span class="worktree-badge">Worktree · ${escapeHtml(run.branch || "—")}</span>
+          ${label ? `<span class="worktree-badge ${status === "conflict" ? "worktree-conflict" : ""}">${label}</span>` : ""}
+          <span>${count} 个改动文件</span>
+        </div>
+        ${status === "conflict" ? '<div class="hint worktree-conflict">主仓存在冲突，处理后可重试合并。</div>' : ""}
+        ${canAct ? `
+          <div class="foot">
+            <button type="button" class="btn sm pri" data-run-id="${escapeHtml(run.run_id)}" ${disabled}
+              onclick="event.stopPropagation(); runWorktreeAction('merge', this.dataset.runId)">合并到主仓</button>
+            <button type="button" class="btn sm danger" data-run-id="${escapeHtml(run.run_id)}" ${disabled}
+              onclick="event.stopPropagation(); runWorktreeAction('discard', this.dataset.runId)">丢弃隔离区</button>
+          </div>` : ""}
+      `;
+    }
+
+    async function runWorktreeAction(action, runId) {
+      if (worktreeActionPending) return;
+      if (action === "discard" && !window.confirm("丢弃隔离区及其中的改动？")) return;
+
+      const pruneButton = document.getElementById("pruneWorktreesBtn");
+      worktreeActionPending = true;
+      pruneButton.disabled = true;
+      if (STATE) renderActiveRuns(STATE);
+      try {
+        const result = await apiPost(`/api/worktrees/${action}`, runId ? { run_id: runId } : {});
+        if (result.error_code === "MERGE_CONFLICT") {
+          showToast(`合并冲突：${result.error || "请处理主仓冲突后重试"}`);
+        } else if (!result.ok) {
+          showToast(result.error || "Worktree 操作失败");
+        } else {
+          showToast({ merge: "已合并到主仓", discard: "已丢弃隔离区", prune: "已清理失效 Worktree" }[action]);
+        }
+      } catch (error) {
+        showToast(`Worktree 操作失败：${error.message}`);
+      } finally {
+        await lightRefreshState();
+        worktreeActionPending = false;
+        pruneButton.disabled = false;
+        if (STATE) renderActiveRuns(STATE);
       }
     }
 
@@ -1309,92 +1551,141 @@
       const activeRuns = (state && state.active_runs) || { updated_at: "", plan_id: null, runs: [] };
       const runs = Array.isArray(activeRuns.runs) ? activeRuns.runs : [];
       const runningCount = runs.filter(r => String(r.status || "").toLowerCase() === "running").length;
+      const failedCount = runs.filter(r => isFailedRunStatus(r.status)).length;
+
+      const filterBar = document.getElementById("swimlaneFilterBar");
+      if (filterBar) {
+        const counts = { all: runs.length, running: runningCount, failed: failedCount };
+        Object.entries(counts).forEach(([key, val]) => {
+          const countEl = filterBar.querySelector(`[data-filter-count="${key}"]`);
+          if (countEl) countEl.textContent = String(val);
+        });
+        filterBar.querySelectorAll("[data-run-filter]").forEach(btn => {
+          btn.classList.toggle("on", btn.getAttribute("data-run-filter") === RUN_STATUS_FILTER);
+          btn.classList.toggle("active", btn.getAttribute("data-run-filter") === RUN_STATUS_FILTER);
+        });
+      }
 
       const metaEl = document.getElementById("activeRunsMeta");
-      const metaParts = [`共 ${runs.length} 条`, `运行中 ${runningCount} 条`];
-      if (activeRuns.plan_id) metaParts.push(`Plan: ${activeRuns.plan_id}`);
-      if (activeRuns.updated_at) metaParts.push(`更新于 ${activeRuns.updated_at}`);
-      metaEl.textContent = metaParts.join(" ｜ ");
+      if (metaEl) {
+        const metaParts = [`共 ${runs.length} 条`, `运行中 ${runningCount}`];
+        if (activeRuns.plan_id) metaParts.push(`Plan: ${activeRuns.plan_id}`);
+        metaEl.textContent = metaParts.join(" · ");
+      }
 
       const pollBadge = document.getElementById("pollStatusBadge");
-      if (runningCount > 0) {
-        pollBadge.className = "poll-pill active";
-        pollBadge.innerHTML = `<span class="pulse-dot"></span>检测到 ${runningCount} 个运行中任务 · 每 3 秒自动刷新`;
-      } else {
-        pollBadge.className = "poll-pill";
-        pollBadge.textContent = "空闲 · 已暂停自动轮询";
+      if (pollBadge) {
+        if (runningCount > 0) {
+          pollBadge.className = "poll-pill active";
+          pollBadge.innerHTML = `<span class="pulse-dot"></span>${runningCount} 运行中 · 3s`;
+        } else {
+          pollBadge.className = "poll-pill";
+          pollBadge.textContent = "空闲 · 已暂停自动轮询";
+        }
       }
 
       const grid = document.getElementById("activeRunsGrid");
+      if (!grid) return;
       if (!runs.length) {
-        grid.innerHTML = `<div class="section-sub">暂无并发任务运行记录，可在下方「DAG 动态拆包调度预演器」载入示例体验，或通过 CLI 执行 plan-run。</div>`;
+        grid.innerHTML = `<div class="empty" style="grid-column:1/-1">暂无并发任务。可在底部「DAG 预演」载入示例，或通过 CLI 执行 plan-run。</div>`;
         return;
       }
 
-      grid.innerHTML = runs.map((r, idx) => {
+      const filteredRuns = runs.filter(r => {
+        if (RUN_STATUS_FILTER === "running") return String(r.status || "").toLowerCase() === "running";
+        if (RUN_STATUS_FILTER === "failed") return isFailedRunStatus(r.status);
+        return true;
+      });
+
+      if (!filteredRuns.length) {
+        grid.innerHTML = `<div class="empty" style="grid-column:1/-1">当前筛选条件下暂无任务记录</div>`;
+        return;
+      }
+
+      const totalFiltered = filteredRuns.length;
+      const visibleRuns = (!RUN_SHOW_ALL && totalFiltered > RUN_DEFAULT_LIMIT)
+        ? filteredRuns.slice(0, RUN_DEFAULT_LIMIT)
+        : filteredRuns;
+      const hiddenCount = totalFiltered - visibleRuns.length;
+
+      const prevScrollTop = grid.scrollTop;
+      grid.innerHTML = visibleRuns.map((r, idx) => {
         const runKey = String(r.run_id || `${r.plan_id || "p"}_${r.task_id || idx}`);
         const stLower = String(r.status || "").toLowerCase();
         const isRunning = stLower === "running";
+        const canDelete = !isRunning;
+        const deleteBusy = !!RUN_DELETE_BUSY[String(r.run_id || runKey)];
         const violations = Array.isArray(r.boundary_violations) ? r.boundary_violations.filter(Boolean) : [];
         const hasViolation = violations.length > 0;
         const failovers = Array.isArray(r.failover_history) ? r.failover_history.filter(Boolean) : [];
-        const ownedFiles = Array.isArray(r.owned_files) ? r.owned_files.filter(Boolean) : [];
+        const exclusiveFiles = runExclusiveFiles(r);
         const dependsOn = Array.isArray(r.depends_on) ? r.depends_on.filter(Boolean) : [];
         const logName = basenameOf(r.log_file);
+        const cardTitle = runCardTitle(r);
+        const shortId = shortTaskId(r);
         const durText = (r.duration_seconds !== undefined && r.duration_seconds !== null && r.duration_seconds !== "")
           ? `${Number(r.duration_seconds).toFixed(1)}s`
           : (isRunning ? "计时中..." : "-");
-        const rcText = (r.returncode !== undefined && r.returncode !== null) ? `exit=${r.returncode}` : "";
         const openState = OPEN_RUN_LOGS.get(runKey);
-
-        const filesHtml = ownedFiles.length
-          ? ownedFiles.map(f => `<span class="file-tag">${escapeHtml(f)}</span>`).join("")
-          : `<span class="section-sub">未声明独占文件</span>`;
+        const filesHtml = exclusiveFiles.length
+          ? exclusiveFiles.slice(0, 2).map(f => {
+              const short = String(f).split(/[\\/]/).slice(-2).join("/");
+              return `<span class="tag" title="${escapeHtml(f)}">${escapeHtml(short)}</span>`;
+            }).join("") + (exclusiveFiles.length > 2 ? `<span class="hint">+${exclusiveFiles.length - 2}</span>` : "")
+          : `<span class="hint">未声明独占文件</span>`;
 
         const violationHtml = hasViolation
-          ? `<div class="violation-alert"><strong>⚠ 越界文件修改告警：</strong>${violations.map(v => `<span class="mono" style="color:#fecaca;">${escapeHtml(v)}</span>`).join("、")}</div>`
-          : "";
-
+          ? `<div class="vio">越界：${violations.map(v => escapeHtml(v)).join("、")}</div>` : "";
         const failoverHtml = failovers.length
-          ? `<div class="failover-box"><strong>⇄ Failover 切换轨迹：</strong>${failovers.map(f => escapeHtml(formatFailoverItem(f))).join(" → ")}</div>`
-          : "";
-
+          ? `<div class="fo">Failover：${failovers.map(f => escapeHtml(formatFailoverItem(f))).join(" → ")}</div>` : "";
         const logPanelHtml = openState
-          ? `<pre class="run-log-inline" onclick="event.stopPropagation()">${escapeHtml(openState.loading ? "正在读取独立日志..." : openState.content)}</pre>`
-          : "";
+          ? `<pre class="log" style="display:block" onclick="event.stopPropagation()">${escapeHtml(openState.loading ? "正在读取独立日志..." : openState.content)}</pre>`
+          : `<pre class="log"></pre>`;
+
+        const deleteDisabled = !canDelete || deleteBusy || RUNS_CLEAR_BUSY;
 
         return `
-          <div class="run-card ${isRunning ? "is-running" : ""} ${hasViolation ? "has-violation" : ""}"
+          <article class="rc ${isRunning ? "is-running" : ""} ${hasViolation ? "has-violation" : ""} ${openState ? "open" : ""}"
                onclick="toggleActiveRunLog('${encodeURIComponent(runKey)}', '${encodeURIComponent(logName)}')">
-            <div class="run-card-top">
-              <div>
-                <div class="run-card-title">${escapeHtml(r.title || r.task_id || runKey)}</div>
-                <div class="agent-id">任务 ID: ${escapeHtml(r.task_id || "-")} ${r.plan_id ? `· ${escapeHtml(r.plan_id)}` : ""}</div>
-              </div>
+            <div class="t">
+              <b>${escapeHtml(cardTitle)}</b>
               ${runStatusBadge(r.status)}
+              <button type="button" class="mini" title="删除"
+                ${deleteDisabled ? "disabled" : ""}
+                onclick="event.stopPropagation(); deleteActiveRun('${encodeURIComponent(String(r.run_id || runKey))}')">×</button>
             </div>
-            <div class="run-meta">
-              <span>分配 Agent: <strong style="color:#e5ecff;">${escapeHtml(r.agent || "未分配")}</strong></span>
-              <span>能力: <span class="mono">${escapeHtml(r.capability || "-")}</span></span>
-              <span>模式: ${escapeHtml(r.execution_mode || "-")}</span>
-              <span>耗时: ${escapeHtml(durText)} ${rcText ? `(${escapeHtml(rcText)})` : ""}</span>
-              ${r.pid ? `<span>PID: ${escapeHtml(r.pid)}</span>` : ""}
+            <div class="kv">
+              ${shortId ? `<span class="mono" style="color:var(--ink3)">${escapeHtml(shortId)}</span>` : ""}
+              <span>Agent <b>${escapeHtml(r.agent || "未分配")}</b>${r.agent === "antigravity_subagent" ? ` <span class="subagent-tag">内置子Agent</span>` : ""}</span>
+              <span>能力 <b class="mono">${escapeHtml(r.capability || r.role || "-")}</b></span>
+              <span>耗时 <b>${escapeHtml(durText)}</b></span>
+              ${r.pid ? `<span>PID <b class="num">${escapeHtml(r.pid)}</b></span>` : ""}
             </div>
-            ${dependsOn.length ? `<div class="section-sub">依赖前置：${dependsOn.map(d => `<span class="mono">${escapeHtml(d)}</span>`).join(", ")}</div>` : ""}
-            <div>
-              <div class="section-sub" style="margin-bottom:4px;">独占文件清单：</div>
-              <div class="file-tags">${filesHtml}</div>
-            </div>
-            ${violationHtml}
+            <div class="files">${filesHtml}</div>
+            ${dependsOn.length ? `<div class="hint">依赖 <span class="mono">${dependsOn.map(d => escapeHtml(d)).join(", ")}</span></div>` : ""}
             ${failoverHtml}
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-top:2px;">
-              <span class="section-sub">${r.started_at ? `开始: ${escapeHtml(r.started_at)}` : ""}</span>
-              <span class="mono" style="font-size:11.5px;">${logName ? (openState ? "▲ 收起日志" : "▼ 点击查看日志") : "暂无日志文件"}</span>
+            ${violationHtml}
+            ${renderRunWorktree(r)}
+            <div class="foot">
+              <span class="hint num">${r.started_at ? `开始 ${escapeHtml(r.started_at)}` : ""}</span>
+              <span class="sp"></span>
+              <span class="hint mono">${logName ? (openState ? "收起日志" : "点击查看日志") : "暂无日志"}</span>
             </div>
             ${logPanelHtml}
-          </div>
+          </article>
         `;
-      }).join("");
+      }).join("")
+        + (totalFiltered > RUN_DEFAULT_LIMIT
+          ? `<div class="lanes-more"><button type="button" class="btn sm" onclick="toggleRunShowAll()">${
+              RUN_SHOW_ALL ? "仅看最近 6 条" : `展开其余 ${hiddenCount} 条`
+            }</button></div>`
+          : "");
+      grid.scrollTop = prevScrollTop;
+    }
+
+    function toggleRunShowAll() {
+      RUN_SHOW_ALL = !RUN_SHOW_ALL;
+      if (STATE) renderActiveRuns(STATE);
     }
 
     async function toggleActiveRunLog(encodedKey, encodedLogName) {
@@ -1429,9 +1720,11 @@
       Object.entries(agents).forEach(([id, info]) => {
         const safeId = (typeof CSS !== "undefined" && CSS.escape) ? CSS.escape(id) : String(id).replace(/"/g, '\\"');
         const holder = document.querySelector(`[data-slot-agent="${safeId}"]`);
-        if (holder) {
-          holder.innerHTML = slotBadgeHtml(info);
-        }
+        if (!holder) return;
+        const wrap = document.createElement("div");
+        wrap.innerHTML = slotBadgeHtml(info);
+        const next = wrap.firstElementChild;
+        if (next) holder.replaceWith(next);
       });
     }
 
@@ -1475,6 +1768,7 @@
         renderActiveRuns(data);
         renderRunsList(data.runs);
         syncPolling(data);
+        await fetchLocks({ silent: true });
       } catch (_) {
         // 静默忽略偶发网络抖动，下个周期重试
       }
@@ -1485,115 +1779,137 @@
       const { probe, plan, routing, handoff, runs } = state;
       const roles = Object.keys(routing.roles || {});
       const agents = probe.agents || {};
+      applyExternalFirstFrom(state);
 
       document.getElementById("repoInfo").textContent =
-        `项目：${plan.project} ｜ 仓库：${probe.repo_root} ｜ 本机默认主体：${probe.default_host}`;
+        `${plan.project} · ${probe.repo_root}`;
       document.getElementById("machineInput").value = probe.machine_label || "";
 
-      // 顶部总控主体下拉框
       const hostSel = document.getElementById("hostSelect");
       hostSel.innerHTML = Object.entries(agents).map(([id, a]) =>
         `<option value="${escapeHtml(id)}" ${id === probe.host ? "selected" : ""}>${escapeHtml(a.display_name)} (${escapeHtml(id)})</option>`
       ).join("");
 
-      // 1. 渲染智能体卡片
+      const CAP_SHORT = { backend: "后端", frontend: "前端", reviewer: "质检", tooling: "底座" };
       const grid = document.getElementById("agentsGrid");
-      grid.innerHTML = Object.entries(agents).map(([id, info]) => {
+      const agentRank = info => {
+        if (info.is_host) return 0;
+        if (info.disabled) return 3;
+        return info.status === "available_cli" ? 1 : 2;
+      };
+      const sortedAgents = Object.entries(agents).sort(([, a], [, b]) => agentRank(a) - agentRank(b));
+      grid.innerHTML = sortedAgents.map(([id, info]) => {
+        const isUnavailable = !info.is_host && !info.disabled && info.status !== "available_cli";
         const capChips = roles.map(r => {
-          const checked = (info.capabilities || []).includes(r) ? "checked" : "";
+          const checked = (info.capabilities || []).includes(r);
           const roleTitle = (routing.roles[r] && routing.roles[r].title) ? routing.roles[r].title.split("（")[0] : r;
-          return `<label class="chip"><input type="checkbox" data-cap-agent="${escapeHtml(id)}" value="${escapeHtml(r)}" ${checked} />${escapeHtml(roleTitle)} (${escapeHtml(r)})</label>`;
+          const short = CAP_SHORT[r] || r;
+          return `<label class="${checked ? "on" : ""}" title="${escapeHtml(roleTitle)} (${escapeHtml(r)})">
+            <input type="checkbox" data-cap-agent="${escapeHtml(id)}" value="${escapeHtml(r)}" ${checked ? "checked" : ""}
+              onchange="this.closest('label').classList.toggle('on', this.checked)" />${escapeHtml(short)}</label>`;
         }).join("");
-
         const maxConc = Number(info.max_concurrency ?? info.default_max_concurrency ?? 2);
-        const defConc = Number(info.default_max_concurrency ?? maxConc);
-
-        const toggleBtn = info.is_host
-          ? `<span class="section-sub">当前正在担任总控主体</span>`
-          : (info.disabled
-              ? `<button class="small success" onclick="toggleAgent('${escapeHtml(id)}', false)">恢复参与调度</button>`
-              : `<button class="small danger" onclick="toggleAgent('${escapeHtml(id)}', true)">设为暂不使用</button>`);
-
+        const weightVal = Number(info.weight ?? info.default_weight ?? 20);
+        const showShare = !info.disabled
+          && (info.is_host || info.status === "available_cli")
+          && Number(info.effective_share_pct) > 0;
+        const toggleSw = info.is_host ? "" : `<button type="button" class="sw sm" role="switch" aria-checked="${info.disabled ? "false" : "true"}"
+               title="${info.disabled ? "点击启用" : "点击设为暂不使用"}"
+               onclick="event.stopPropagation(); toggleAgent('${escapeHtml(id)}', ${info.disabled ? "false" : "true"})"></button>`;
+        const q = quotaForAgent(id);
+        const busy = !!QUOTA_BUSY[id];
+        const err = QUOTA_ERRORS[id] || "";
+        const remaining = Number(q.cooldown_remaining_seconds || 0);
+        const inCooldown = remaining > 0;
+        const usageOver = id === "antigravity" && USAGE && USAGE.usage && USAGE.usage.antigravity && !!USAGE.usage.antigravity.over_threshold;
+        const lvlMap = { green: "g", yellow: "y", red: "r" };
+        const levelBtns = QUOTA_LEVELS.map(lv => {
+          const active = q.level === lv ? "on" : "";
+          return `<button type="button" class="${lvlMap[lv]} ${active}" ${busy ? "disabled" : ""}
+            onclick="event.stopPropagation(); setQuotaLevel('${escapeHtml(id)}', '${lv}')">${QUOTA_LEVEL_LABEL[lv]}</button>`;
+        }).join("");
+        const cdText = inCooldown ? formatCooldownMmSs(remaining) : "-";
         return `
-          <div class="agent-card ${info.is_host ? "is-host" : ""} ${info.disabled ? "is-disabled" : ""}">
-            <div class="agent-top">
-              <div>
-                <div class="agent-name">${escapeHtml(info.display_name)}</div>
-                <div class="agent-id">${escapeHtml(id)}</div>
-              </div>
+          <div class="ag ${info.is_host ? "is-host" : ""} ${info.disabled ? "is-disabled" : ""}${isUnavailable ? " is-unavailable" : ""}" data-agent="${escapeHtml(id)}" title="${escapeHtml(info.reason || "")}">
+            <div class="hd">
+              <span class="nm"><b>${escapeHtml(info.display_name)}</b><span class="id">${escapeHtml(id)}</span></span>
+              <span class="sp"></span>${toggleSw}
+            </div>
+            <div class="meta2" data-quota-agent="${escapeHtml(id)}" data-quota-meta="1">
               ${badgeFor(info)}
-            </div>
-            <div class="slot-row">
               <span data-slot-agent="${escapeHtml(id)}">${slotBadgeHtml(info)}</span>
-              <span class="section-sub">默认上限: ${defConc}</span>
+              <span class="dimable">冷却<b class="cooldown-cell ${inCooldown ? "" : "is-idle"}" data-cooldown-cell="${escapeHtml(id)}">${escapeHtml(cdText)}</b></span>
+              <span class="dimable">今日<b data-today-count="${escapeHtml(id)}">${escapeHtml(q.today_dispatch_count)}</b></span>
+              ${showShare ? `<span class="dimable">占比<b>${Math.round(info.effective_share_pct)}%</b></span>` : ""}
             </div>
-            ${quotaRowHtml(id)}
-            <div class="reason">${escapeHtml(info.reason)}</div>
-            <div class="conc-box">
-              <span class="cap-label">最大并发数 (1~8)：</span>
-              <div class="conc-ctrl">
-                <input type="number" min="1" max="8" id="conc_${escapeHtml(id)}" value="${maxConc}" />
-                <button class="small secondary" onclick="saveAgentConcurrency('${escapeHtml(id)}', 'local')">仅本机</button>
-                <button class="small" onclick="saveAgentConcurrency('${escapeHtml(id)}', 'repo')">同步仓库</button>
-              </div>
+            <div class="ln dimable" data-quota-level-row="${escapeHtml(id)}">
+              <span>水位</span><span class="lvl">${levelBtns}</span><span class="sp"></span>
+              <button type="button" class="btn sm ghost" ${busy ? "disabled" : ""}
+                onclick="event.stopPropagation(); clearAgentCooldown('${escapeHtml(id)}')">清除冷却</button>
             </div>
-            <div class="cap-box">
-              <div class="cap-label">配置它能干啥（勾选允许承接的角色）：</div>
-              <div class="cap-chips">${capChips}</div>
+            ${usageOver ? `<div class="usage-hint">已超阈值，水位自动降为黄</div>` : ""}
+            ${err ? `<div class="quota-err">${escapeHtml(err)}</div>` : ""}
+            <div class="caps dimable">${capChips}</div>
+            <div class="ln">
+              <span>并发</span>
+              <input type="number" min="1" max="8" id="conc_${escapeHtml(id)}" value="${maxConc}" title="范围 1-8" />
+              <span>权重</span>
+              <input type="number" class="wt" min="0" max="100" id="weight_${escapeHtml(id)}" value="${Number.isFinite(weightVal) ? weightVal : 20}" title="范围 0-100" />
+              <span class="sp"></span>
+              <button type="button" class="btn sm ghost" onclick="saveAgentBundle('${escapeHtml(id)}', 'local')">仅本机</button>
+              <button type="button" class="btn sm soft" onclick="saveAgentBundle('${escapeHtml(id)}', 'repo')">同步仓库</button>
             </div>
-            <div class="card-actions">
-              ${toggleBtn}
-              <div style="display:flex; gap:6px;">
-                <button class="small secondary" onclick="saveAgentCaps('${escapeHtml(id)}', 'local')">仅本机保存职责</button>
-                <button class="small" onclick="saveAgentCaps('${escapeHtml(id)}', 'repo')">同步到仓库</button>
-              </div>
-            </div>
-          </div>
-        `;
+          </div>`;
       }).join("");
 
-      // 2. 渲染角色路由表
       const rolesList = document.getElementById("rolesList");
       rolesList.innerHTML = Object.entries(plan.assignments || {}).map(([roleId, item]) => {
-        const isCli = item.execution_mode === "dispatch_cli";
-        const modeBadge = isCli
-          ? `<span class="badge online">自动派单 → ${escapeHtml(item.assigned_to)}</span>`
-          : `<span class="badge host">主体兜底 → ${escapeHtml(item.assigned_to)}</span>`;
+        const assignedTo = String(item.assigned_to || "");
+        const assignCls = ["antigravity", "codex", "cursor", "claude"].includes(assignedTo)
+          ? `ag-${assignedTo}`
+          : (item.execution_mode === "dispatch_cli" ? "ok" : "run");
+        const assignBd = `<span class="bd ${assignCls}">派给 ${escapeHtml(assignedTo)}</span>`;
+        const trace = Array.isArray(item.decision_trace) ? item.decision_trace : [];
+        const steps = trace.length
+          ? trace.map((t, i) => {
+              const text = String(t || "");
+              const hit = i === trace.length - 1;
+              const idPart = text.split(":")[0].trim() || text;
+              const why = text.includes(":") ? text.slice(text.indexOf(":") + 1).trim() : "";
+              return `${i ? '<span class="arr">›</span>' : ""}<span class="${hit ? "hit" : "skip"}">${escapeHtml(idPart)}${why ? ` <i>${escapeHtml(why)}</i>` : ""}</span>`;
+            }).join("")
+          : `<span class="hint">暂无路由轨迹</span>`;
+        const locks = (item.scope || []).map(s => `<span class="tag">${escapeHtml(s)}</span>`).join("");
         return `
-          <div class="role-row">
-            <div>
-              <div class="role-title">${escapeHtml(item.title)} <span class="mono">[${escapeHtml(roleId)}]</span></div>
-              <div class="trace-line">目录锁：<span class="mono">${escapeHtml((item.scope || []).join(", "))}</span></div>
+          <div class="rl" data-role="${escapeHtml(roleId)}">
+            <div class="rh" title="${escapeHtml(item.title || "")}">
+              <b>${escapeHtml(item.title)}</b>
+              <span class="tag role-tag">${escapeHtml(roleId)}</span>
+              <span class="sp"></span>${assignBd}
             </div>
-            <div>
-              <div>${modeBadge}</div>
-              <div class="trace-line">路由轨迹：${escapeHtml((item.decision_trace || []).join(" → "))}</div>
+            <div class="stp">${steps}</div>
+            <div class="lks">${locks}</div>
+            <input type="text" class="chain mono" id="prefer_${escapeHtml(roleId)}" value="${escapeHtml((item.prefer || []).join(", "))}" title="优先链" />
+            <div class="ln">
+              <button type="button" class="btn sm ghost" onclick="saveRolePrefer('${escapeHtml(roleId)}', 'local')">仅本机</button>
+              <button type="button" class="btn sm soft" onclick="saveRolePrefer('${escapeHtml(roleId)}', 'repo')">同步仓库</button>
             </div>
-            <div class="inline-edit">
-              <input type="text" id="prefer_${escapeHtml(roleId)}" value="${escapeHtml((item.prefer || []).join(", "))}" title="按逗号分隔优先顺序" />
-              <button class="small secondary" onclick="saveRolePrefer('${escapeHtml(roleId)}', 'local')">仅本机</button>
-              <button class="small" onclick="saveRolePrefer('${escapeHtml(roleId)}', 'repo')">同步仓库</button>
-            </div>
-          </div>
-        `;
+          </div>`;
       }).join("");
 
-      // 3. 实时并发任务泳道 + 轮询同步
       renderActiveRuns(state);
       syncPolling(state);
       ensureQuotaTimers();
 
-      // 4. 派单下拉框
       const dRole = document.getElementById("dispatchRole");
       const prevRole = dRole.value;
       dRole.innerHTML = roles.map(r => `<option value="${escapeHtml(r)}">${escapeHtml(routing.roles[r].title)} [${escapeHtml(r)}]</option>`).join("");
       if (prevRole && roles.includes(prevRole)) dRole.value = prevRole;
 
       const dAgent = document.getElementById("dispatchAgent");
-      dAgent.innerHTML = `<option value="">自动按上方路由智能调度（推荐）</option>` +
-        Object.entries(agents).map(([id, a]) => `<option value="${escapeHtml(id)}">强制指定：${escapeHtml(a.display_name)} (${escapeHtml(id)})</option>`).join("");
+      dAgent.innerHTML = `<option value="">按路由自动调度（推荐）</option>` +
+        Object.entries(agents).map(([id, a]) => `<option value="${escapeHtml(id)}">${escapeHtml(a.display_name)} (${escapeHtml(id)})</option>`).join("");
 
-      // 5. 交接预览 & 日志列表
       document.getElementById("handoffPreview").textContent = handoff || "暂无交接记录，下班前可写一条保存。";
       renderRunsList(runs);
     }
@@ -1630,7 +1946,7 @@
             <ul>
               ${conflicts.map(c => {
                 const overlap = Array.isArray(c.overlap) ? c.overlap.join(", ") : String(c.overlap || "");
-                return `<li><span class="mono">${escapeHtml(c.task_a)}</span> 与 <span class="mono">${escapeHtml(c.task_b)}</span> 文件重叠：<span class="mono" style="color:#fde68a;">${escapeHtml(overlap)}</span> → ${escapeHtml(c.action || "自动串行推入后续 Wave")}</li>`;
+                return `<li><span class="mono">${escapeHtml(c.task_a)}</span> 与 <span class="mono">${escapeHtml(c.task_b)}</span> 文件重叠：<span class="mono" style="color:var(--warn);">${escapeHtml(overlap)}</span> → ${escapeHtml(c.action || "自动串行推入后续 Wave")}</li>`;
               }).join("")}
             </ul>
           </div>`
@@ -1644,14 +1960,14 @@
                 <div class="wave-lane">
                   <div class="wave-head">
                     <span class="wave-title">Wave ${escapeHtml(w.wave)}</span>
-                    <span class="section-sub">本波次并行任务数：${tasks.length}</span>
+                    <span class="hint">本波次并行任务数：${tasks.length}</span>
                   </div>
                   <div class="wave-tasks">
                     ${tasks.map(t => {
                       const isCli = t.execution_mode === "dispatch_cli";
                       const modeBadge = isCli
-                        ? `<span class="badge online">CLI 并发 → ${escapeHtml(t.assigned_to)}</span>`
-                        : `<span class="badge host">总控接手 → ${escapeHtml(t.assigned_to)}</span>`;
+                        ? `<span class="bd ok">CLI 并发 → ${escapeHtml(t.assigned_to)}</span>`
+                        : `<span class="bd run">总控接手 → ${escapeHtml(t.assigned_to)}</span>`;
                       const fallbacks = Array.isArray(t.fallback_candidates) ? t.fallback_candidates : [];
                       const owned = Array.isArray(t.owned_files) ? t.owned_files : [];
                       const deps = Array.isArray(t.depends_on) ? t.depends_on : [];
@@ -1664,11 +1980,11 @@
                             </div>
                             ${modeBadge}
                           </div>
-                          ${deps.length ? `<div class="section-sub">依赖：${deps.map(d => `<span class="mono">${escapeHtml(d)}</span>`).join(", ")}</div>` : ""}
+                          ${deps.length ? `<div class="hint">依赖：${deps.map(d => `<span class="mono">${escapeHtml(d)}</span>`).join(", ")}</div>` : ""}
                           <div class="file-tags">
-                            ${owned.length ? owned.map(f => `<span class="file-tag">${escapeHtml(f)}</span>`).join("") : `<span class="section-sub">未声明独占文件</span>`}
+                            ${owned.length ? owned.map(f => `<span class="tag">${escapeHtml(f)}</span>`).join("") : `<span class="hint">未声明独占文件</span>`}
                           </div>
-                          ${fallbacks.length ? `<div class="section-sub">候选降级链：<span class="mono">${escapeHtml(fallbacks.join(" → "))}</span></div>` : ""}
+                          ${fallbacks.length ? `<div class="hint">候选降级链：<span class="mono">${escapeHtml(fallbacks.join(" → "))}</span></div>` : ""}
                           ${t.decision_reason ? `<div class="trace-line">调度理由：${escapeHtml(t.decision_reason)}</div>` : ""}
                         </div>
                       `;
@@ -1678,7 +1994,7 @@
               `;
             }).join("")}
           </div>`
-        : `<div class="section-sub">调度结果中未包含任何 Wave。</div>`;
+        : `<div class="hint">调度结果中未包含任何 Wave。</div>`;
 
       box.innerHTML = `
         <div class="summary-bar">
@@ -1719,7 +2035,7 @@
       if (!plan) return;
       const host = document.getElementById("hostSelect").value;
       const box = document.getElementById("dagPreviewResult");
-      box.innerHTML = `<div class="section-sub">正在计算动态拓扑分波与文件冲突检测...</div>`;
+      box.innerHTML = `<div class="hint">正在计算动态拓扑分波与文件冲突检测...</div>`;
       const data = await apiPost("/api/plan/schedule", { plan, host });
       renderDagScheduleResult(data);
       if (data.ok) {
@@ -1754,6 +2070,58 @@
       if (data.ok) renderAll(data);
       await fetchQuota({ silent: true });
       await fetchUsage({ silent: true });
+      await fetchLocks({ silent: true });
+    }
+
+    async function saveAgentBundle(agentId, saveScope) {
+      const host = document.getElementById("hostSelect").value;
+      const inputEl = document.getElementById(`conc_${agentId}`);
+      const val = parseInt(inputEl ? inputEl.value : "", 10);
+      if (!Number.isInteger(val) || val < 1 || val > 8) {
+        showToast("最大并发数必须为 1~8 之间的整数");
+        return;
+      }
+      const weightEl = document.getElementById(`weight_${agentId}`);
+      const weightVal = parseInt(weightEl ? weightEl.value : "", 10);
+      if (!Number.isInteger(weightVal) || weightVal < 0 || weightVal > 100) {
+        showToast("权重必须为 0~100 之间的整数");
+        return;
+      }
+      const boxes = document.querySelectorAll(`input[data-cap-agent="${agentId}"]:checked`);
+      const capabilities = Array.from(boxes).map(b => b.value);
+      const conc = await apiPost("/api/config/agent-concurrency", {
+        agent_id: agentId, max_concurrency: val, save_scope: saveScope, host,
+      });
+      if (!conc || conc.ok === false) {
+        showToast((conc && conc.error) || "保存并发数失败");
+        return;
+      }
+      const caps = await apiPost("/api/config/agent-capabilities", {
+        agent_id: agentId, capabilities, save_scope: saveScope, host,
+      });
+      if (!caps || caps.ok === false) {
+        showToast((caps && caps.error) || "保存职责失败");
+        if (conc.ok) renderAll(conc);
+        return;
+      }
+      let savedWeight = false;
+      let latestState = caps;
+      try {
+        const weightRes = await apiPost("/api/config/agent-weight", {
+          agent_id: agentId, weight: weightVal, save_scope: saveScope, host,
+        });
+        if (weightRes && weightRes.ok !== false) {
+          savedWeight = true;
+          latestState = weightRes;
+        }
+      } catch (_) {
+        // 后端暂未返回时温和兼容，不阻断并发/职责保存
+      }
+      renderAll(latestState);
+      const scopeLabel = saveScope === "repo" ? "同步仓库" : "仅本机";
+      showToast(savedWeight
+        ? `已保存 ${agentId} 并发、职责与权重（${scopeLabel}）`
+        : `已保存 ${agentId} 并发与职责（${scopeLabel}）`);
     }
 
     async function saveAgentConcurrency(agentId, saveScope) {
@@ -1839,6 +2207,8 @@
       loadState(document.getElementById("hostSelect").value);
       showToast("已重新探测本机智能体环境");
     });
+    document.getElementById("externalFirstBtn").addEventListener("click", toggleExternalFirst);
+    syncExternalFirstBtn();
     document.getElementById("saveHostBtn").addEventListener("click", async () => {
       const default_host = document.getElementById("hostSelect").value;
       const data = await apiPost("/api/config/host", { default_host });
@@ -1900,8 +2270,29 @@
     document.getElementById("realDispatchBtn").addEventListener("click", () => runDispatch(false));
     document.getElementById("refreshSwimlaneBtn").addEventListener("click", async () => {
       await lightRefreshState();
+      await fetchLocks({ silent: true });
       showToast("已刷新实时并发任务泳道");
     });
+    document.getElementById("pruneWorktreesBtn").addEventListener("click", () => runWorktreeAction("prune"));
+    document.getElementById("clearStaleRunsBtn").addEventListener("click", () => clearActiveRuns("stale"));
+    document.getElementById("clearCompletedRunsBtn").addEventListener("click", () => clearActiveRuns("completed"));
+    document.getElementById("refreshLocksBtn").addEventListener("click", async () => {
+      const ok = await fetchLocks({ silent: false });
+      if (ok) showToast("已刷新文件租约锁状态");
+    });
+    const swimlaneFilterBar = document.getElementById("swimlaneFilterBar");
+    if (swimlaneFilterBar) {
+      swimlaneFilterBar.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-run-filter]");
+        if (!btn) return;
+        const nextFilter = btn.getAttribute("data-run-filter") || "all";
+        if (nextFilter === RUN_STATUS_FILTER) return;
+        RUN_STATUS_FILTER = nextFilter;
+        const grid = document.getElementById("activeRunsGrid");
+        if (grid) grid.scrollTop = 0;
+        if (STATE) renderActiveRuns(STATE);
+      });
+    }
     document.getElementById("loadSampleDagBtn").addEventListener("click", async () => {
       document.getElementById("dagPlanInput").value = JSON.stringify(SAMPLE_DAG_PLAN, null, 2);
       showToast("已载入 4 任务并发示例，正在自动预演...");
@@ -1926,7 +2317,21 @@
       }
     });
 
+
+    const hubTabs = document.getElementById("hubTabs");
+    if (hubTabs) {
+      hubTabs.addEventListener("click", (e) => {
+        const tb = e.target.closest("[data-tab]");
+        if (!tb) return;
+        hubTabs.querySelectorAll("button").forEach(x => x.classList.toggle("on", x === tb));
+        document.querySelectorAll(".pane").forEach(p => {
+          p.classList.toggle("on", p.id === "p-" + tb.getAttribute("data-tab"));
+        });
+      });
+    }
+
     loadState();
+  
   </script>
 </body>
 </html>

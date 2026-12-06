@@ -13,6 +13,8 @@ from wms_agent.config import settings
 
 UserRole = Literal["operator", "developer", "admin"]
 RetrievalModeLiteral = Literal["vector_only", "hybrid", "hybrid_rerank"]
+CasePublishModeLiteral = Literal["direct", "review"]
+CaseFeedbackActionLiteral = Literal["confirm", "bypass"]
 
 
 class ChatStreamRequest(BaseModel):
@@ -38,6 +40,10 @@ class ChatStreamRequest(BaseModel):
     retrieval_mode: RetrievalModeLiteral | None = Field(
         default=None,
         description="可选：RAG 检索模式别名",
+    )
+    bypass_l1: bool = Field(
+        default=False,
+        description="可选：跳过 L1 案例库短路，强制走完整检索链路",
     )
 
     def resolved_retrieval_mode(self) -> str:
@@ -199,9 +205,68 @@ class AdminUpdateSettingsRequest(BaseModel):
     default_retrieval_mode: RetrievalModeLiteral | None = None
     llm_timeout_seconds: float | None = Field(default=None, ge=5.0, le=300.0)
     request_timeout_seconds: float | None = Field(default=None, ge=10.0, le=600.0)
+    case_publish_mode: CasePublishModeLiteral | None = None
+    case_suggest_threshold: int | None = Field(default=None, ge=2, le=10)
+    l1_short_circuit_threshold: float | None = Field(default=None, ge=0.50, le=0.98)
 
 
 class AdminUpdateKbDocRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     content: str = Field(description="Markdown 文档完整正文")
+
+
+# ============================================================
+# V2.2 案例库 / L1 短路与分析契约模型
+# ============================================================
+
+
+class CaseCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    title: str = Field(min_length=1, max_length=200)
+    symptom: str = Field(min_length=1)
+    resolution: str = Field(min_length=1)
+    category: str = Field(default="general", min_length=1, max_length=64)
+    pattern_key: str | None = Field(default=None, max_length=128)
+    tags: list[str] = Field(default_factory=list)
+    source_thread_id: str | None = Field(default=None, max_length=128)
+    workspace_id: int | None = Field(default=None, ge=1)
+    status: str | None = Field(default=None, max_length=32)
+
+
+class CaseUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    symptom: str | None = Field(default=None, min_length=1)
+    resolution: str | None = Field(default=None, min_length=1)
+    category: str | None = Field(default=None, min_length=1, max_length=64)
+    pattern_key: str | None = Field(default=None, max_length=128)
+    tags: list[str] | None = None
+    status: str | None = Field(default=None, max_length=32)
+
+
+class CaseDraftFromChatRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    thread_id: str = Field(min_length=1, max_length=128)
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    category: str | None = Field(default=None, min_length=1, max_length=64)
+    workspace_id: int | None = Field(default=None, ge=1)
+
+
+class CaseNoteCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    note_type: str = Field(min_length=1, max_length=32)
+    content: str = Field(min_length=1)
+    author_role: str = Field(min_length=1, max_length=32)
+    author_name: str = Field(default="", max_length=64)
+
+
+class CaseFeedbackRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    action: CaseFeedbackActionLiteral
+    query_log_id: int | None = None

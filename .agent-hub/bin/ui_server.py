@@ -11,7 +11,6 @@ import argparse
 import datetime as dt
 import json
 import math
-import os
 import sys
 import threading
 import time
@@ -27,61 +26,41 @@ if str(BIN_DIR) not in sys.path:
 import hub  # noqa: E402
 
 UI_INDEX_PATH = hub.HUB_DIR / "ui" / "index.html"
-_OVERRIDE_LOCK = threading.RLock()
 _VALID_QUOTA_LEVELS = ("green", "yellow", "red")
 
 
-def _read_local_override_raw() -> dict[str, Any]:
-    path = hub.LOCAL_OVERRIDE_PATH
-    if not path.exists():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+def _update_override_section_entry(
+    section: str,
+    key: str,
+    value: Any = None,
+    *,
+    remove: bool = False,
+) -> dict[str, Any]:
+    """通过 hub.update_local_override 原子更新或删除 local.override.json 指定映射键。"""
+    def _mutator(override: dict[str, Any]) -> None:
+        raw_map = override.get(section)
+        section_map = dict(raw_map) if isinstance(raw_map, dict) else {}
+        if remove:
+            section_map.pop(key, None)
+        else:
+            section_map[key] = value
+        override[section] = section_map
 
-
-def _write_local_override_atomic(data: dict[str, Any]) -> None:
-    path = hub.LOCAL_OVERRIDE_PATH
-    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    with _OVERRIDE_LOCK:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = path.with_name(
-            f"{path.name}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.tmp"
-        )
-        try:
-            tmp_path.write_text(payload, encoding="utf-8")
-            last_err: Exception | None = None
-            for attempt in range(5):
-                try:
-                    os.replace(tmp_path, path)
-                    last_err = None
-                    break
-                except PermissionError as exc:
-                    last_err = exc
-                    time.sleep(0.01 * (attempt + 1))
-            if last_err is not None:
-                raise last_err
-        finally:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
+    return hub.update_local_override(_mutator)
 
 
 def _parse_cooldown_until(raw_val: Any) -> float:
     if raw_val is None or isinstance(raw_val, bool):
         return 0.0
     if isinstance(raw_val, (int, float)):
-        return float(raw_val) if raw_val > 0 else 0.0
+        val = float(raw_val)
+        return val if math.isfinite(val) and val > 0 else 0.0
     text = str(raw_val).strip()
     if not text:
         return 0.0
     try:
         val = float(text)
-        return val if val > 0 else 0.0
+        return val if math.isfinite(val) and val > 0 else 0.0
     except ValueError:
         pass
     try:
@@ -90,7 +69,7 @@ def _parse_cooldown_until(raw_val: Any) -> float:
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=dt.datetime.now().astimezone().tzinfo)
         ts = parsed.timestamp()
-        return ts if ts > 0 else 0.0
+        return ts if math.isfinite(ts) and ts > 0 else 0.0
     except ValueError:
         return 0.0
 
@@ -141,8 +120,7 @@ def _get_auto_degrade_info_safe(agent_id: str) -> dict[str, Any]:
 
 
 def _read_antigravity_threshold_5h() -> int:
-    with _OVERRIDE_LOCK:
-        override = _read_local_override_raw()
+    override = hub.load_local_override()
     thresholds = override.get("quota_thresholds")
     if not isinstance(thresholds, dict):
         return 0
@@ -217,7 +195,7 @@ def _build_usage_state() -> dict[str, Any]:
     summary = _summarize_usage_safe()
     ag = summary["antigravity"]
     threshold_5h = _read_antigravity_threshold_5h()
-    over_threshold = bool(threshold_5h > 0 and ag["tokens_5h"] >= threshold_5h)
+    over_threshold = bool(threshold_5h > 0 and ag["tokens_5h"] > threshold_5h)
     return {
         "ok": True,
         "usage": {
@@ -239,8 +217,7 @@ def _build_usage_state() -> dict[str, Any]:
 def _build_quota_state() -> dict[str, Any]:
     registry = hub.load_registry()
     agent_ids = list((registry.get("agents") or {}).keys())
-    with _OVERRIDE_LOCK:
-        override = _read_local_override_raw()
+    override = hub.load_local_override()
     quota_levels = override.get("quota_levels")
     if not isinstance(quota_levels, dict):
         quota_levels = {}
@@ -249,13 +226,14 @@ def _build_quota_state() -> dict[str, Any]:
         cooldowns = {}
     today_counts = _count_today_dispatches(agent_ids)
     now_ts = time.time()
+    parse_cooldown_fn = getattr(hub, "parse_cooldown_until", _parse_cooldown_until)
 
     agents_quota: dict[str, dict[str, Any]] = {}
     for aid in agent_ids:
         raw_level = str(quota_levels.get(aid) or "green").strip().lower()
         level = raw_level if raw_level in _VALID_QUOTA_LEVELS else "green"
-        until_raw = _parse_cooldown_until(cooldowns.get(aid))
-        if until_raw > now_ts:
+        until_raw = parse_cooldown_fn(cooldowns.get(aid))
+        if math.isfinite(until_raw) and until_raw > now_ts:
             cooldown_until = int(until_raw)
             remaining_seconds = max(1, int(math.ceil(until_raw - now_ts)))
         else:
@@ -283,6 +261,470 @@ def _get_active_runs(limit: int = 30) -> dict[str, Any]:
     return {"updated_at": "", "plan_id": None, "runs": []}
 
 
+def _parse_run_ts(raw_val: Any, fallback: float = 0.0) -> float:
+    """解析 active_runs 时间戳字段（优先数值，回退 ISO/本地时间字符串）。"""
+    if raw_val is None or isinstance(raw_val, bool):
+        return fallback
+    if isinstance(raw_val, (int, float)):
+        val = float(raw_val)
+        return val if math.isfinite(val) and val > 0 else fallback
+    text = str(raw_val).strip()
+    if not text:
+        return fallback
+    try:
+        val = float(text)
+        return val if math.isfinite(val) and val > 0 else fallback
+    except ValueError:
+        pass
+    try:
+        iso_text = text[:-1] + "+00:00" if text.endswith("Z") else text
+        parsed = dt.datetime.fromisoformat(iso_text)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.datetime.now().astimezone().tzinfo)
+        ts = parsed.timestamp()
+        return ts if math.isfinite(ts) and ts > 0 else fallback
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S"):
+        try:
+            parsed = dt.datetime.strptime(text, fmt)
+            parsed = parsed.replace(tzinfo=dt.datetime.now().astimezone().tzinfo)
+            ts = parsed.timestamp()
+            return ts if math.isfinite(ts) and ts > 0 else fallback
+        except ValueError:
+            continue
+    return fallback
+
+
+def _normalize_lock_scope(run: dict[str, Any]) -> list[str]:
+    scope: list[str] = []
+    for key in ("lock_scope", "owned_files"):
+        raw = run.get(key)
+        if not isinstance(raw, list):
+            continue
+        for item in raw:
+            text = str(item or "").strip()
+            if text and text not in scope:
+                scope.append(text)
+    return scope
+
+
+def _run_role(run: dict[str, Any]) -> str:
+    for key in ("role", "capability", "task_id", "title"):
+        text = str(run.get(key) or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def _build_locks_payload(limit: int = 200, alert_limit: int = 30) -> dict[str, Any]:
+    """从 active_runs 聚合持锁 / 等锁 / 卡死与锁超时告警。"""
+    active_data = _get_active_runs(limit=max(1, int(limit)))
+    runs = [r for r in (active_data.get("runs") or []) if isinstance(r, dict)]
+    now_ts = time.time()
+
+    active: list[dict[str, Any]] = []
+    waiting: list[dict[str, Any]] = []
+    alerts: list[dict[str, Any]] = []
+
+    for run in runs:
+        status = str(run.get("status") or "").strip().lower()
+        run_id = str(run.get("run_id") or "").strip()
+        if not run_id:
+            continue
+        started_ts = _parse_run_ts(run.get("started_ts"), 0.0)
+        if started_ts <= 0:
+            started_ts = _parse_run_ts(run.get("started_at"), 0.0)
+        elapsed = max(0.0, round(now_ts - started_ts, 1)) if started_ts > 0 else 0.0
+        lock_scope = _normalize_lock_scope(run)
+        agent = str(run.get("agent") or "").strip()
+        role = _run_role(run)
+
+        if status == "running":
+            last_out = _parse_run_ts(run.get("last_output_ts"), 0.0)
+            if last_out <= 0:
+                last_out = _parse_run_ts(run.get("heartbeat_ts"), 0.0)
+            if last_out <= 0:
+                last_out = started_ts
+            idle = max(0.0, round(now_ts - last_out, 1)) if last_out > 0 else 0.0
+            pid_raw = run.get("pid")
+            try:
+                pid_val: int | None = int(pid_raw) if pid_raw is not None and not isinstance(pid_raw, bool) else None
+            except (TypeError, ValueError):
+                pid_val = None
+            active.append({
+                "run_id": run_id,
+                "agent": agent,
+                "role": role,
+                "pid": pid_val,
+                "lock_scope": lock_scope,
+                "elapsed_seconds": elapsed,
+                "idle_seconds": idle,
+            })
+        elif status == "waiting_lock":
+            blocked_by = run.get("blocked_by")
+            if blocked_by is None:
+                blocked_clean: Any = None
+            elif isinstance(blocked_by, list):
+                blocked_clean = [str(x).strip() for x in blocked_by if str(x).strip()]
+            else:
+                blocked_clean = str(blocked_by).strip() or None
+            waiting.append({
+                "run_id": run_id,
+                "agent": agent,
+                "role": role,
+                "lock_scope": lock_scope,
+                "blocked_by": blocked_clean,
+                "elapsed_seconds": elapsed,
+            })
+        elif status in ("stalled", "lock_timeout"):
+            ended_ts = _parse_run_ts(run.get("ended_ts") or run.get("finished_ts"), 0.0)
+            if ended_ts <= 0:
+                ended_ts = _parse_run_ts(
+                    run.get("ended_at") or run.get("finished_at"),
+                    started_ts if started_ts > 0 else now_ts,
+                )
+            alert_elapsed = (
+                max(0.0, round(ended_ts - started_ts, 1))
+                if started_ts > 0 and ended_ts > 0
+                else elapsed
+            )
+            alerts.append({
+                "run_id": run_id,
+                "agent": agent,
+                "role": role,
+                "status": status,
+                "lock_scope": lock_scope,
+                "blocked_by": run.get("blocked_by"),
+                "elapsed_seconds": alert_elapsed,
+                "error_code": str(run.get("error_code") or "").strip() or None,
+                "error": str(run.get("error") or "").strip() or None,
+                "ended_at": str(run.get("ended_at") or run.get("finished_at") or "").strip() or None,
+                "started_at": str(run.get("started_at") or "").strip() or None,
+                "sort_ts": ended_ts if ended_ts > 0 else started_ts,
+            })
+
+    alerts.sort(key=lambda item: float(item.get("sort_ts") or 0.0), reverse=True)
+    trimmed_alerts: list[dict[str, Any]] = []
+    for item in alerts[: max(0, int(alert_limit))]:
+        cleaned = dict(item)
+        cleaned.pop("sort_ts", None)
+        trimmed_alerts.append(cleaned)
+
+    return {
+        "active": active,
+        "waiting": waiting,
+        "alerts": trimmed_alerts,
+        "updated_at": str(active_data.get("updated_at") or ""),
+    }
+
+
+def _fallback_force_release_lock(run_id: str) -> bool:
+    """hub.force_release_lock 不可用时，原子将对应记录标记为 abandoned。"""
+    file_lock = getattr(hub, "_active_runs_file_lock", None)
+    read_raw = getattr(hub, "_read_active_runs_raw", None)
+    write_state = getattr(hub, "_write_active_runs_state", None)
+    if not all(callable(fn) for fn in (file_lock, read_raw, write_state)):
+        return False
+
+    with file_lock():
+        current = read_raw()
+        runs = list(current.get("runs") or [])
+        found = False
+        now_ts = time.time()
+        now_str = dt.datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d %H:%M:%S")
+        for idx, existing in enumerate(runs):
+            if not isinstance(existing, dict):
+                continue
+            if str(existing.get("run_id") or "").strip() != run_id:
+                continue
+            merged = dict(existing)
+            started_ts = _parse_run_ts(merged.get("started_ts"), 0.0)
+            if started_ts <= 0:
+                started_ts = _parse_run_ts(merged.get("started_at"), now_ts)
+            merged["status"] = "abandoned"
+            merged["ended_at"] = now_str
+            merged["finished_at"] = now_str
+            merged["ended_ts"] = now_ts
+            merged["duration_seconds"] = round(max(0.0, now_ts - started_ts), 2)
+            merged["blocked_by"] = None
+            merged["error_code"] = merged.get("error_code") or "FORCE_RELEASED"
+            if not merged.get("error"):
+                merged["error"] = "手动强制解锁（UI 兜底释放）"
+            runs[idx] = merged
+            found = True
+            break
+        if not found:
+            return False
+        write_state(runs, plan_id=current.get("plan_id"))
+        return True
+
+
+def _force_release_lock_safe(run_id: str) -> dict[str, Any]:
+    clean_id = str(run_id or "").strip()
+    if not clean_id:
+        return {"ok": False, "error": "缺少 run_id"}
+
+    fn = getattr(hub, "force_release_lock", None)
+    if callable(fn):
+        try:
+            result = fn(clean_id)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), "run_id": clean_id}
+        if isinstance(result, bool):
+            return {
+                "ok": bool(result),
+                "run_id": clean_id,
+                "released": bool(result),
+                "via": "hub.force_release_lock",
+                "error": None if result else "未找到可释放的锁任务",
+            }
+        if isinstance(result, dict):
+            payload = dict(result)
+            payload.setdefault("ok", True)
+            payload.setdefault("run_id", clean_id)
+            payload.setdefault("via", "hub.force_release_lock")
+            return payload
+        return {
+            "ok": True,
+            "run_id": clean_id,
+            "released": True,
+            "via": "hub.force_release_lock",
+            "result": result,
+        }
+
+    released = _fallback_force_release_lock(clean_id)
+    return {
+        "ok": released,
+        "run_id": clean_id,
+        "released": released,
+        "via": "fallback_active_runs",
+        "error": None if released else "未找到对应 run_id 或无法写入 active_runs.json",
+    }
+
+
+def _read_external_first(override: dict[str, Any] | None = None) -> bool:
+    """读取 external_first 开关；缺省或非 bool 时默认 True（外部 CLI 优先）。"""
+    data = override if isinstance(override, dict) else hub.load_local_override()
+    raw = data.get("external_first", True)
+    return True if not isinstance(raw, bool) else raw
+
+
+_FAKE_RUN_ID_PREFIXES = ("test_lock_ui_release_", "http_lock_release_probe_")
+_STALE_RUN_STATUSES = frozenset({"abandoned", "lock_timeout", "stalled"})
+_COMPLETED_RUN_STATUSES = frozenset({
+    "done",
+    "failed",
+    "timeout",
+    "abandoned",
+    "lock_timeout",
+    "stalled",
+})
+
+
+def _reap_stale_locks_safe() -> list[str]:
+    """安全调用 hub.reap_stale_locks，失败时静默返回空列表。"""
+    fn = getattr(hub, "reap_stale_locks", None)
+    if not callable(fn):
+        return []
+    try:
+        released = fn()
+    except Exception:
+        return []
+    if isinstance(released, list):
+        return [str(item) for item in released if str(item or "").strip()]
+    return []
+
+
+def _is_fake_test_run_id(run_id: str) -> bool:
+    clean = str(run_id or "").strip()
+    return bool(clean) and any(clean.startswith(prefix) for prefix in _FAKE_RUN_ID_PREFIXES)
+
+
+def _fallback_mutate_active_runs(
+    mutator: Any,
+) -> dict[str, Any] | None:
+    """在 active_runs 文件锁内读-改-写；失败返回 None。"""
+    file_lock = getattr(hub, "_active_runs_file_lock", None)
+    read_raw = getattr(hub, "_read_active_runs_raw", None)
+    write_state = getattr(hub, "_write_active_runs_state", None)
+    if not all(callable(fn) for fn in (file_lock, read_raw, write_state)):
+        return None
+    with file_lock():
+        current = read_raw()
+        runs = [r for r in (current.get("runs") or []) if isinstance(r, dict)]
+        result = mutator(runs)
+        if not isinstance(result, dict):
+            return None
+        kept = result.get("runs")
+        if not isinstance(kept, list):
+            return None
+        write_state(kept, plan_id=current.get("plan_id"))
+        return result
+
+
+def _fallback_delete_run(run_id: str) -> dict[str, Any]:
+    """hub.delete_run 不可用时，原子从 active_runs.json 移除指定记录。"""
+    removed = {"found": False}
+
+    def _mutator(runs: list[dict[str, Any]]) -> dict[str, Any]:
+        kept: list[dict[str, Any]] = []
+        for item in runs:
+            if str(item.get("run_id") or "").strip() == run_id:
+                removed["found"] = True
+                continue
+            kept.append(item)
+        return {"runs": kept, "deleted": removed["found"], "run_id": run_id}
+
+    result = _fallback_mutate_active_runs(_mutator)
+    if result is None:
+        return {
+            "ok": False,
+            "run_id": run_id,
+            "deleted": False,
+            "error": "无法写入 active_runs.json",
+        }
+    return {
+        "ok": bool(result.get("deleted")),
+        "run_id": run_id,
+        "deleted": bool(result.get("deleted")),
+        "via": "fallback_active_runs",
+        "error": None if result.get("deleted") else "未找到对应 run_id",
+    }
+
+
+def _delete_run_safe(run_id: str) -> dict[str, Any]:
+    clean_id = str(run_id or "").strip()
+    if not clean_id:
+        return {"ok": False, "error": "缺少 run_id"}
+
+    fn = getattr(hub, "delete_run", None)
+    if callable(fn):
+        try:
+            result = fn(clean_id)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), "run_id": clean_id}
+        if isinstance(result, bool):
+            return {
+                "ok": bool(result),
+                "run_id": clean_id,
+                "deleted": bool(result),
+                "via": "hub.delete_run",
+                "error": None if result else "未找到对应 run_id",
+            }
+        if isinstance(result, dict):
+            payload = dict(result)
+            payload.setdefault("ok", True)
+            payload.setdefault("run_id", clean_id)
+            payload.setdefault("via", "hub.delete_run")
+            return payload
+        return {
+            "ok": True,
+            "run_id": clean_id,
+            "deleted": True,
+            "via": "hub.delete_run",
+            "result": result,
+        }
+
+    return _fallback_delete_run(clean_id)
+
+
+def _run_matches_prune_mode(run: dict[str, Any], mode: str) -> bool:
+    run_id = str(run.get("run_id") or "").strip()
+    status = str(run.get("status") or "").strip().lower()
+    if _is_fake_test_run_id(run_id):
+        return True
+    if mode == "stale":
+        return status in _STALE_RUN_STATUSES
+    if mode == "completed":
+        return status in _COMPLETED_RUN_STATUSES
+    return False
+
+
+def _fallback_prune_runs(mode: str) -> dict[str, Any]:
+    """hub.prune_runs 不可用时，原子清理无效或已完成历史记录。"""
+    removed_ids: list[str] = []
+
+    def _mutator(runs: list[dict[str, Any]]) -> dict[str, Any]:
+        kept: list[dict[str, Any]] = []
+        for item in runs:
+            run_id = str(item.get("run_id") or "").strip()
+            if _run_matches_prune_mode(item, mode):
+                if run_id:
+                    removed_ids.append(run_id)
+                continue
+            kept.append(item)
+        return {
+            "runs": kept,
+            "removed": list(removed_ids),
+            "removed_count": len(removed_ids),
+            "mode": mode,
+        }
+
+    result = _fallback_mutate_active_runs(_mutator)
+    if result is None:
+        return {
+            "ok": False,
+            "mode": mode,
+            "removed": [],
+            "removed_count": 0,
+            "error": "无法写入 active_runs.json",
+        }
+    return {
+        "ok": True,
+        "mode": mode,
+        "removed": list(result.get("removed") or []),
+        "removed_count": int(result.get("removed_count") or 0),
+        "via": "fallback_active_runs",
+    }
+
+
+def _prune_runs_safe(mode: str) -> dict[str, Any]:
+    clean_mode = str(mode or "").strip().lower()
+    if clean_mode not in ("stale", "completed"):
+        return {"ok": False, "error": "mode 仅支持 stale 或 completed"}
+
+    fn = getattr(hub, "prune_runs", None)
+    if callable(fn):
+        try:
+            result = fn(clean_mode)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), "mode": clean_mode}
+        if isinstance(result, dict):
+            payload = dict(result)
+            payload.setdefault("ok", True)
+            payload.setdefault("mode", clean_mode)
+            payload.setdefault("via", "hub.prune_runs")
+            return payload
+        if isinstance(result, list):
+            return {
+                "ok": True,
+                "mode": clean_mode,
+                "removed": [str(item) for item in result],
+                "removed_count": len(result),
+                "via": "hub.prune_runs",
+            }
+        return {
+            "ok": True,
+            "mode": clean_mode,
+            "via": "hub.prune_runs",
+            "result": result,
+        }
+
+    return _fallback_prune_runs(clean_mode)
+
+
+def _build_status_payload() -> dict[str, Any]:
+    # 组装 locks / runs 前先清理僵尸锁，避免死进程继续显示为 active
+    _reap_stale_locks_safe()
+    return {
+        "ok": True,
+        "external_first": _read_external_first(),
+        "locks": _build_locks_payload(),
+        "runs": _get_active_runs(limit=30),
+    }
+
+
 def _build_full_state(host_override: str | None = None) -> dict[str, Any]:
     active_host = hub.resolve_host(host_override)
     probe = hub.probe_agents(host=active_host)
@@ -291,6 +733,7 @@ def _build_full_state(host_override: str | None = None) -> dict[str, Any]:
     override = hub.load_local_override()
     return {
         "ok": True,
+        "external_first": _read_external_first(override),
         "probe": probe,
         "plan": plan,
         "routing": routing,
@@ -337,47 +780,60 @@ class HubUIHandler(BaseHTTPRequestHandler):
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
 
-        if path in ("/", "/index.html"):
-            if not UI_INDEX_PATH.exists():
-                self._send_json(500, {"ok": False, "error": f"UI 文件缺失: {UI_INDEX_PATH}"})
+        try:
+            if path in ("/", "/index.html"):
+                if not UI_INDEX_PATH.exists():
+                    self._send_json(500, {"ok": False, "error": f"UI 文件缺失: {UI_INDEX_PATH}"})
+                    return
+                self._send_html(UI_INDEX_PATH.read_text(encoding="utf-8"))
                 return
-            self._send_html(UI_INDEX_PATH.read_text(encoding="utf-8"))
-            return
 
-        if path == "/api/health":
-            self._send_json(200, {"ok": True, "service": "agent-hub-ui"})
-            return
-
-        if path == "/api/state":
-            host_param = (qs.get("host") or [None])[0]
-            self._send_json(200, _build_full_state(host_param))
-            return
-
-        if path == "/api/quota":
-            self._send_json(200, _build_quota_state())
-            return
-
-        if path == "/api/usage":
-            self._send_json(200, _build_usage_state())
-            return
-
-        if path.startswith("/api/runs/"):
-            name = urllib.parse.unquote(path[len("/api/runs/"):]).strip()
-            if not name or "/" in name or "\\" in name or ".." in name:
-                self._send_json(400, {"ok": False, "error": "非法日志文件名"})
+            if path == "/api/health":
+                self._send_json(200, {"ok": True, "service": "agent-hub-ui"})
                 return
-            log_file = hub.RUNS_DIR / name
-            if not log_file.exists():
-                self._send_json(404, {"ok": False, "error": "日志文件不存在"})
-                return
-            self._send_json(200, {
-                "ok": True,
-                "name": name,
-                "content": log_file.read_text(encoding="utf-8", errors="replace"),
-            })
-            return
 
-        self._send_json(404, {"ok": False, "error": f"未找到路由: {path}"})
+            if path == "/api/status":
+                self._send_json(200, _build_status_payload())
+                return
+
+            if path == "/api/state":
+                host_param = (qs.get("host") or [None])[0]
+                self._send_json(200, _build_full_state(host_param))
+                return
+
+            if path == "/api/quota":
+                self._send_json(200, _build_quota_state())
+                return
+
+            if path == "/api/worktrees":
+                list_worktrees = getattr(hub, "list_worktrees", None)
+                worktrees = list_worktrees() if callable(list_worktrees) else []
+                self._send_json(200, {"ok": True, "worktrees": worktrees})
+                return
+
+            if path == "/api/usage":
+                self._send_json(200, _build_usage_state())
+                return
+
+            if path.startswith("/api/runs/"):
+                name = urllib.parse.unquote(path[len("/api/runs/"):]).strip()
+                if not name or "/" in name or "\\" in name or ".." in name:
+                    self._send_json(400, {"ok": False, "error": "非法日志文件名"})
+                    return
+                log_file = hub.RUNS_DIR / name
+                if not log_file.exists():
+                    self._send_json(404, {"ok": False, "error": "日志文件不存在"})
+                    return
+                self._send_json(200, {
+                    "ok": True,
+                    "name": name,
+                    "content": log_file.read_text(encoding="utf-8", errors="replace"),
+                })
+                return
+
+            self._send_json(404, {"ok": False, "error": f"未找到路由: {path}"})
+        except Exception as exc:
+            self._send_json(500, {"ok": False, "error": str(exc)})
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -389,14 +845,37 @@ class HubUIHandler(BaseHTTPRequestHandler):
             return
 
         try:
+            if path == "/api/external-first":
+                if not isinstance(body, dict):
+                    self._send_json(400, {"ok": False, "error": "请求体必须为 JSON 对象"})
+                    return
+                if "enabled" not in body:
+                    self._send_json(400, {"ok": False, "error": "缺少 enabled 字段"})
+                    return
+                raw_enabled = body.get("enabled")
+                if not isinstance(raw_enabled, bool):
+                    self._send_json(400, {"ok": False, "error": "enabled 必须为 true 或 false"})
+                    return
+
+                def _mutate_external_first(override: dict[str, Any]) -> None:
+                    override["external_first"] = raw_enabled
+
+                override = hub.update_local_override(_mutate_external_first)
+                self._send_json(200, {
+                    "ok": True,
+                    "external_first": _read_external_first(override),
+                })
+                return
+
             if path == "/api/config/host":
-                override = hub.load_local_override()
-                if body.get("default_host"):
-                    override["default_host"] = str(body["default_host"]).strip()
-                if body.get("machine_label"):
-                    override["machine_label"] = str(body["machine_label"]).strip()
-                hub.save_local_override(override)
-                self._send_json(200, _build_full_state(override["default_host"]))
+                def _mutate_host(override: dict[str, Any]) -> None:
+                    if body.get("default_host"):
+                        override["default_host"] = str(body["default_host"]).strip()
+                    if body.get("machine_label"):
+                        override["machine_label"] = str(body["machine_label"]).strip()
+
+                override = hub.update_local_override(_mutate_host)
+                self._send_json(200, _build_full_state(override.get("default_host")))
                 return
 
             if path == "/api/config/agent-toggle":
@@ -405,14 +884,16 @@ class HubUIHandler(BaseHTTPRequestHandler):
                 if not agent_id:
                     self._send_json(400, {"ok": False, "error": "缺少 agent_id"})
                     return
-                override = hub.load_local_override()
-                disabled = set(override.get("disabled_agents") or [])
-                if disabled_flag:
-                    disabled.add(agent_id)
-                else:
-                    disabled.discard(agent_id)
-                override["disabled_agents"] = sorted(disabled)
-                hub.save_local_override(override)
+
+                def _mutate_toggle(override: dict[str, Any]) -> None:
+                    disabled = set(override.get("disabled_agents") or [])
+                    if disabled_flag:
+                        disabled.add(agent_id)
+                    else:
+                        disabled.discard(agent_id)
+                    override["disabled_agents"] = sorted(disabled)
+
+                hub.update_local_override(_mutate_toggle)
                 self._send_json(200, _build_full_state(body.get("host")))
                 return
 
@@ -431,17 +912,25 @@ class HubUIHandler(BaseHTTPRequestHandler):
                     registry["agents"][agent_id]["capabilities"] = caps
                     hub.save_registry(registry)
                     # 同时清除本机针对它的覆盖，确保仓库配置生效
-                    override = hub.load_local_override()
-                    cap_map = dict(override.get("agent_capabilities_overrides") or {})
-                    cap_map.pop(agent_id, None)
-                    override["agent_capabilities_overrides"] = cap_map
-                    hub.save_local_override(override)
+                    _update_override_section_entry("agent_capabilities_overrides", agent_id, remove=True)
                 else:
-                    override = hub.load_local_override()
-                    cap_map = dict(override.get("agent_capabilities_overrides") or {})
-                    cap_map[agent_id] = caps
-                    override["agent_capabilities_overrides"] = cap_map
-                    hub.save_local_override(override)
+                    _update_override_section_entry("agent_capabilities_overrides", agent_id, caps)
+                self._send_json(200, _build_full_state(body.get("host")))
+                return
+
+            if path == "/api/config/agent-weight":
+                agent_id = str(body.get("agent_id") or "").strip()
+                if not agent_id:
+                    self._send_json(400, {"ok": False, "error": "缺少 agent_id"})
+                    return
+                try:
+                    hub.set_agent_weight(agent_id, body.get("weight"), body.get("save_scope", "local"))
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                except KeyError:
+                    self._send_json(404, {"ok": False, "error": f"未找到智能体: {agent_id}"})
+                    return
                 self._send_json(200, _build_full_state(body.get("host")))
                 return
 
@@ -470,17 +959,9 @@ class HubUIHandler(BaseHTTPRequestHandler):
                         return
                     registry["agents"][agent_id]["max_concurrency"] = max_concurrency
                     hub.save_registry(registry)
-                    override = hub.load_local_override()
-                    conc_map = dict(override.get("agent_concurrency_overrides") or {})
-                    conc_map.pop(agent_id, None)
-                    override["agent_concurrency_overrides"] = conc_map
-                    hub.save_local_override(override)
+                    _update_override_section_entry("agent_concurrency_overrides", agent_id, remove=True)
                 else:
-                    override = hub.load_local_override()
-                    conc_map = dict(override.get("agent_concurrency_overrides") or {})
-                    conc_map[agent_id] = max_concurrency
-                    override["agent_concurrency_overrides"] = conc_map
-                    hub.save_local_override(override)
+                    _update_override_section_entry("agent_concurrency_overrides", agent_id, max_concurrency)
                 self._send_json(200, _build_full_state(body.get("host")))
                 return
 
@@ -595,11 +1076,7 @@ class HubUIHandler(BaseHTTPRequestHandler):
                     self._send_json(400, {"ok": False, "error": "role_id 和路由优先级不能为空"})
                     return
                 if save_scope == "local":
-                    override = hub.load_local_override()
-                    overrides = dict(override.get("role_prefer_overrides") or {})
-                    overrides[role_id] = prefer
-                    override["role_prefer_overrides"] = overrides
-                    hub.save_local_override(override)
+                    _update_override_section_entry("role_prefer_overrides", role_id, prefer)
                 else:
                     routing = hub.load_routing()
                     roles = routing.setdefault("roles", {})
@@ -612,11 +1089,7 @@ class HubUIHandler(BaseHTTPRequestHandler):
                     }
                     hub.save_routing(routing)
                     # 清掉该角色旧的本机覆盖，使公共配置立刻生效
-                    override = hub.load_local_override()
-                    overrides = dict(override.get("role_prefer_overrides") or {})
-                    overrides.pop(role_id, None)
-                    override["role_prefer_overrides"] = overrides
-                    hub.save_local_override(override)
+                    _update_override_section_entry("role_prefer_overrides", role_id, remove=True)
                 self._send_json(200, _build_full_state(body.get("host")))
                 return
 
@@ -665,16 +1138,7 @@ class HubUIHandler(BaseHTTPRequestHandler):
                         {"ok": False, "error": f"非法 level: {level or '(空)'}，仅支持 green/yellow/red"},
                     )
                     return
-                with _OVERRIDE_LOCK:
-                    override = _read_local_override_raw()
-                    levels_map = override.get("quota_levels")
-                    if not isinstance(levels_map, dict):
-                        levels_map = {}
-                    else:
-                        levels_map = dict(levels_map)
-                    levels_map[agent_id] = level
-                    override["quota_levels"] = levels_map
-                    _write_local_override_atomic(override)
+                _update_override_section_entry("quota_levels", agent_id, level)
                 self._send_json(200, _build_quota_state())
                 return
 
@@ -688,16 +1152,7 @@ class HubUIHandler(BaseHTTPRequestHandler):
                 if not agent_id or agent_id not in known_agents:
                     self._send_json(400, {"ok": False, "error": f"未知 agent: {agent_id or '(空)'}"})
                     return
-                with _OVERRIDE_LOCK:
-                    override = _read_local_override_raw()
-                    cooldowns_map = override.get("cooldowns")
-                    if not isinstance(cooldowns_map, dict):
-                        cooldowns_map = {}
-                    else:
-                        cooldowns_map = dict(cooldowns_map)
-                    cooldowns_map[agent_id] = 0
-                    override["cooldowns"] = cooldowns_map
-                    _write_local_override_atomic(override)
+                _update_override_section_entry("cooldowns", agent_id, 0)
                 self._send_json(200, _build_quota_state())
                 return
 
@@ -715,17 +1170,87 @@ class HubUIHandler(BaseHTTPRequestHandler):
                 if raw_threshold < 0:
                     self._send_json(400, {"ok": False, "error": "antigravity_5h_tokens 不能为负数"})
                     return
-                with _OVERRIDE_LOCK:
-                    override = _read_local_override_raw()
-                    thresholds_map = override.get("quota_thresholds")
-                    if not isinstance(thresholds_map, dict):
-                        thresholds_map = {}
-                    else:
-                        thresholds_map = dict(thresholds_map)
-                    thresholds_map["antigravity_5h_tokens"] = raw_threshold
-                    override["quota_thresholds"] = thresholds_map
-                    _write_local_override_atomic(override)
+                _update_override_section_entry("quota_thresholds", "antigravity_5h_tokens", raw_threshold)
                 self._send_json(200, _build_usage_state())
+                return
+
+            worktree_actions = {
+                "/api/worktrees/merge": "merge_worktree",
+                "/api/worktrees/discard": "discard_worktree",
+                "/api/worktrees/prune": "prune_worktrees",
+            }
+            if path in worktree_actions:
+                action_name = worktree_actions[path]
+                args = ()
+                if action_name != "prune_worktrees":
+                    run_id = body.get("run_id") if isinstance(body, dict) else None
+                    if not isinstance(run_id, str) or not run_id.strip():
+                        self._send_json(400, {"ok": False, "error": "run_id 必须为非空字符串"})
+                        return
+                    args = (run_id.strip(),)
+                action = getattr(hub, action_name, None)
+                if not callable(action):
+                    self._send_json(501, {"ok": False, "error": "当前调度内核暂不支持此 Worktree 操作"})
+                    return
+                result = action(*args)
+                status_code = 409 if result.get("error_code") == "MERGE_CONFLICT" else 200
+                self._send_json(status_code, result)
+                return
+
+            if path == "/api/locks/release":
+                if not isinstance(body, dict):
+                    self._send_json(400, {"ok": False, "error": "请求体必须为 JSON 对象"})
+                    return
+                run_id = str(body.get("run_id") or "").strip()
+                if not run_id:
+                    self._send_json(400, {"ok": False, "error": "缺少 run_id"})
+                    return
+                result = _force_release_lock_safe(run_id)
+                status_code = 200 if result.get("ok") else 404
+                if result.get("ok"):
+                    result = {
+                        **result,
+                        "locks": _build_locks_payload(),
+                    }
+                self._send_json(status_code, result)
+                return
+
+            if path == "/api/runs/delete":
+                if not isinstance(body, dict):
+                    self._send_json(400, {"ok": False, "error": "请求体必须为 JSON 对象"})
+                    return
+                run_id = str(body.get("run_id") or "").strip()
+                if not run_id:
+                    self._send_json(400, {"ok": False, "error": "缺少 run_id"})
+                    return
+                result = _delete_run_safe(run_id)
+                status_code = 200 if result.get("ok") else 404
+                if result.get("ok"):
+                    result = {
+                        **result,
+                        "locks": _build_locks_payload(),
+                        "runs": _get_active_runs(limit=30),
+                    }
+                self._send_json(status_code, result)
+                return
+
+            if path == "/api/runs/clear":
+                if not isinstance(body, dict):
+                    self._send_json(400, {"ok": False, "error": "请求体必须为 JSON 对象"})
+                    return
+                mode = str(body.get("mode") or "").strip().lower()
+                if mode not in ("stale", "completed"):
+                    self._send_json(400, {"ok": False, "error": "mode 仅支持 stale 或 completed"})
+                    return
+                result = _prune_runs_safe(mode)
+                status_code = 200 if result.get("ok") else 500
+                if result.get("ok"):
+                    result = {
+                        **result,
+                        "locks": _build_locks_payload(),
+                        "runs": _get_active_runs(limit=30),
+                    }
+                self._send_json(status_code, result)
                 return
 
             self._send_json(404, {"ok": False, "error": f"未知接口: {path}"})

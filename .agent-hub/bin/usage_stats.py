@@ -6,7 +6,7 @@
 功能：
 1. 只读流式扫描 Antigravity brain 目录下的 transcript_full.jsonl / transcript.jsonl，
    按模型汇总近 5H / 24H Token 消耗与 cache_read_tokens。
-2. 通过 hub.load_active_runs(limit=100000) 汇总外部 CLI 近 5H / 24H 派单数与近 24H 累计耗时。
+2. 从活跃泳道和运行日志汇总外部 CLI 近 5H / 24H 派单数与近 24H 累计耗时。
 3. 提供 60 秒内存缓存与 clear_cache()。
 """
 
@@ -17,6 +17,7 @@ import datetime as dt
 import json
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -276,57 +277,69 @@ def _scan_antigravity_transcripts(
     )
 
 
+_RUN_LOG_RE = re.compile(r"^(\d{8}_\d{6})_([^_]+)_([^_]+)_([^.]+)\.log$")
+# DAG 日志在角色前带任务 ID，内置子 Agent 则使用固定日志前缀。
+_DAG_RUN_LOG_RE = re.compile(r"^(\d{8}_\d{6})_.+_([^_]+)_([^_]+)_([^_.]+)\.log$")
+
+
 def _summarize_external_runs(now_ts: float) -> dict[str, dict[str, Any]]:
     cutoff_5h = now_ts - _SECONDS_5H
     cutoff_24h = now_ts - _SECONDS_24H
+    summary: dict[str, dict[str, Any]] = {}
+    seen_logs: set[str] = set()
+
+    def add_run(agent: str, start_ts: float, duration: float) -> None:
+        if not agent or agent == "antigravity" or not cutoff_24h <= start_ts <= now_ts:
+            return
+        bucket = summary.setdefault(agent, {
+            "dispatch_5h": 0,
+            "dispatch_24h": 0,
+            "duration_seconds_24h": 0.0,
+        })
+        bucket["dispatch_24h"] += 1
+        bucket["duration_seconds_24h"] += duration
+        if start_ts >= cutoff_5h:
+            bucket["dispatch_5h"] += 1
 
     try:
         active_data = hub.load_active_runs(limit=100000)
     except Exception:
-        return {}
-
-    if not isinstance(active_data, dict):
-        return {}
-    runs = active_data.get("runs")
-    if not isinstance(runs, list):
-        return {}
-
-    summary: dict[str, dict[str, Any]] = {}
-    try:
-        for item in runs:
-            if not isinstance(item, dict):
+        active_data = {}
+    runs = active_data.get("runs") if isinstance(active_data, dict) else None
+    for item in runs if isinstance(runs, list) else []:
+        if not isinstance(item, dict) or not isinstance(item.get("agent"), str):
+            continue
+        start_ts = _parse_run_started_ts(item)
+        if start_ts is None:
+            continue
+        log_file = item.get("log_file")
+        if isinstance(log_file, str) and log_file:
+            name = Path(log_file).name
+            if name in seen_logs:
                 continue
-            agent_raw = item.get("agent")
-            if not isinstance(agent_raw, str):
-                continue
-            agent = agent_raw.strip()
-            if not agent or agent == "antigravity":
-                continue
+            seen_logs.add(name)
+        add_run(item["agent"].strip(), start_ts, _parse_duration_seconds(item))
 
-            run_ts = _parse_run_started_ts(item)
-            if run_ts is None or run_ts < cutoff_24h or run_ts > now_ts:
+    for path in hub.RUNS_DIR.glob("*.log"):
+        if path.name == "live.log" or path.name in seen_logs:
+            continue
+        match = _DAG_RUN_LOG_RE.fullmatch(path.name) or _RUN_LOG_RE.fullmatch(path.name)
+        if not match:
+            continue
+        timestamp, role, agent, _ = match.groups()
+        if role == "subagent" and agent == "antigravity":
+            agent = "antigravity_subagent"
+        try:
+            start_ts = dt.datetime.strptime(timestamp, "%Y%m%d_%H%M%S").timestamp()
+            if not cutoff_24h <= start_ts <= now_ts or not path.is_file():
                 continue
-
-            dur = _parse_duration_seconds(item)
-            bucket = summary.get(agent)
-            if bucket is None:
-                bucket = {
-                    "dispatch_5h": 0,
-                    "dispatch_24h": 0,
-                    "duration_seconds_24h": 0.0,
-                }
-                summary[agent] = bucket
-
-            bucket["dispatch_24h"] += 1
-            bucket["duration_seconds_24h"] += dur
-            if run_ts >= cutoff_5h:
-                bucket["dispatch_5h"] += 1
-    except Exception:
-        return {}
+            duration = max(0.0, min(3600.0, path.stat().st_mtime - start_ts))
+        except (ValueError, OverflowError, OSError):
+            continue
+        add_run(agent, start_ts, duration)
 
     for bucket in summary.values():
         bucket["duration_seconds_24h"] = round(float(bucket["duration_seconds_24h"]), 3)
-
     return summary
 
 

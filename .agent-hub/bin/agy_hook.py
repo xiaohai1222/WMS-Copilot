@@ -4,11 +4,15 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
+import inspect
 import json
 import math
 import os
+import re
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +25,11 @@ import hub  # noqa: E402
 CACHE_TTL_SECONDS = 60.0
 CACHE_FILE = hub.REPO_ROOT / ".agent-hub" / "runs" / ".hook_plan_cache.json"
 AUDIT_LOG_FILE = hub.REPO_ROOT / ".agent-hub" / "runs" / ".hook_audit.log"
+SUBAGENT_STATE_FILE = hub.REPO_ROOT / ".agent-hub" / "runs" / ".subagent_state.json"
+SUBAGENT_PENDING_TTL_SECONDS = 120.0
+_PROMPT_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])((?:\.agent-hub|\.agents|apps|docs|infra|evals|data)[/\\][^\s\"'`<>()\[\]{}，。；：、,!?;]+)"
+)
 WRITE_TOOL_NAMES = {
     "edit_file",
     "write_file",
@@ -32,9 +41,13 @@ WRITE_TOOL_NAMES = {
 LOCAL_OVERRIDE_FILE = hub.REPO_ROOT / ".agent-hub" / "local.override.json"
 DEFAULT_QUOTA_TOOLS = ("antigravity", "cursor", "codex", "claude")
 VALID_QUOTA_LEVELS = {"green", "yellow", "red"}
+CONTEXT_WARN_TIERS = (150_000, 220_000, 300_000)
+CONTEXT_WARN_TOKENS = CONTEXT_WARN_TIERS[0]
+CTX_WARN_STATE_FILE = hub.REPO_ROOT / ".agent-hub" / "runs" / ".hook_ctx_warn_state.json"
 MODEL_TIER_RULE = (
-    "子 Agent 复杂度→模型分档铁律: "
-    "low→Model=flash_lite/flash；medium→flash（或按角色路由）；high→inherit/pro。"
+    "子 Agent 模型建议："
+    "读文件/文档/小脚本可用 flash_lite，常规开发可用 flash，"
+    "核心架构/深排障/审计可用 inherit 或 pro。"
 )
 CONFIG_FILES = (
     hub.REPO_ROOT / ".agent-hub" / "registry.json",
@@ -110,6 +123,53 @@ def _read_local_override() -> dict[str, Any]:
         return {}
 
 
+def _parse_cooldown_until(raw_val: Any) -> float:
+    """Parse cooldown timestamp via hub.parse_cooldown_until with local finite/ISO-8601 fallback."""
+    if raw_val is None or isinstance(raw_val, bool):
+        return 0.0
+
+    parser = getattr(hub, "parse_cooldown_until", None)
+    if callable(parser):
+        try:
+            parsed = parser(raw_val)
+        except Exception:
+            return 0.0
+        if isinstance(parsed, bool):
+            return 0.0
+        try:
+            val = float(parsed)
+        except (TypeError, ValueError):
+            return 0.0
+        return val if math.isfinite(val) and val > 0 else 0.0
+
+    if isinstance(raw_val, (int, float)):
+        val = float(raw_val)
+        return val if math.isfinite(val) and val > 0 else 0.0
+
+    if not isinstance(raw_val, str):
+        return 0.0
+
+    text = raw_val.strip()
+    if not text:
+        return 0.0
+
+    try:
+        val = float(text)
+        return val if math.isfinite(val) and val > 0 else 0.0
+    except ValueError:
+        pass
+
+    try:
+        iso_text = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
+        parsed_dt = dt.datetime.fromisoformat(iso_text)
+        if parsed_dt.tzinfo is None:
+            parsed_dt = parsed_dt.replace(tzinfo=dt.datetime.now().astimezone().tzinfo)
+        ts = parsed_dt.timestamp()
+        return ts if math.isfinite(ts) and ts > 0 else 0.0
+    except (ValueError, OverflowError, OSError):
+        return 0.0
+
+
 def _format_quota_summary(now: float | None = None) -> str:
     """Format compact quota level and cooldown summary from local.override.json."""
     current_ts = time.time() if now is None else float(now)
@@ -130,37 +190,166 @@ def _format_quota_summary(now: float | None = None) -> str:
     parts: list[str] = []
     for tool in tools:
         raw_level = levels.get(tool)
-        level = (
+        manual = (
             raw_level.strip().lower()
             if isinstance(raw_level, str) and raw_level.strip().lower() in VALID_QUOTA_LEVELS
             else "green"
         )
-        cd_val = cooldowns.get(tool)
+        try:
+            eff_raw = hub.get_quota_level(tool, override)
+            effective = (
+                eff_raw.strip().lower()
+                if isinstance(eff_raw, str) and eff_raw.strip().lower() in VALID_QUOTA_LEVELS
+                else manual
+            )
+        except Exception:
+            effective = manual
+
+        cd_epoch = _parse_cooldown_until(cooldowns.get(tool))
         cd_suffix = ""
-        if not isinstance(cd_val, bool):
-            try:
-                cd_epoch = float(cd_val)
-            except (TypeError, ValueError):
-                cd_epoch = 0.0
-            if math.isfinite(cd_epoch) and cd_epoch > current_ts:
-                rem = max(1, int(cd_epoch - current_ts))
-                rem_text = f"{(rem + 59) // 60}m" if rem >= 60 else f"{rem}s"
-                cd_suffix = f"(冷却中,剩{rem_text})"
-        parts.append(f"{tool}={level}{cd_suffix}")
+        if math.isfinite(cd_epoch) and cd_epoch > current_ts:
+            rem = max(1, int(cd_epoch - current_ts))
+            rem_text = f"{(rem + 59) // 60}m" if rem >= 60 else f"{rem}s"
+            cd_suffix = f"(冷却中,剩{rem_text})"
+
+        if manual == "green" and effective == "yellow":
+            parts.append(f"{tool}=yellow(自动降档){cd_suffix}")
+        else:
+            parts.append(f"{tool}={effective}{cd_suffix}")
 
     return f"各工具当前水位: {', '.join(parts)}"
 
 
+def _get_conversation_context_usage(conv_id: str, brain_dir: Path | None = None) -> tuple[int, int]:
+    """Return (total_ctx_tokens, new_input_tokens) from conversation transcript.
+    total_ctx_tokens = input_tokens + cache_read_tokens, new_input_tokens = input_tokens.
+    """
+    if not conv_id or not isinstance(conv_id, str):
+        return (0, 0)
+    conv_id_clean = conv_id.strip()
+    if not conv_id_clean:
+        return (0, 0)
+
+    try:
+        if brain_dir is not None:
+            base_brain = Path(brain_dir)
+        else:
+            env_brain = str(os.environ.get("AGY_BRAIN_DIR") or "").strip()
+            base_brain = (
+                Path(env_brain)
+                if env_brain
+                else (Path.home() / ".gemini" / "antigravity" / "brain")
+            )
+
+        logs_dir = base_brain / conv_id_clean / ".system_generated" / "logs"
+        transcript_path = logs_dir / "transcript_full.jsonl"
+        if not transcript_path.exists():
+            transcript_path = logs_dir / "transcript.jsonl"
+        if not transcript_path.exists():
+            return (0, 0)
+
+        with transcript_path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            file_size = fh.tell()
+            if file_size <= 0:
+                return (0, 0)
+            start = max(0, file_size - 65536)
+            fh.seek(start)
+            if start > 0:
+                fh.readline()
+            tail_bytes = fh.read()
+
+        for raw_line in reversed(tail_bytes.decode("utf-8", errors="replace").splitlines()):
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(rec, dict):
+                continue
+
+            usage = rec.get("usage") or {}
+            if not isinstance(usage, dict):
+                msg = rec.get("message") or {}
+                if isinstance(msg, dict):
+                    usage = msg.get("usage") or {}
+
+            inp = int(
+                usage.get("input_tokens")
+                or usage.get("prompt_tokens")
+                or rec.get("input_tokens")
+                or rec.get("prompt_tokens")
+                or 0
+            )
+            cache = int(
+                usage.get("cache_read_tokens")
+                or rec.get("cache_read_tokens")
+                or 0
+            )
+            if inp > 0 or cache > 0:
+                return (inp + cache, inp)
+        return (0, 0)
+    except Exception:
+        return (0, 0)
+
+
+def _get_conversation_context_tokens(conv_id: str, brain_dir: Path | None = None) -> int:
+    """Compatibility wrapper returning total_ctx_tokens."""
+    total_ctx, _ = _get_conversation_context_usage(conv_id, brain_dir)
+    return total_ctx
+
+
+def _load_ctx_warn_state() -> dict[str, int]:
+    """Read per-conversation warned context tier map safely without failing the hook."""
+    try:
+        if not CTX_WARN_STATE_FILE.exists():
+            return {}
+        data = json.loads(CTX_WARN_STATE_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {}
+        return {
+            str(k): int(v)
+            for k, v in data.items()
+            if isinstance(k, str)
+            and k
+            and isinstance(v, int)
+            and not isinstance(v, bool)
+            and v >= 0
+        }
+    except Exception:
+        return {}
+
+
+def _save_ctx_warn_state(state: dict[str, int]) -> None:
+    """Persist per-conversation warned context tier map atomically."""
+    try:
+        CTX_WARN_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        hub._save_json_atomic(CTX_WARN_STATE_FILE, state)
+    except Exception:
+        pass
+
+
+def _format_external_first(enabled: bool) -> str:
+    return f"省主控模式: external_first={'ON' if enabled else 'OFF'}"
+
+
 def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
     """Handle SessionStart: refresh routing plan and inject orchestration context."""
+    if _is_subagent(payload):
+        _bind_subagent_on_session_start(payload)
+
     plan = get_cached_plan(host="antigravity", force_refresh=True)
     machine = plan.get("machine_label", "unknown")
     online_cli = plan.get("online_cli_workers") or []
     cli_text = ", ".join(online_cli) if online_cli else "无（全部由总控子Agent兜底）"
+    external_first = bool(_read_local_override().get("external_first", True))
 
     lines = [
         f"[.agent-hub 自动调度已激活 | 机器: {machine} | 主体: antigravity]",
         f"在线外部 CLI Workers: {cli_text}",
+        _format_external_first(external_first),
         "本机角色分工与目录锁:",
     ]
     for role_id, info in (plan.get("assignments") or {}).items():
@@ -169,13 +358,16 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
         mode = info.get("execution_mode")
         if mode == "dispatch_cli":
             how = f"必须通过 `hub.py dispatch --role {role_id}` 或 `hub.py run-plan` 派单给 `{assigned}`（主会话严禁直写）"
+        elif mode == "unavailable":
+            how = "当前无可用执行者，请检查职责、水位和启用状态"
         else:
             how = f"由 `{assigned}` 并发拉起 `invoke_subagent` 执行（主会话严禁串行单干）"
         lines.append(f"- [{role_id}] ({scope}) -> {how}")
 
-    lines.append(
-        "执行铁律: 涉及多模块（如前后端/评测）任务时，必须在同一回合内并发派发外部 CLI 与内置子 Agent。"
-    )
+    if external_first and online_cli:
+        lines.append("多模块任务同回合并发派发，外部 CLI 高权重优先，总控子 Agent 按小权重协同分担。")
+    else:
+        lines.append("多模块任务同回合并发派发给可用 CLI 或内置子 Agent。")
     lines.append(
         "产品与视觉铁律: 前端 UI 与业务回复严守「去 AI 味」红线（克制企业级 B 端质感，禁用紫蓝渐变/Emoji 堆砌/AI 套话），派单给 Cursor 时必须附带此约束。"
     )
@@ -237,10 +429,222 @@ def _is_subagent(payload: dict[str, Any]) -> bool:
     return False
 
 
+def _load_subagent_state() -> dict[str, Any]:
+    """Read subagent pending/bindings state safely without ever failing the hook."""
+    default: dict[str, Any] = {"pending": [], "bindings": {}}
+    try:
+        if not SUBAGENT_STATE_FILE.exists():
+            return default
+        data = json.loads(SUBAGENT_STATE_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return default
+        pending = data.get("pending")
+        bindings = data.get("bindings")
+        return {
+            "pending": [p for p in pending if isinstance(p, dict)] if isinstance(pending, list) else [],
+            "bindings": {
+                str(k): str(v)
+                for k, v in bindings.items()
+                if isinstance(k, str) and k and isinstance(v, str) and v
+            }
+            if isinstance(bindings, dict)
+            else {},
+        }
+    except Exception:
+        return default
+
+
+def _save_subagent_state(state: dict[str, Any]) -> None:
+    """Persist subagent state atomically and silently ignore any I/O errors."""
+    try:
+        SUBAGENT_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        hub._save_json_atomic(SUBAGENT_STATE_FILE, state)
+    except Exception:
+        pass
+
+
+def _call_hub_recorder(func_name: str, *args: Any, **kwargs: Any) -> Any:
+    """Safely invoke optional subagent tracking helpers on hub without failing hooks."""
+    try:
+        fn = getattr(hub, func_name, None)
+        if not callable(fn):
+            return None
+        if kwargs:
+            try:
+                sig = inspect.signature(fn)
+                has_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+                if not has_var_kw:
+                    kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
+            except (TypeError, ValueError):
+                pass
+        return fn(*args, **kwargs)
+    except Exception:
+        return None
+
+
+def _extract_owned_files_from_prompt(prompt: str, limit: int = 8) -> list[str]:
+    """Extract deduplicated repo-relative paths from a subagent prompt."""
+    if not prompt or not isinstance(prompt, str):
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for raw in _PROMPT_PATH_RE.findall(prompt):
+        cleaned = raw.replace("\\", "/").rstrip(".,:;")
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        found.append(cleaned)
+        if len(found) >= limit:
+            break
+    return found
+
+
+def _bind_subagent_on_session_start(payload: dict[str, Any]) -> None:
+    """Bind earliest unexpired pending subagent run to conversationId, or create fallback record."""
+    conv_id = str(payload.get("conversationId") or "").strip()
+    if not conv_id:
+        return
+
+    state = _load_subagent_state()
+    bindings: dict[str, str] = state["bindings"]
+    if bindings.get(conv_id):
+        return
+
+    now = time.time()
+    fresh_pending: list[dict[str, Any]] = []
+    for item in state["pending"]:
+        run_id = str(item.get("run_id") or "").strip()
+        try:
+            started_ts = float(item.get("started_ts") or 0.0)
+        except (TypeError, ValueError):
+            started_ts = 0.0
+        if run_id and started_ts > 0 and (now - started_ts) <= SUBAGENT_PENDING_TTL_SECONDS:
+            fresh_pending.append({**item, "run_id": run_id, "started_ts": started_ts})
+
+    fresh_pending.sort(key=lambda item: float(item["started_ts"]))
+    if fresh_pending:
+        matched = fresh_pending.pop(0)
+        bindings[conv_id] = matched["run_id"]
+        _save_subagent_state({"pending": fresh_pending, "bindings": bindings})
+        return
+
+    fallback_run_id = f"subagent:{conv_id}"
+    model_name = str(payload.get("modelName") or payload.get("model") or "inherit").strip() or "inherit"
+    bindings[conv_id] = fallback_run_id
+    _save_subagent_state({"pending": [], "bindings": bindings})
+    _call_hub_recorder(
+        "record_subagent_start",
+        run_id=fallback_run_id,
+        role="subagent",
+        model=model_name,
+        owned_files=[],
+    )
+
+
+def _lookup_subagent_run_id(conv_id: str) -> str:
+    """Look up bound subagent run_id for a conversationId."""
+    if not conv_id:
+        return ""
+    state = _load_subagent_state()
+    return str(state["bindings"].get(conv_id) or "").strip()
+
+
+def _record_invoke_subagent(payload: dict[str, Any], tool_call: dict[str, Any]) -> None:
+    """Record subagent spawn from PreToolUse(invoke_subagent) and queue pending binding."""
+    args = tool_call.get("args") or {}
+    if not isinstance(args, dict):
+        args = {}
+    role = str(args.get("Role") or args.get("role") or "subagent").strip() or "subagent"
+    model = str(args.get("Model") or args.get("model") or "inherit").strip() or "inherit"
+    prompt = str(args.get("Prompt") or args.get("prompt") or "")
+    owned_files = _extract_owned_files_from_prompt(prompt, limit=8)
+
+    tool_call_id = str(
+        tool_call.get("id")
+        or tool_call.get("toolCallId")
+        or payload.get("toolCallId")
+        or ""
+    ).strip()
+    run_id = f"subagent:{tool_call_id or uuid.uuid4().hex[:12]}"
+    started_ts = time.time()
+
+    _call_hub_recorder(
+        "record_subagent_start",
+        run_id=run_id,
+        role=role,
+        model=model,
+        owned_files=owned_files,
+    )
+
+    state = _load_subagent_state()
+    fresh_pending = [
+        item
+        for item in state["pending"]
+        if (started_ts - float(item.get("started_ts") or 0.0)) <= SUBAGENT_PENDING_TTL_SECONDS
+    ]
+    fresh_pending.append(
+        {
+            "run_id": run_id,
+            "role": role,
+            "model": model,
+            "started_ts": started_ts,
+        }
+    )
+    _save_subagent_state({"pending": fresh_pending, "bindings": state["bindings"]})
+    _append_audit(
+        "PreToolUse",
+        {
+            "tool": "invoke_subagent",
+            "run_id": run_id,
+            "role": role,
+            "model": model,
+            "decision": "allow",
+        },
+    )
+
+
 def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     """Handle PreToolUse: enforce dynamic role scope locks and commander-only supervision."""
     tool_call = payload.get("toolCall") or {}
     tool_name = str(tool_call.get("name") or "").strip().lower()
+    if tool_name == "invoke_subagent":
+        args = tool_call.get("args") or {}
+        if not isinstance(args, dict):
+            args = {}
+        role = str(args.get("Role") or args.get("role") or "subagent").strip() or "subagent"
+        type_name = str(args.get("TypeName") or args.get("typeName") or "").strip().lower()
+        if type_name in ("research", "browser"):
+            _record_invoke_subagent(payload, tool_call)
+            return {"decision": "allow"}
+
+        override = _read_local_override()
+        try:
+            raw_agy_level = hub.get_quota_level("antigravity", override)
+            agy_level = (
+                raw_agy_level.strip().lower()
+                if isinstance(raw_agy_level, str)
+                and raw_agy_level.strip().lower() in VALID_QUOTA_LEVELS
+                else "green"
+            )
+        except Exception:
+            agy_level = "green"
+
+        disabled = "antigravity" in (override.get("disabled_agents") or [])
+        if agy_level == "red" or disabled:
+            state = "已禁用" if disabled else "水位为 red"
+            _append_audit("PreToolUse", {
+                "tool": tool_name, "role": role, "quota_level": agy_level,
+                "disabled": disabled, "decision": "deny",
+            })
+            return {
+                "decision": "deny",
+                "reason": f"[.agent-hub 子 Agent 门禁] 当前 antigravity {state}，请将编码任务派给可用外部 CLI。",
+            }
+
+        _record_invoke_subagent(payload, tool_call)
+        return {"decision": "allow"}
     if tool_name and tool_name not in WRITE_TOOL_NAMES:
         return {"decision": "allow"}
 
@@ -260,6 +664,26 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     rel_path = _to_repo_relative_posix(str(raw_path))
     if not rel_path or rel_path == ".":
         return {"decision": "allow"}
+
+    if tool_name in WRITE_TOOL_NAMES:
+        now = time.time()
+        with hub._active_runs_file_lock():
+            runs = hub._read_active_runs_raw()["runs"]
+        for run in runs:
+            if (
+                run.get("status") == "running"
+                and run.get("agent") and run["agent"] != "antigravity"
+                and hub._lease_is_live(run, now)
+                and hub._files_overlap([rel_path], hub._run_lock_scope(run))
+            ):
+                run_id = run["run_id"]
+                _append_audit("PreToolUse", {
+                    "tool": tool_name, "path": rel_path, "run_id": run_id, "decision": "deny",
+                })
+                return {
+                    "decision": "deny",
+                    "reason": f"[.agent-hub 文件租约] `{rel_path}` 被任务 {run_id} 占用，请查看 8200 看板。",
+                }
 
     is_subagent = _is_subagent(payload)
     plan = get_cached_plan(host="antigravity", force_refresh=False)
@@ -316,6 +740,12 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                 ),
             }
 
+    if is_subagent:
+        conv_id = str(payload.get("conversationId") or "").strip()
+        run_id = _lookup_subagent_run_id(conv_id)
+        if run_id:
+            _call_hub_recorder("record_subagent_file", run_id, rel_path)
+
     _append_audit(
         "PreToolUse",
         {
@@ -329,7 +759,7 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
-    """Handle PreInvocation: inject short anti-drift heartbeat on long conversations."""
+    """Handle PreInvocation: inject short anti-drift heartbeat and context bloat warning."""
     try:
         invocation_num = int(payload.get("invocationNum") or 0)
     except (TypeError, ValueError):
@@ -342,16 +772,52 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     should_nudge = (invocation_num == 1 and initial_steps >= 12) or (
         invocation_num > 0 and invocation_num % 12 == 0
     )
-    if not should_nudge:
+    is_sub = _is_subagent(payload)
+    conv_id = str(payload.get("conversationId") or "").strip()
+    should_warn_ctx = False
+    ctx_tokens = 0
+    new_input = 0
+    current_tier = 0
+    if not is_sub and conv_id:
+        ctx_tokens, new_input = _get_conversation_context_usage(conv_id)
+        current_tier = max((t for t in CONTEXT_WARN_TIERS if ctx_tokens >= t), default=0)
+        warn_state = _load_ctx_warn_state()
+        last_tier = warn_state.get(conv_id, 0)
+        if current_tier == 0:
+            if last_tier > 0:
+                warn_state.pop(conv_id, None)
+                _save_ctx_warn_state(warn_state)
+            should_warn_ctx = False
+        elif current_tier > last_tier:
+            should_warn_ctx = True
+            warn_state[conv_id] = current_tier
+            _save_ctx_warn_state(warn_state)
+        else:
+            should_warn_ctx = False
+
+    if not should_nudge and not should_warn_ctx:
         return {}
 
-    plan = get_cached_plan(host="antigravity", force_refresh=False)
-    summary = _format_assignment_summary(plan)
-    lines = [
-        f"[.agent-hub 防漂移心跳] 严守纯指挥官模式：多模块任务必须同回合并发派发子 Agent 与外部 CLI（{summary}），严禁串行单干。",
-        MODEL_TIER_RULE,
-        _format_quota_summary(),
-    ]
+    lines: list[str] = []
+    external_first = bool(_read_local_override().get("external_first", True))
+    if should_nudge:
+        plan = get_cached_plan(host="antigravity", force_refresh=False)
+        summary = _format_assignment_summary(plan)
+        dispatch_rule = "多模块任务同回合并发派发"
+        if external_first and plan.get("online_cli_workers"):
+            dispatch_rule += "，外部 CLI 高权重优先，总控子 Agent 按小权重协同分担"
+        lines.extend(
+            [
+                f"[.agent-hub 防漂移心跳] 严守纯指挥官模式：{dispatch_rule}（{summary}），严禁串行单干。",
+                MODEL_TIER_RULE,
+                _format_quota_summary(),
+            ]
+        )
+    lines.append(_format_external_first(external_first))
+    if should_warn_ctx:
+        lines.append(
+            f"[.agent-hub 上下文膨胀预警] 当前会话总上下文已达 {ctx_tokens // 1000}K（本轮新增输入 {new_input // 1000}K，触发 {current_tier // 1000}K 档位），请在回复末尾提醒用户执行 /compact 压缩上下文，或回复「交接」写入 .agent-hub/HANDOFF.md 后开新会话。"
+        )
     return {
         "injectSteps": [
             {
@@ -363,6 +829,33 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
+    """Handle Stop: finalize subagent run status and clear conversationId binding."""
+    if not _is_subagent(payload):
+        return {}
+
+    conv_id = str(payload.get("conversationId") or "").strip()
+    if not conv_id:
+        return {}
+
+    state = _load_subagent_state()
+    bindings: dict[str, str] = state["bindings"]
+    run_id = str(bindings.pop(conv_id, "") or "").strip()
+    if not run_id:
+        return {}
+
+    _save_subagent_state({"pending": state["pending"], "bindings": bindings})
+
+    err = payload.get("error")
+    term_reason = str(payload.get("terminationReason") or "").strip().upper()
+    status = "failed" if (bool(err) or term_reason == "ERROR") else "done"
+    stop_kwargs: dict[str, Any] = {"run_id": run_id, "status": status}
+    if err:
+        stop_kwargs["error"] = str(err)
+    _call_hub_recorder("record_subagent_stop", **stop_kwargs)
+    return {}
+
+
 def dispatch_event(event_name: str, payload: dict[str, Any]) -> dict[str, Any]:
     """Route hook event to handler."""
     if event_name == "SessionStart":
@@ -371,6 +864,8 @@ def dispatch_event(event_name: str, payload: dict[str, Any]) -> dict[str, Any]:
         return handle_pre_tool_use(payload)
     if event_name == "PreInvocation":
         return handle_pre_invocation(payload)
+    if event_name == "Stop":
+        return handle_stop(payload)
     return {}
 
 

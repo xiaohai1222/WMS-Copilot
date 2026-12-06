@@ -84,6 +84,7 @@ async function* streamReal(
           message: request.message,
           thread_id: request.threadId,
           ...(request.workspaceId != null ? { workspace_id: request.workspaceId } : {}),
+          ...(request.bypassL1 ? { bypass_l1: true } : {}),
         }
       : {
           thread_id: request.threadId,

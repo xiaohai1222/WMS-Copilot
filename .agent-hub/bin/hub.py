@@ -16,10 +16,14 @@
 from __future__ import annotations
 
 import argparse
+import codecs
+import collections
 import concurrent.futures
+import contextlib
 import datetime as dt
 import fnmatch
 import json
+import math
 import os
 import re
 import shutil
@@ -29,7 +33,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 try:
     import usage_stats  # type: ignore
@@ -49,6 +53,13 @@ RUNS_DIR = HUB_DIR / "runs"
 LIVE_LOG_PATH = RUNS_DIR / "live.log"
 ACTIVE_RUN_PATH = RUNS_DIR / "active_run.json"
 ACTIVE_RUNS_PATH = RUNS_DIR / "active_runs.json"
+WORKTREES_DIR = HUB_DIR / "worktrees"
+
+_WORKTREE_JUNCTION_RELS = (
+    "apps/web/node_modules",
+    "apps/agent/.venv",
+    "apps/mcp-server/.venv",
+)
 
 _STATE_LOCK = threading.RLock()
 _USAGE_CACHE_LOCK = threading.Lock()
@@ -111,16 +122,114 @@ def _append_live_log(text: str) -> None:
             fp.flush()
 
 
-def load_active_runs(limit: int = 30) -> dict[str, Any]:
+@contextlib.contextmanager
+def _cross_process_file_lock(target_path: Path):
+    """在 _STATE_LOCK 外加跨进程文件锁保护目标文件的读-改-写。"""
+    lock_path = target_path.with_name(target_path.name + ".lock")
     with _STATE_LOCK:
-        if not ACTIVE_RUNS_PATH.exists():
-            return {"updated_at": "", "plan_id": None, "runs": []}
-        try:
-            raw = json.loads(ACTIVE_RUNS_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            return {"updated_at": "", "plan_id": None, "runs": []}
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a+b") as fp:
+            if os.name == "nt":
+                import msvcrt
 
-    runs = list(raw.get("runs") or []) if isinstance(raw, dict) else []
+                fp.seek(0, os.SEEK_END)
+                if fp.tell() == 0:
+                    fp.write(b"\0")
+                    fp.flush()
+                fp.seek(0)
+                msvcrt.locking(fp.fileno(), msvcrt.LK_LOCK, 1)
+                try:
+                    yield
+                finally:
+                    fp.seek(0)
+                    msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def _active_runs_file_lock():
+    """在 _STATE_LOCK 外加跨进程文件锁保护 active_runs.json 读写。"""
+    with _cross_process_file_lock(ACTIVE_RUNS_PATH):
+        yield
+
+
+def _read_active_runs_raw() -> dict[str, Any]:
+    """读取 active_runs.json 原始内容，缺失或损坏时返回默认空结构（调用方须已持有锁）。"""
+    default: dict[str, Any] = {"updated_at": "", "plan_id": None, "runs": []}
+    if not ACTIVE_RUNS_PATH.exists():
+        return default
+    try:
+        loaded = json.loads(ACTIVE_RUNS_PATH.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            return {
+                "updated_at": str(loaded.get("updated_at") or ""),
+                "plan_id": loaded.get("plan_id"),
+                "runs": [r for r in (loaded.get("runs") or []) if isinstance(r, dict)],
+            }
+    except Exception:
+        pass
+    return default
+
+
+def _write_active_runs_state(
+    runs: list[dict[str, Any]],
+    plan_id: str | None = None,
+    max_history: int = 200,
+) -> dict[str, Any]:
+    """按启动时间倒序排列、截断并原子写回 active_runs.json（调用方须已持有锁）。"""
+    now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    sorted_runs = sorted(
+        runs,
+        key=lambda item: (
+            float(item.get("started_ts") or 0.0),
+            str(item.get("started_at") or ""),
+        ),
+        reverse=True,
+    )
+    # Active leases must survive history pruning, including older lock holders.
+    live_statuses = {"running", "waiting_lock"}
+    history_slots = max(0, max_history - sum(run.get("status") in live_statuses for run in sorted_runs))
+    runs_to_keep = []
+    for run in sorted_runs:
+        if run.get("status") in live_statuses:
+            runs_to_keep.append(run)
+        elif history_slots:
+            runs_to_keep.append(run)
+            history_slots -= 1
+    new_state = {
+        "updated_at": now_str,
+        "plan_id": plan_id,
+        "runs": runs_to_keep,
+    }
+    _save_json_atomic(ACTIVE_RUNS_PATH, new_state)
+    return new_state
+
+
+def _append_subagent_log(log_file: str, text: str) -> None:
+    """线程安全地向指定 runs/*.log 追加记录。"""
+    clean_name = str(log_file or "").strip()
+    if not clean_name:
+        return
+    log_path = RUNS_DIR / clean_name
+    with _STATE_LOCK:
+        RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as fp:
+            fp.write(text)
+            fp.flush()
+
+
+def load_active_runs(limit: int = 30) -> dict[str, Any]:
+    with _active_runs_file_lock():
+        raw = _read_active_runs_raw()
+
+    runs = list(raw["runs"])
     runs.sort(
         key=lambda item: (
             float(item.get("started_ts") or 0.0),
@@ -130,10 +239,46 @@ def load_active_runs(limit: int = 30) -> dict[str, Any]:
     )
     eff_limit = max(0, int(limit))
     return {
-        "updated_at": str(raw.get("updated_at") or "") if isinstance(raw, dict) else "",
-        "plan_id": raw.get("plan_id") if isinstance(raw, dict) else None,
+        "updated_at": raw["updated_at"],
+        "plan_id": raw["plan_id"],
         "runs": runs[:eff_limit],
     }
+
+
+def _remove_inactive_runs(predicate: Callable[[dict[str, Any]], bool]) -> list[str]:
+    with _active_runs_file_lock():
+        state = _read_active_runs_raw()
+        kept = []
+        removed = []
+        for run in state["runs"]:
+            if run.get("status") not in {"running", "waiting_lock"} and predicate(run):
+                removed.append(run.get("run_id", ""))
+            else:
+                kept.append(run)
+        if removed:
+            _write_active_runs_state(kept, plan_id=state["plan_id"], max_history=len(kept))
+        return removed
+
+
+def delete_run(run_id: str) -> dict:
+    removed = _remove_inactive_runs(lambda run: bool(run_id) and run.get("run_id") == run_id)
+    return {"ok": bool(removed), "run_id": run_id, "deleted": bool(removed)}
+
+
+def prune_runs(mode: str = "stale") -> dict:
+    if mode not in {"stale", "completed"}:
+        return {"ok": False, "error": f"未知的清理模式: {mode}"}
+    prefixes = ("test_lock_ui_release_", "http_lock_release_probe_")
+    if mode == "completed":
+        # 清理一切非活跃状态（running / waiting_lock 由 _remove_inactive_runs 保护）
+        removed = _remove_inactive_runs(lambda _run: True)
+    else:
+        statuses = {"abandoned", "lock_timeout"}
+        removed = _remove_inactive_runs(
+            lambda run: run.get("status") in statuses
+            or str(run.get("run_id") or "").startswith(prefixes)
+        )
+    return {"ok": True, "mode": mode, "deleted": len(removed), "deleted_run_ids": removed}
 
 
 def _upsert_active_run(
@@ -141,23 +286,14 @@ def _upsert_active_run(
     plan_id: str | None = None,
     max_history: int = 200,
 ) -> dict[str, Any]:
-    now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     run_id = str(run_entry.get("run_id") or "").strip()
     if not run_id:
         run_id = f"run_{uuid.uuid4().hex[:12]}"
         run_entry = dict(run_entry, run_id=run_id)
 
-    with _STATE_LOCK:
-        current = {"updated_at": "", "plan_id": None, "runs": []}
-        if ACTIVE_RUNS_PATH.exists():
-            try:
-                loaded = json.loads(ACTIVE_RUNS_PATH.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    current = loaded
-            except Exception:
-                pass
-
-        runs: list[dict[str, Any]] = [r for r in (current.get("runs") or []) if isinstance(r, dict)]
+    with _active_runs_file_lock():
+        current = _read_active_runs_raw()
+        runs = list(current["runs"])
         updated = False
         for idx, existing in enumerate(runs):
             if existing.get("run_id") == run_id:
@@ -169,20 +305,177 @@ def _upsert_active_run(
         if not updated:
             runs.append(dict(run_entry))
 
-        runs.sort(
-            key=lambda item: (
-                float(item.get("started_ts") or 0.0),
-                str(item.get("started_at") or ""),
-            ),
-            reverse=True,
+        eff_plan_id = plan_id if plan_id is not None else current.get("plan_id")
+        return _write_active_runs_state(runs, plan_id=eff_plan_id, max_history=max_history)
+
+
+def record_subagent_start(
+    run_id: str,
+    role: str,
+    model: str = "inherit",
+    owned_files: list[str] | None = None,
+    prompt_preview: str = "",
+    started_ts: float | None = None,
+) -> dict[str, Any]:
+    """记录 Antigravity 内置子 Agent 启动实况，生成独立日志并写入 active_runs.json。"""
+    clean_run_id = str(run_id or "").strip() or f"subagent_{uuid.uuid4().hex[:12]}"
+    clean_role = str(role or "").strip() or "subagent"
+    clean_model = str(model or "").strip() or "inherit"
+    dedup_files: list[str] = []
+    for raw_f in owned_files or []:
+        f_str = str(raw_f or "").strip()
+        if f_str and f_str not in dedup_files:
+            dedup_files.append(f_str)
+
+    start_ts = float(started_ts) if started_ts is not None else time.time()
+    start_dt = dt.datetime.fromtimestamp(start_ts)
+    ts_prefix = start_dt.strftime("%Y%m%d_%H%M%S")
+    started_at = start_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    uniq6 = uuid.uuid4().hex[:6]
+    log_path = RUNS_DIR / f"{ts_prefix}_subagent_antigravity_{uniq6}.log"
+
+    files_text = ", ".join(dedup_files) if dedup_files else "-"
+    preview_text = str(prompt_preview or "").strip().replace("\r\n", "\n")
+    if len(preview_text) > 500:
+        preview_text = preview_text[:500] + "...<truncated>"
+
+    header = (
+        f"\n==================== [{started_at}] 启动 Antigravity 子 Agent ====================\n"
+        f"run_id: {clean_run_id} | 角色: {clean_role} | 模型档位: {clean_model} | 日志: {log_path.name}\n"
+        f"负责文件: {files_text}\n"
+        f"任务摘要: {preview_text or '-'}\n"
+        f"================================================================\n"
+    )
+    with _STATE_LOCK:
+        log_path.write_text(header, encoding="utf-8")
+
+    _append_live_log(
+        f"[{started_at}] [subagent:start] run_id={clean_run_id} role={clean_role} "
+        f"model={clean_model} files={files_text} log={log_path.name}\n"
+    )
+
+    entry: dict[str, Any] = {
+        "run_id": clean_run_id,
+        "task_id": clean_role,
+        "title": clean_role,
+        "agent": "antigravity_subagent",
+        "model": clean_model,
+        "capability": "subagent",
+        "execution_mode": "invoke_subagent",
+        "status": "running",
+        "owned_files": dedup_files,
+        "started_at": started_at,
+        "started_ts": start_ts,
+        "duration_seconds": None,
+        "log_file": log_path.name,
+    }
+    _upsert_active_run(entry)
+    return dict(entry)
+
+
+def record_subagent_file(run_id: str, rel_path: str) -> None:
+    """向 active_runs.json 中对应 run_id 的 owned_files 去重追加文件，并在其 .log 追加 [edit] 记录。"""
+    clean_run_id = str(run_id or "").strip()
+    clean_rel = str(rel_path or "").strip()
+    if not clean_run_id or not clean_rel:
+        return
+
+    log_file = ""
+    with _active_runs_file_lock():
+        current = _read_active_runs_raw()
+        runs = list(current["runs"])
+        found = False
+        changed = False
+        for idx, existing in enumerate(runs):
+            if existing.get("run_id") == clean_run_id:
+                found = True
+                log_file = str(existing.get("log_file") or "").strip()
+                owned = [str(f) for f in (existing.get("owned_files") or []) if str(f).strip()]
+                if clean_rel not in owned:
+                    owned.append(clean_rel)
+                    updated = dict(existing)
+                    updated["owned_files"] = owned
+                    runs[idx] = updated
+                    changed = True
+                break
+        if not found:
+            return
+        if changed:
+            _write_active_runs_state(runs, plan_id=current.get("plan_id"))
+
+    if log_file:
+        _append_subagent_log(log_file, f"[edit] {clean_rel}\n")
+
+
+def record_subagent_stop(
+    run_id: str,
+    status: str = "done",
+    error: str = "",
+    finished_ts: float | None = None,
+) -> dict[str, Any] | None:
+    """更新子 Agent 结束状态、耗时与错误信息，并在 .log 与 live.log 追加收口行。"""
+    clean_run_id = str(run_id or "").strip()
+    if not clean_run_id:
+        return None
+
+    end_ts = float(finished_ts) if finished_ts is not None else time.time()
+    finished_at = dt.datetime.fromtimestamp(end_ts).strftime("%Y-%m-%d %H:%M:%S")
+    raw_status = str(status or "done").strip().lower()
+    clean_error = str(error or "").strip()
+    if raw_status in ("done", "failed"):
+        final_status = raw_status
+    else:
+        final_status = "failed" if clean_error else "done"
+
+    updated_entry: dict[str, Any] | None = None
+    with _active_runs_file_lock():
+        current = _read_active_runs_raw()
+        runs = list(current["runs"])
+        for idx, existing in enumerate(runs):
+            if existing.get("run_id") == clean_run_id:
+                try:
+                    start_ts = float(
+                        existing.get("started_ts")
+                        if existing.get("started_ts") is not None
+                        else end_ts
+                    )
+                except (TypeError, ValueError):
+                    start_ts = end_ts
+                duration_seconds = round(max(0.0, end_ts - start_ts), 2)
+
+                merged = dict(existing)
+                merged["status"] = final_status
+                merged["duration_seconds"] = duration_seconds
+                merged["finished_at"] = finished_at
+                if clean_error:
+                    merged["error"] = clean_error
+                runs[idx] = merged
+                updated_entry = dict(merged)
+                break
+
+        if updated_entry is None:
+            return None
+        _write_active_runs_state(runs, plan_id=current.get("plan_id"))
+
+    duration_seconds = updated_entry["duration_seconds"]
+    err_suffix = f" | error={clean_error}" if clean_error else ""
+    log_file = str(updated_entry.get("log_file") or "").strip()
+    if log_file:
+        footer = (
+            f"\n-------------------- [{finished_at}] "
+            f"{'子 Agent 执行完成' if final_status == 'done' else '子 Agent 执行失败'} "
+            f"耗时 {duration_seconds}s{err_suffix} --------------------\n"
         )
-        new_state = {
-            "updated_at": now_str,
-            "plan_id": plan_id if plan_id is not None else current.get("plan_id"),
-            "runs": runs[:max_history],
-        }
-        _save_json_atomic(ACTIVE_RUNS_PATH, new_state)
-        return new_state
+        _append_subagent_log(log_file, footer)
+
+    role_label = str(updated_entry.get("task_id") or updated_entry.get("title") or "subagent")
+    _append_live_log(
+        f"[{finished_at}] [subagent:stop] run_id={clean_run_id} role={role_label} "
+        f"status={final_status} duration={duration_seconds}s{err_suffix}\n"
+    )
+    return updated_entry
 
 
 def load_registry() -> dict[str, Any]:
@@ -201,30 +494,62 @@ def save_routing(data: dict[str, Any]) -> None:
     _save_json(ROUTING_PATH, data)
 
 
-def load_local_override() -> dict[str, Any]:
-    base = {
+def _default_local_override() -> dict[str, Any]:
+    return {
         "machine_label": os.environ.get("COMPUTERNAME") or os.environ.get("HOSTNAME") or "local-pc",
         "default_host": "antigravity",
+        "external_first": True,
         "disabled_agents": [],
         "agent_capabilities_overrides": {},
         "agent_concurrency_overrides": {},
+        "agent_weights": {},
         "role_prefer_overrides": {},
         "custom_binaries": {},
         "quota_levels": {},
         "cooldowns": {},
         "quota_thresholds": {},
     }
+
+
+@contextlib.contextmanager
+def _local_override_file_lock():
+    """在 _STATE_LOCK 外加跨进程文件锁保护 local.override.json 读-改-写。"""
+    with _cross_process_file_lock(LOCAL_OVERRIDE_PATH):
+        yield
+
+
+def load_local_override() -> dict[str, Any]:
+    base = _default_local_override()
     raw = _load_json(LOCAL_OVERRIDE_PATH, {})
     base.update(raw)
     return base
 
 
 def save_local_override(data: dict[str, Any]) -> None:
-    _save_json(LOCAL_OVERRIDE_PATH, data)
+    _save_json_atomic(LOCAL_OVERRIDE_PATH, data)
+
+
+def update_local_override(mutator: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+    """在跨进程锁内读取最新 local.override.json、执行 mutator 并原子写回。"""
+    with _local_override_file_lock():
+        ov = _default_local_override()
+        if LOCAL_OVERRIDE_PATH.exists():
+            text = LOCAL_OVERRIDE_PATH.read_text(encoding="utf-8")
+            if text.strip():
+                try:
+                    raw = json.loads(text)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"local.override.json 已损坏，拒绝覆盖: {exc}") from exc
+                if not isinstance(raw, dict):
+                    raise ValueError("local.override.json 根节点必须为 JSON 对象，拒绝覆盖")
+                ov.update(raw)
+        mutator(ov)
+        save_local_override(ov)
+        return ov
 
 
 QUOTA_LEVELS = ("green", "yellow", "red")
-_QUOTA_RANK = {"green": 0, "yellow": 1, "red": 2}
+_QUOTA_WEIGHT_FACTOR = {"green": 1.0, "yellow": 0.4, "red": 0.0}
 COMPLEXITY_LEVELS = ("low", "medium", "high")
 DEFAULT_COOLDOWN_SECONDS = 30 * 60
 _RATE_LIMIT_RE = re.compile(
@@ -245,7 +570,8 @@ def _get_usage_summary_cached(ttl_seconds: float = _USAGE_CACHE_TTL_SECONDS) -> 
     now = time.time()
     with _USAGE_CACHE_LOCK:
         cached_ts = _USAGE_CACHE.get("ts")
-        if cached_ts is not None and (now - float(cached_ts)) < ttl_seconds:
+        same_source = _USAGE_CACHE.get("runs_path") == ACTIVE_RUNS_PATH
+        if same_source and cached_ts is not None and (now - float(cached_ts)) < ttl_seconds:
             return dict(_USAGE_CACHE.get("data") or {})
 
         mod = usage_stats
@@ -259,10 +585,13 @@ def _get_usage_summary_cached(ttl_seconds: float = _USAGE_CACHE_TTL_SECONDS) -> 
         if mod is None:
             return {}
         try:
+            if not same_source and callable(getattr(mod, "clear_cache", None)):
+                mod.clear_cache()
             raw = mod.summarize_usage()
         except Exception:
             return {}
         data = dict(raw) if isinstance(raw, dict) else {}
+        _USAGE_CACHE["runs_path"] = ACTIVE_RUNS_PATH
         _USAGE_CACHE["ts"] = now
         _USAGE_CACHE["data"] = data
         return dict(data)
@@ -300,13 +629,13 @@ def set_quota_threshold(agent: str, tokens: int) -> None:
     aid = str(agent or "").strip()
     if not aid:
         raise ValueError("agent 不能为空")
-    with _STATE_LOCK:
-        ov = load_local_override()
+    def _mutate(ov: dict[str, Any]) -> None:
         raw_th = ov.get("quota_thresholds")
         thresholds = dict(raw_th) if isinstance(raw_th, dict) else {}
         thresholds[f"{aid}_5h_tokens"] = n
         ov["quota_thresholds"] = thresholds
-        save_local_override(ov)
+
+    update_local_override(_mutate)
 
 
 def get_auto_degrade_info(agent: str, override: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -344,13 +673,43 @@ def get_quota_level(agent: str, override: dict[str, Any] | None = None) -> str:
     return "green"
 
 
+def parse_cooldown_until(value: Any) -> float:
+    """解析冷却截止时间，兼容有限数值与 ISO-8601 字符串（含 Z 及带/不带时区），非法值返回 0.0。"""
+    if value is None or isinstance(value, bool):
+        return 0.0
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num if (math.isfinite(num) and num >= 0.0) else 0.0
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return 0.0
+        try:
+            num = float(raw)
+        except ValueError:
+            iso = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+            try:
+                parsed = dt.datetime.fromisoformat(iso)
+            except (ValueError, TypeError):
+                return 0.0
+            if not isinstance(parsed, dt.datetime):
+                return 0.0
+            try:
+                ts = parsed.timestamp()
+            except (OverflowError, OSError, ValueError):
+                return 0.0
+            return ts if (math.isfinite(ts) and ts >= 0.0) else 0.0
+        return num if (math.isfinite(num) and num >= 0.0) else 0.0
+    return 0.0
+
+
 def get_cooldown_until(agent: str, override: dict[str, Any] | None = None) -> float:
     """读取某 Agent 冷却截止 epoch 秒（缺失/非法返回 0.0 表示无冷却）。"""
     ov = override if override is not None else load_local_override()
-    try:
-        return float((ov.get("cooldowns") or {}).get(agent) or 0.0)
-    except (TypeError, ValueError):
+    cds = ov.get("cooldowns")
+    if not isinstance(cds, dict):
         return 0.0
+    return parse_cooldown_until(cds.get(agent))
 
 
 def is_in_cooldown(agent: str, now: float | None = None, override: dict[str, Any] | None = None) -> bool:
@@ -363,12 +722,14 @@ def set_quota_level(agent: str, level: str) -> None:
     lv = str(level or "").strip().lower()
     if lv not in QUOTA_LEVELS:
         raise ValueError(f"水位必须为 {'/'.join(QUOTA_LEVELS)}（收到: {level}）")
-    with _STATE_LOCK:
-        ov = load_local_override()
-        levels = dict(ov.get("quota_levels") or {})
+
+    def _mutate(ov: dict[str, Any]) -> None:
+        raw_levels = ov.get("quota_levels")
+        levels = dict(raw_levels) if isinstance(raw_levels, dict) else {}
         levels[agent] = lv
         ov["quota_levels"] = levels
-        save_local_override(ov)
+
+    update_local_override(_mutate)
 
 
 def set_cooldown(agent: str, seconds: float | None = None, until: float | None = None) -> float:
@@ -376,23 +737,27 @@ def set_cooldown(agent: str, seconds: float | None = None, until: float | None =
     deadline = float(until) if until is not None else time.time() + float(
         DEFAULT_COOLDOWN_SECONDS if seconds is None else seconds
     )
-    with _STATE_LOCK:
-        ov = load_local_override()
-        cds = dict(ov.get("cooldowns") or {})
+
+    def _mutate(ov: dict[str, Any]) -> None:
+        raw_cds = ov.get("cooldowns")
+        cds = dict(raw_cds) if isinstance(raw_cds, dict) else {}
         cds[agent] = deadline
         ov["cooldowns"] = cds
-        save_local_override(ov)
+
+    update_local_override(_mutate)
     return deadline
 
 
 def clear_cooldown(agent: str) -> None:
     """清除某 Agent 冷却（置 0，保持与总纲数据契约一致）。"""
-    with _STATE_LOCK:
-        ov = load_local_override()
-        cds = dict(ov.get("cooldowns") or {})
+
+    def _mutate(ov: dict[str, Any]) -> None:
+        raw_cds = ov.get("cooldowns")
+        cds = dict(raw_cds) if isinstance(raw_cds, dict) else {}
         cds[agent] = 0
         ov["cooldowns"] = cds
-        save_local_override(ov)
+
+    update_local_override(_mutate)
 
 
 _DISPATCH_LOG_STEM_RE = re.compile(r"^(\d{8})_\d{6}_(.+)_[0-9a-f]{6}$")
@@ -445,6 +810,48 @@ def _find_binary(commands: list[str], custom_bin: str | None = None) -> str | No
     return None
 
 
+def get_agent_weight(agent_id: str, registry: dict[str, Any], override: dict[str, Any]) -> int:
+    default = (registry.get("agents") or {}).get(agent_id, {}).get("weight", 30)
+    if type(default) is not int or not 0 <= default <= 100:
+        default = 30
+    weight = (override.get("agent_weights") or {}).get(agent_id, default)
+    return weight if type(weight) is int and 0 <= weight <= 100 else default
+
+
+def set_agent_weight(agent_id: str, weight: int, save_scope: str) -> None:
+    if type(weight) is not int or not 0 <= weight <= 100:
+        raise ValueError("weight 必须为 0~100 的整数")
+    if save_scope not in ("local", "repo"):
+        raise ValueError("save_scope 必须为 local 或 repo")
+
+    def apply(override: dict[str, Any]) -> None:
+        if save_scope == "repo":
+            with _cross_process_file_lock(REGISTRY_PATH):
+                registry = load_registry()
+                if agent_id not in (registry.get("agents") or {}):
+                    raise KeyError(agent_id)
+                registry["agents"][agent_id]["weight"] = weight
+                _save_json_atomic(REGISTRY_PATH, registry)
+        elif agent_id not in (load_registry().get("agents") or {}):
+            raise KeyError(agent_id)
+        weights = override.setdefault("agent_weights", {})
+        if save_scope == "repo":
+            weights.pop(agent_id, None)
+        else:
+            weights[agent_id] = weight
+
+    update_local_override(apply)
+
+
+def _is_routable(info: dict[str, Any]) -> bool:
+    return (
+        not info.get("disabled")
+        and not info.get("in_cooldown")
+        and info.get("quota_level") != "red"
+        and bool(info.get("can_dispatch") or info.get("is_host"))
+    )
+
+
 def probe_agents(host: str | None = None) -> dict[str, Any]:
     registry = load_registry()
     override = load_local_override()
@@ -460,6 +867,13 @@ def probe_agents(host: str | None = None) -> dict[str, Any]:
         if run_item.get("status") == "running" and run_item.get("agent"):
             aid = str(run_item["agent"])
             running_slots[aid] = running_slots.get(aid, 0) + 1
+
+    external_usage = _get_usage_summary_cached().get("external") or {}
+    today_count = count_today_dispatches(agent_ids=[active_host])[active_host]
+    host_dispatches = today_count
+    if active_host == "antigravity":
+        host_dispatches = max(today_count, external_usage.get("antigravity_subagent", {}).get("dispatch_5h", 0))
+    external_first = get_external_first(override)
 
     results: dict[str, Any] = {}
     for agent_id, spec in (registry.get("agents") or {}).items():
@@ -500,7 +914,9 @@ def probe_agents(host: str | None = None) -> dict[str, Any]:
             can_dispatch = False
             reason = "本机未安装"
 
-        results[agent_id] = {
+        default_weight = get_agent_weight(agent_id, registry, {})
+        weight = get_agent_weight(agent_id, registry, override)
+        info = {
             "display_name": spec.get("display_name", agent_id),
             "description": spec.get("description", ""),
             "kind": spec.get("kind", "cli"),
@@ -521,7 +937,27 @@ def probe_agents(host: str | None = None) -> dict[str, Any]:
             "cooldown_until": get_cooldown_until(agent_id, override),
             "in_cooldown": is_in_cooldown(agent_id, now_ts, override),
             "reason": reason,
+            "default_weight": default_weight,
+            "weight": weight,
+            "effective_weight": 0.0,
+            "effective_share_pct": 0.0,
         }
+        if _is_routable(info):
+            level_factor = _QUOTA_WEIGHT_FACTOR[info["quota_level"]]
+            free_slot_ratio = max(0.1, (eff_conc - active_slots) / max(1, eff_conc))
+            host_factor = 0.75 if external_first and is_host else 1.0
+            recent_dispatches = (
+                host_dispatches if is_host else external_usage.get(agent_id, {}).get("dispatch_5h", 0)
+            )
+            info["effective_weight"] = (
+                weight * level_factor * free_slot_ratio * host_factor / (1.0 + 0.15 * recent_dispatches)
+            )
+        results[agent_id] = info
+
+    total_weight = sum(info["effective_weight"] for info in results.values())
+    if total_weight:
+        for info in results.values():
+            info["effective_share_pct"] = round(100 * info["effective_weight"] / total_weight, 1)
 
     return {
         "machine_label": override.get("machine_label", "unknown"),
@@ -532,6 +968,19 @@ def probe_agents(host: str | None = None) -> dict[str, Any]:
     }
 
 
+def get_external_first(override: dict[str, Any] | None = None) -> bool:
+    if override is None:
+        override = load_local_override()
+    return bool(override.get("external_first", True))
+
+
+def set_external_first(enabled: bool) -> None:
+    def apply(override: dict[str, Any]) -> None:
+        override["external_first"] = enabled
+
+    update_local_override(apply)
+
+
 def compute_plan(host: str | None = None) -> dict[str, Any]:
     routing = load_routing()
     override = load_local_override()
@@ -540,41 +989,23 @@ def compute_plan(host: str | None = None) -> dict[str, Any]:
     agents = probe["agents"]
     prefer_overrides = override.get("role_prefer_overrides") or {}
 
+    external_first = get_external_first(override)
+    online_cli_workers = [
+        aid for aid, info in agents.items()
+        if aid != active_host and _is_routable(info)
+    ]
+
     assignments: dict[str, Any] = {}
     for role_id, role_spec in (routing.get("roles") or {}).items():
         prefer_list = prefer_overrides.get(role_id) or role_spec.get("prefer") or ["self"]
-        chosen_agent = active_host
-        execution_mode = "host_self"
-        fallback_trace: list[str] = []
-
-        for candidate in prefer_list:
-            if candidate == "self" or candidate == active_host:
-                chosen_agent = active_host
-                execution_mode = "host_self"
-                fallback_trace.append(f"{candidate}: 命中当前总控主体")
-                break
-            info = agents.get(candidate)
-            if not info:
-                fallback_trace.append(f"{candidate}: 未在 registry.json 注册，跳过")
-                continue
-            if info["disabled"]:
-                fallback_trace.append(f"{candidate}: 已设为暂不使用，跳过")
-                continue
-            if role_id not in (info.get("capabilities") or []):
-                fallback_trace.append(f"{candidate}: 未分配 [{role_id}] 职责权限，跳过")
-                continue
-            if info["can_dispatch"] and info.get("in_cooldown"):
-                fallback_trace.append(f"{candidate}: 冷却中，跳过")
-                continue
-            if info["can_dispatch"] and info.get("quota_level") == "red":
-                fallback_trace.append(f"{candidate}: 水位 red，降级下一候选")
-                continue
-            if info["can_dispatch"]:
-                chosen_agent = candidate
-                execution_mode = "dispatch_cli"
-                fallback_trace.append(f"{candidate}: CLI 在线且已授权 [{role_id}]，自动派单")
-                break
-            fallback_trace.append(f"{candidate}: {info['status']}（{info['reason']}），降级下一候选")
+        candidates = _build_candidate_pool(role_id, None, active_host, agents, routing, prefer_overrides)
+        chosen_agent = candidates[0] if candidates else None
+        execution_mode = "unavailable"
+        if chosen_agent is not None:
+            execution_mode = "host_self" if chosen_agent == active_host else "dispatch_cli"
+        fallback_trace = [f"{aid}: 动态权重 {agents[aid]['effective_weight']:.2f}" for aid in candidates]
+        if not candidates:
+            fallback_trace.append(f"[{role_id}] 当前无可用候选")
 
         assignments[role_id] = {
             "title": role_spec.get("title", role_id),
@@ -591,7 +1022,8 @@ def compute_plan(host: str | None = None) -> dict[str, Any]:
         "machine_label": probe["machine_label"],
         "default_host": probe["default_host"],
         "host": active_host,
-        "online_cli_workers": [k for k, v in agents.items() if v["can_dispatch"]],
+        "online_cli_workers": online_cli_workers,
+        "external_first": external_first,
         "assignments": assignments,
     }
 
@@ -612,7 +1044,9 @@ def _build_scoped_prompt(
     if clean_owned:
         lines.append(f"- 本次子任务独占修改文件（严禁修改清单外文件）: {', '.join(clean_owned)}")
     lines.extend([
-        "- 禁止修改 docs/02_AI执行大纲与阶段任务清单.md（由总控统一回写）",
+        "- 禁止修改 docs/04_V2_AI执行大纲与阶段任务清单.md 与 docs/05_AgentHub_智能额度调度总纲.md（由总控统一回写）",
+        "- 你是按单执行的 Worker，任务说明已给出完整范围，严禁再去读取 docs/ 大纲与 HANDOFF.md，直接操作目标文件并跑测。",
+        "- 后端自测零污染铁律：若需跑接口冒烟或写库测试，必须在结束前清理/回滚所有临时测试数据（会话/案例/日志），严禁在本地开发库留存任何测试脏数据。",
         "- 请使用简体中文汇报完成内容、修改文件列表及实测结果。",
         "",
         f"[具体任务]\n{raw_prompt.strip()}",
@@ -621,9 +1055,701 @@ def _build_scoped_prompt(
     return "\n".join(lines)
 
 
+_KNOWN_DOTFILES = frozenset({
+    ".env",
+    ".env.example",
+    ".env.local",
+    ".env.development",
+    ".env.production",
+    ".env.test",
+    ".gitignore",
+    ".gitattributes",
+    ".dockerignore",
+    ".editorconfig",
+    ".npmrc",
+    ".nvmrc",
+    ".prettierrc",
+    ".prettierignore",
+    ".eslintrc",
+    ".eslintrc.js",
+    ".eslintrc.cjs",
+    ".eslintrc.json",
+    ".babelrc",
+    ".cursorignore",
+    ".agents",
+})
+_KNOWN_DOTFILES_CF = frozenset(d.casefold() for d in _KNOWN_DOTFILES)
+
+
+def _extract_prompt_paths(prompt: str, limit: int = 12) -> list[str]:
+    """Extract concrete repository-relative paths in mention order."""
+    # 扩展名必须以字母开头，避免把 13px/1.45 这类比值误提为路径
+    pattern = r"(?<![\w./\\:\-])(?:\w:)?(?:[\w.\-]+[/\\])*[\w.\-]*\.[a-zA-Z][\w\-]*(?![\w./\\*?])"
+    found: dict[str, str] = {}
+    for match in re.finditer(pattern, prompt):
+        path = _normalize_path_pattern(match.group())
+        if ":" in path or ".." in path.split("/") or not path:
+            continue
+        if match.start() and prompt[match.start() - 1] in "*?":
+            continue
+        # 过滤纯 CSS 类名/修饰符（无 / 且以 . 开头），仅保留常见点文件
+        if "/" not in path and path.startswith("."):
+            if path.casefold() not in _KNOWN_DOTFILES_CF:
+                continue
+        found.setdefault(path.casefold(), path)
+    return list(found.values())[:max(0, limit)]
+
+
+def _resolve_lock_scope(
+    role_scope: list[str], owned_files: list[str] | None, prompt: str
+) -> list[str]:
+    return (
+        [path for raw in owned_files or [] if (path := _normalize_path_pattern(raw))]
+        or _extract_prompt_paths(prompt)
+        or list(role_scope)
+    )
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.windll.kernel32
+        kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        kernel.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return kernel.GetLastError() == 5  # Access denied is not proof of exit.
+        try:
+            exit_code = wintypes.DWORD()
+            return not kernel.GetExitCodeProcess(handle, ctypes.byref(exit_code)) or exit_code.value == 259
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _lease_is_live(run: dict[str, Any], now: float, lease_ttl: float = 60.0) -> bool:
+    heartbeat = run.get("heartbeat_ts")
+    pid = run.get("pid")
+    return (heartbeat is None or now - heartbeat <= lease_ttl) and (
+        pid is None or _is_pid_alive(pid)
+    )
+
+
+def _run_lock_scope(run: dict[str, Any]) -> list[str]:
+    if run.get("workspace_mode") == "worktree":
+        return []
+    return run.get("lock_scope") or run.get("owned_files") or []
+
+
+def reap_stale_locks(lease_ttl: float = 60.0) -> list[str]:
+    with _active_runs_file_lock():
+        state = _read_active_runs_raw()
+        now = time.time()
+        released = []
+        for run in state["runs"]:
+            if run.get("status") in ("running", "waiting_lock") and not _lease_is_live(run, now, lease_ttl):
+                run.update(status="abandoned", blocked_by=[])
+                released.append(run["run_id"])
+        if released:
+            _write_active_runs_state(state["runs"], plan_id=state["plan_id"])
+        return released
+
+
+def force_release_lock(run_id: str) -> bool:
+    with _active_runs_file_lock():
+        state = _read_active_runs_raw()
+        for run in state["runs"]:
+            if run.get("run_id") == run_id and run.get("status") in ("running", "waiting_lock"):
+                run.update(status="abandoned", blocked_by=[])
+                _write_active_runs_state(state["runs"], plan_id=state["plan_id"])
+                return True
+    return False
+
+
+def acquire_file_lock(
+    run_id: str, role: str, agent: str, lock_scope: list[str],
+    wait_timeout: float = 60.0, on_conflict: str = "wait", poll_interval: float = 3.0,
+    *, run_entry: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + wait_timeout
+    started = time.time()
+    entry = {
+        "started_ts": started, "lock_scope": lock_scope, "workspace_mode": "shared",
+        "worktree_path": None, "branch": None, **(run_entry or {}),
+        "run_id": run_id, "role": role, "agent": agent, "pid": os.getpid(),
+    }
+    while True:
+        reap_stale_locks()
+        with _active_runs_file_lock():
+            state = _read_active_runs_raw()
+            runs = {run["run_id"]: run for run in state["runs"] if run.get("run_id")}
+            previous = runs.get(run_id, {})
+            if previous.get("status") == "abandoned":
+                return {"ok": False, "error_code": "LOCK_CONFLICT",
+                        "conflicts": [], "error": "文件租约已释放"}
+            running = [
+                run for other_id, run in runs.items()
+                if other_id != run_id and run.get("status") == "running"
+            ]
+            conflicts = [
+                run["run_id"] for run in running
+                if _files_overlap(lock_scope, _run_lock_scope(run))
+            ]
+            pending = list(conflicts)
+            seen = set()
+            while pending:
+                blocker = pending.pop()
+                if blocker == run_id:
+                    break
+                if blocker not in seen:
+                    seen.add(blocker)
+                    blocked_run = runs.get(blocker, {})
+                    if blocked_run.get("status") in ("running", "waiting_lock"):
+                        pending.extend(blocked_run.get("blocked_by") or [])
+            else:
+                blocker = None
+
+            now = time.time()
+            entry.update(heartbeat_ts=now, blocked_by=conflicts, last_output_ts=None)
+            remaining = deadline - time.monotonic()
+            wait_expired = previous.get("status") == "waiting_lock" and remaining <= 0
+            if not conflicts and not wait_expired:
+                entry.update(status="running")
+                result = {
+                    "ok": True,
+                    "blocked_files": list(dict.fromkeys(
+                        path for run in running for path in _run_lock_scope(run)
+                    )),
+                }
+            elif blocker == run_id or on_conflict != "wait" or remaining <= 0:
+                conflicts = conflicts or previous.get("blocked_by", [])
+                entry.update(status="failed", blocked_by=[])
+                result = {
+                    "ok": False,
+                    "error_code": "LOCK_DEADLOCK" if blocker == run_id else "LOCK_CONFLICT",
+                    "conflicts": conflicts,
+                    "error": f"文件租约冲突，占用任务：{', '.join(conflicts)}",
+                }
+            else:
+                entry.update(status="waiting_lock")
+                result = None
+            runs[run_id] = dict(previous, **entry)
+            _write_active_runs_state(
+                list(runs.values()), plan_id=entry.get("plan_id") or state["plan_id"]
+            )
+        if result is not None:
+            return result
+        time.sleep(min(max(0.001, poll_interval), remaining, 10.0))
+
+
+def _dispatch_diff_files(cwd: Path | None = None) -> set[str]:
+    try:
+        result = subprocess.run(
+            ["git", "diff", "--name-only", "-z"],
+            cwd=str(cwd) if cwd is not None else str(REPO_ROOT),
+            capture_output=True,
+            check=True,
+            timeout=5,
+        )
+        return set(result.stdout.decode("utf-8", errors="replace").split("\0")) - {""}
+    except (OSError, subprocess.SubprocessError):
+        return set()
+
+
 def _safe_slug(text: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", text.strip())
     return cleaned.strip("._")[:48] or "task"
+
+
+def _worktree_safe_id(run_id: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]", "_", str(run_id or "").strip())
+    return cleaned.strip("_")[:96] or "run"
+
+
+def _resolve_repo_root(repo_root: Path | None = None) -> Path:
+    return Path(repo_root) if repo_root is not None else REPO_ROOT
+
+
+def _worktrees_root() -> Path:
+    return WORKTREES_DIR
+
+
+def _git_run(
+    args: list[str],
+    *,
+    cwd: Path | str | None = None,
+    check: bool = False,
+    input_bytes: bytes | None = None,
+    timeout: float | None = 60.0,
+) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        args,
+        cwd=str(cwd) if cwd is not None else None,
+        input=input_bytes,
+        capture_output=True,
+        check=check,
+        timeout=timeout,
+    )
+
+
+def _git_status_porcelain_files(repo_root: Path) -> list[str]:
+    result = _git_run(
+        ["git", "status", "--porcelain", "-z", "--untracked-files=all"],
+        cwd=repo_root, check=True, timeout=15,
+    )
+    entries = iter(result.stdout.split(b"\0"))
+    files: list[str] = []
+    for entry in entries:
+        if not entry:
+            continue
+        paths = [entry[3:]]
+        if any(code in entry[:2] for code in (b"R", b"C")):
+            paths.append(next(entries, b""))
+        files.extend(path.decode("utf-8", errors="replace") for path in paths if path)
+    return list(dict.fromkeys(files))
+
+
+def _is_reparse_or_junction(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        pass
+    if os.name == "nt":
+        isjunction = getattr(os.path, "isjunction", None)
+        try:
+            if callable(isjunction) and isjunction(str(path)):
+                return True
+        except OSError:
+            pass
+        try:
+            st = os.lstat(path)
+            if getattr(st, "st_reparse_tag", 0):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _link_worktree_junctions(wt_path: Path, repo_root: Path) -> list[str]:
+    """Windows 下为依赖目录建立零拷贝 Junction；失败仅记警告。"""
+    warnings: list[str] = []
+    if os.name != "nt":
+        return warnings
+    for rel in _WORKTREE_JUNCTION_RELS:
+        src = repo_root / rel
+        dst = wt_path / rel
+        if not src.exists() or dst.exists() or _is_reparse_or_junction(dst):
+            continue
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            completed = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(dst), str(src)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=30,
+            )
+            if completed.returncode != 0:
+                detail = (completed.stderr or completed.stdout or "").strip()
+                warnings.append(f"junction 失败 {rel}: {detail or completed.returncode}")
+        except (OSError, subprocess.SubprocessError) as exc:
+            warnings.append(f"junction 失败 {rel}: {exc}")
+    return warnings
+
+
+def _remove_worktree_junctions(wt_path: Path) -> None:
+    """仅解除已知依赖联接，绝不递归删除联接目标内容。"""
+    for rel in _WORKTREE_JUNCTION_RELS:
+        target = wt_path / rel
+        if any(_is_reparse_or_junction(parent) for parent in
+               (target.parent, target.parent.parent, wt_path)):
+            continue
+        if not _is_reparse_or_junction(target):
+            continue
+        if os.name == "nt" and not target.is_symlink():
+            subprocess.run(
+                ["cmd", "/c", "rmdir", str(target)],
+                capture_output=True,
+                check=True,
+                timeout=30,
+            )
+        else:
+            target.unlink(missing_ok=True)
+
+
+def _worktree_changed_files(wt_path: Path) -> list[str]:
+    files: list[str] = []
+    seen: set[str] = set()
+    for args in (
+        ["git", "-C", str(wt_path), "diff", "--name-only", "-z", "HEAD"],
+        ["git", "-C", str(wt_path), "ls-files", "-z", "--others", "--exclude-standard"],
+    ):
+        try:
+            result = _git_run(args, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        for line in result.stdout.decode("utf-8", errors="replace").split("\0"):
+            norm = line
+            if norm and norm not in seen:
+                seen.add(norm)
+                files.append(norm)
+    return files
+
+
+def _worktree_diff_stat(wt_path: Path) -> str:
+    try:
+        result = _git_run(["git", "-C", str(wt_path), "diff", "--stat", "HEAD"], timeout=15)
+        text = result.stdout.decode("utf-8", errors="replace").strip()
+        untracked = _git_run(
+            ["git", "-C", str(wt_path), "ls-files", "--others", "--exclude-standard"],
+            timeout=15,
+        )
+        extras = [
+            _normalize_path_pattern(line)
+            for line in untracked.stdout.decode("utf-8", errors="replace").splitlines()
+            if line.strip()
+        ]
+        if extras:
+            extra_line = f"{len(extras)} untracked file(s)"
+            text = f"{text}\n{extra_line}".strip() if text else extra_line
+        return text
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _find_active_run_unlocked(run_id: str) -> dict[str, Any] | None:
+    state = _read_active_runs_raw()
+    for run in state.get("runs") or []:
+        if run.get("run_id") == run_id:
+            return dict(run)
+    return None
+
+
+def _update_active_run_fields(run_id: str, **fields: Any) -> dict[str, Any] | None:
+    with _active_runs_file_lock():
+        state = _read_active_runs_raw()
+        updated: dict[str, Any] | None = None
+        for idx, run in enumerate(state.get("runs") or []):
+            if run.get("run_id") == run_id:
+                merged = dict(run)
+                merged.update(fields)
+                state["runs"][idx] = merged
+                updated = merged
+                break
+        if updated is None:
+            return None
+        _write_active_runs_state(state["runs"], plan_id=state.get("plan_id"))
+        return updated
+
+
+def _cleanup_worktree_checkout(wt_path: Path, branch: str, repo_root: Path) -> None:
+    if wt_path.exists():
+        if wt_path.resolve().parent != _worktrees_root().resolve() or _is_reparse_or_junction(wt_path):
+            raise ValueError(f"Worktree 路径不在隔离目录内: {wt_path}")
+        _remove_worktree_junctions(wt_path)
+        _git_run(
+            ["git", "worktree", "remove", "--force", str(wt_path)], cwd=repo_root, check=True,
+        )
+    if branch:
+        _git_run(["git", "branch", "-D", "--", branch], cwd=repo_root, check=True, timeout=30)
+
+
+def create_worktree(
+    run_id: str,
+    owned_files: list[str],
+    *,
+    allow_dirty_base: bool = False,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """为派单任务创建 Git Worktree 物理隔离工作区。"""
+    root = _resolve_repo_root(repo_root)
+    owned = [_normalize_path_pattern(f) for f in (owned_files or []) if str(f).strip()]
+    try:
+        dirty_files = _git_status_porcelain_files(root)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "error_code": "WORKTREE_CREATE_FAILED", "error": str(exc)}
+    dirty_owned = [
+        path for path in dirty_files
+        if owned and _files_overlap([path], owned)
+    ]
+    if dirty_owned and not allow_dirty_base:
+        return {
+            "ok": False,
+            "error_code": "DIRTY_WORKTREE_BASE",
+            "dirty_files": dirty_owned,
+            "error": f"主仓存在未提交改动，拒绝创建 Worktree: {', '.join(dirty_owned)}",
+        }
+
+    safe_id = _worktree_safe_id(run_id)
+    branch = f"hub/{safe_id}"
+    wt_root = _worktrees_root()
+    wt_path = wt_root / safe_id
+    try:
+        wt_root.mkdir(parents=True, exist_ok=True)
+        added = _git_run(
+            ["git", "worktree", "add", "-b", branch, str(wt_path), "HEAD"],
+            cwd=root,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "error": f"创建 Worktree 失败: {exc}", "error_code": "WORKTREE_CREATE_FAILED"}
+    if added.returncode != 0:
+        detail = (added.stderr or added.stdout).decode("utf-8", errors="replace").strip()
+        return {
+            "ok": False,
+            "error_code": "WORKTREE_CREATE_FAILED",
+            "error": detail or "git worktree add 失败",
+        }
+
+    warnings = _link_worktree_junctions(wt_path, root)
+    return {
+        "ok": True,
+        "run_id": run_id,
+        "worktree_path": str(wt_path),
+        "branch": branch,
+        "warnings": warnings,
+    }
+
+
+def list_worktrees(repo_root: Path | None = None) -> list[dict[str, Any]]:
+    """列出 active_runs 中 workspace_mode=worktree 的记录并补充实时状态。"""
+    _ = repo_root  # 保留参数以兼容 CLI / 测试注入
+    items: list[dict[str, Any]] = []
+    for run in _read_active_runs_raw().get("runs") or []:
+        if run.get("workspace_mode") != "worktree":
+            continue
+        wt_raw = run.get("worktree_path")
+        wt_path = Path(str(wt_raw)) if wt_raw else None
+        exists = bool(wt_path and wt_path.exists())
+        changed_files = list(run.get("changed_files") or [])
+        diff_stat = str(run.get("diff_stat") or "")
+        if exists and wt_path is not None:
+            changed_files = _worktree_changed_files(wt_path)
+            diff_stat = _worktree_diff_stat(wt_path)
+        items.append(
+            {
+                "run_id": run.get("run_id"),
+                "role": run.get("role"),
+                "agent": run.get("agent"),
+                "status": run.get("status"),
+                "workspace_mode": "worktree",
+                "worktree_path": str(wt_path) if wt_path else None,
+                "branch": run.get("branch"),
+                "exists": exists,
+                "worktree_status": run.get("worktree_status"),
+                "changed_files": changed_files,
+                "diff_stat": diff_stat,
+                "owned_files": list(run.get("owned_files") or []),
+            }
+        )
+    return items
+
+
+def merge_worktree(run_id: str, repo_root: Path | None = None) -> dict[str, Any]:
+    """将 Worktree 改动以 patch 方式合并回主仓，并清理隔离区。"""
+    root = _resolve_repo_root(repo_root)
+    with _active_runs_file_lock():
+        run = _find_active_run_unlocked(run_id)
+    if not run or run.get("workspace_mode") != "worktree":
+        return {"ok": False, "error": f"未找到 Worktree 任务 {run_id}", "error_code": "RUN_NOT_FOUND"}
+    wt_raw = run.get("worktree_path")
+    branch = str(run.get("branch") or "")
+    if not wt_raw:
+        return {"ok": False, "error": "记录缺少 worktree_path", "error_code": "WORKTREE_MISSING"}
+    wt_path = Path(str(wt_raw))
+    if run.get("worktree_status") == "merge_cleanup_pending":
+        result = _finish_worktree(run_id, wt_path, branch, root, "merged")
+        return dict(result, merged_files=list(run.get("changed_files") or []))
+    if not wt_path.is_dir() or wt_path.resolve().parent != _worktrees_root().resolve() or _is_reparse_or_junction(wt_path):
+        return {"ok": False, "error": f"Worktree 目录不存在: {wt_path}", "error_code": "WORKTREE_MISSING"}
+
+    try:
+        excluded = [
+            f":(exclude){rel}" for rel in _WORKTREE_JUNCTION_RELS
+            if _is_reparse_or_junction(wt_path / rel)
+        ]
+        _git_run(["git", "-C", str(wt_path), "add", "-A", "--", ".", *excluded], check=True)
+        cached = _git_run(
+            ["git", "-C", str(wt_path), "diff", "--cached", "--name-only", "-z", "HEAD"],
+            check=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "error": f"读取 Worktree 改动失败: {exc}"}
+
+    merged_files = [
+        path for path in cached.stdout.decode("utf-8", errors="replace").split("\0") if path
+    ]
+    if not merged_files:
+        result = _finish_worktree(run_id, wt_path, branch, root, "merged", changed_files=[], diff_stat="")
+        return dict(result, merged_files=[], message="无改动") if result["ok"] else result
+
+    try:
+        patch = _git_run(
+            ["git", "-C", str(wt_path), "diff", "--cached", "--binary", "HEAD"],
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "error": f"生成 patch 失败: {exc}"}
+
+    try:
+        check = _git_run(["git", "apply", "--check"], cwd=root, input_bytes=patch.stdout, timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "error": f"patch 预检异常: {exc}"}
+    if check.returncode != 0:
+        err_text = (check.stderr or check.stdout).decode("utf-8", errors="replace").strip()
+        conflicts = [
+            line.strip() for line in err_text.splitlines() if line.strip()
+        ] or list(merged_files)
+        _update_active_run_fields(run_id, worktree_status="conflict", changed_files=merged_files)
+        return {
+            "ok": False,
+            "error_code": "MERGE_CONFLICT",
+            "conflicts": conflicts,
+            "error": err_text or "主仓 patch 预检失败，存在冲突",
+        }
+
+    try:
+        applied = _git_run(["git", "apply"], cwd=root, input_bytes=patch.stdout, timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "error": f"应用 patch 失败: {exc}"}
+    if applied.returncode != 0:
+        err_text = (applied.stderr or applied.stdout).decode("utf-8", errors="replace").strip()
+        _update_active_run_fields(run_id, worktree_status="conflict", changed_files=merged_files)
+        return {
+            "ok": False,
+            "error_code": "MERGE_CONFLICT",
+            "conflicts": [err_text] if err_text else list(merged_files),
+            "error": err_text or "主仓应用 patch 失败",
+        }
+
+    diff_stat = _worktree_diff_stat(wt_path)
+    _update_active_run_fields(
+        run_id, worktree_status="merge_cleanup_pending", changed_files=merged_files, diff_stat=diff_stat,
+    )
+    result = _finish_worktree(run_id, wt_path, branch, root, "merged")
+    return dict(result, merged_files=merged_files)
+
+
+def _finish_worktree(
+    run_id: str, wt_path: Path, branch: str, root: Path, status: str, **fields: Any,
+) -> dict[str, Any]:
+    try:
+        _cleanup_worktree_checkout(wt_path, branch, root)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "error_code": "WORKTREE_CLEANUP_FAILED", "error": str(exc)}
+    _update_active_run_fields(run_id, worktree_status=status, **fields)
+    return {"ok": True, "run_id": run_id, "worktree_status": status}
+
+
+def discard_worktree(run_id: str, repo_root: Path | None = None) -> dict[str, Any]:
+    """丢弃 Worktree 改动并清理隔离区。"""
+    with _active_runs_file_lock():
+        run = _find_active_run_unlocked(run_id)
+    if not run or run.get("workspace_mode") != "worktree":
+        return {"ok": False, "error": f"未找到 Worktree 任务 {run_id}", "error_code": "RUN_NOT_FOUND"}
+    if not run.get("worktree_path"):
+        return {"ok": False, "error": "记录缺少 worktree_path", "error_code": "WORKTREE_MISSING"}
+    return _finish_worktree(
+        run_id, Path(run["worktree_path"]), str(run.get("branch") or ""),
+        _resolve_repo_root(repo_root), "discarded",
+    )
+
+
+def prune_worktrees(repo_root: Path | None = None) -> dict[str, Any]:
+    """执行 git worktree prune，并清理未被引用的残留目录。"""
+    root = _resolve_repo_root(repo_root)
+    try:
+        _git_run(["git", "worktree", "prune"], cwd=root, check=True)
+        listed = _git_run(["git", "worktree", "list", "--porcelain", "-z"], cwd=root, check=True)
+        known_paths = {
+            Path(entry.removeprefix("worktree ")).resolve()
+            for entry in listed.stdout.decode("utf-8", errors="replace").split("\0")
+            if entry.startswith("worktree ")
+        }
+        known_paths.update(
+            Path(run["worktree_path"]).resolve()
+            for run in _read_active_runs_raw().get("runs") or []
+            if run.get("workspace_mode") == "worktree" and run.get("worktree_path")
+        )
+        removed: list[str] = []
+        wt_root = _worktrees_root()
+        if wt_root.is_dir():
+            for child in wt_root.iterdir():
+                if not child.is_dir() or _is_reparse_or_junction(child):
+                    continue
+                resolved = child.resolve()
+                if resolved.parent != wt_root.resolve() or resolved in known_paths or (child / ".git").exists():
+                    continue
+                _remove_worktree_junctions(child)
+                shutil.rmtree(child)
+                removed.append(str(child))
+        return {"ok": True, "removed": removed, "removed_count": len(removed)}
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def _terminate_process_tree(proc: subprocess.Popen | None) -> None:
+    """终止子进程及其整棵进程树；Windows 优先 taskkill /T，失败再兜底 kill。"""
+    if proc is None or proc.poll() is not None:
+        return
+    pid = getattr(proc, "pid", None)
+    if os.name == "nt" and pid:
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except (OSError, ProcessLookupError):
+        pass
+
+
+_CODEX_TOKENS_USED_RE = re.compile(
+    r"tokens used[^\n]*\n[^\n]*\d",
+    re.IGNORECASE,
+)
+_CODEX_WRAP_UP_IDLE_SECONDS = 15.0
+_CODEX_NETWORK_FAIL_IDLE_SECONDS = 15.0
+_CODEX_NETWORK_STALL_MARKERS = (
+    "ERROR: Reconnecting... waiting for network",
+    "ERROR: Reconnecting... 5/5",
+)
+
+
+def _codex_tokens_used_seen(chunks: list[str]) -> bool:
+    if not chunks:
+        return False
+    return bool(_CODEX_TOKENS_USED_RE.search("".join(chunks[-64:])))
+
+
+def _codex_network_stalled(chunks: list[str]) -> bool:
+    if not chunks:
+        return False
+    text = "".join(chunks[-64:])
+    return any(marker in text for marker in _CODEX_NETWORK_STALL_MARKERS)
 
 
 def execute_dispatch(
@@ -639,6 +1765,12 @@ def execute_dispatch(
     owned_files: list[str] | None = None,
     depends_on: list[str] | None = None,
     wave: int | None = None,
+    wait_timeout: float = 60.0,
+    on_conflict: str = "wait",
+    idle_timeout: float = 180.0,
+    worktree: bool = False,
+    worktree_on_conflict: bool = False,
+    allow_dirty_base: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     registry = load_registry()
     routing = load_routing()
@@ -657,8 +1789,13 @@ def execute_dispatch(
             return 2, {"ok": False, "error": f"未知角色: {role}"}
 
     target_agent = forced_agent or role_plan["assigned_to"]
+    if target_agent is None:
+        return 2, {"ok": False, "error": f"[{role}] 当前无可用候选"}
     probe = probe_agents(host=active_host)["agents"]
-    final_prompt = _build_scoped_prompt(role, role_plan["scope"], prompt, owned_files=owned_files)
+    role_scope = role_plan["scope"]
+    lock_scope = _resolve_lock_scope(role_scope, owned_files, prompt)
+    inferred_files = owned_files or _extract_prompt_paths(prompt)
+    final_prompt = _build_scoped_prompt(role, role_scope, prompt, owned_files=inferred_files)
 
     if target_agent == active_host or target_agent == "self":
         return 0, {
@@ -696,26 +1833,28 @@ def execute_dispatch(
     log_path = RUNS_DIR / f"{ts}{slug}_{role}_{target_agent}_{uniq}.log"
     prompt_path = RUNS_DIR / f"{ts}{slug}_{role}_{target_agent}_{uniq}.prompt.md"
 
-    use_stdin_prompt = bool(agent_spec.get("stdin_prompt", False))
-    prompt_arg = final_prompt
-    if not use_stdin_prompt and ("\n" in final_prompt or len(final_prompt) > 1000):
-        # Windows .cmd wrapper 会把带换行符的多行参数在首行截断，改为落盘任务文件并传单行绝对路径指令
-        prompt_path.write_text(final_prompt, encoding="utf-8")
-        prompt_arg = (
-            f"请完整读取并直接执行任务文件 {prompt_path} 中的全部要求，"
-            f"严格遵守文件内的目录边界锁与验收标准，无需反问确认，完成后直接汇报修改文件与实测结果。"
-        )
+    def prepare_command(final_prompt: str) -> tuple[bool, list[str]]:
+        use_stdin_prompt = bool(agent_spec.get("stdin_prompt", False))
+        prompt_arg = final_prompt
+        if not use_stdin_prompt and ("\n" in final_prompt or len(final_prompt) > 1000):
+            # Windows .cmd wrapper 会把带换行符的多行参数在首行截断，改为落盘任务文件并传单行绝对路径指令
+            prompt_arg = (
+                f"请完整读取并直接执行任务文件 {prompt_path} 中的全部要求，"
+                f"严格遵守文件内的目录边界锁与验收标准，无需反问确认，完成后直接汇报修改文件与实测结果。"
+            )
 
-    cmd = [
-        binary_path if part == "{bin}" else (prompt_arg if part == "{prompt}" else part)
-        for part in cmd_template
-    ]
-    if cmd and cmd[0] == target_agent and binary_path:
-        cmd[0] = binary_path
+        cmd = [
+            binary_path if part == "{bin}" else (prompt_arg if part == "{prompt}" else part)
+            for part in cmd_template
+        ]
+        if cmd and cmd[0] == target_agent and binary_path:
+            cmd[0] = binary_path
+        return use_stdin_prompt, cmd
 
     eff_timeout = timeout or int(routing.get("default_timeout_seconds", 600))
 
     if dry_run:
+        use_stdin_prompt, cmd = prepare_command(final_prompt)
         return 0, {
             "ok": True,
             "mode": "dry_run",
@@ -729,6 +1868,13 @@ def execute_dispatch(
             "scoped_prompt": final_prompt,
         }
 
+    task_id = task_id or uniq
+    if not title:
+        for line in prompt.splitlines():
+            summary = line.strip().lstrip("#- ").strip()
+            if summary and not (summary.startswith("[") and summary.endswith("]")):
+                title = summary[:36]
+                break
     started = time.time()
     started_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     run_id = f"{plan_id or 'single'}:{task_id or log_path.stem}:{target_agent}:{uniq}"
@@ -741,58 +1887,121 @@ def execute_dispatch(
         "run_id": run_id,
         "plan_id": plan_id,
         "task_id": task_id,
-        "title": title or task_id or role,
+        "title": title or role,
         "role": role,
         "capability": role,
         "agent": target_agent,
         "wave": wave,
         "status": "running",
         "log_file": log_path.name,
-        "owned_files": list(owned_files or []),
+        "owned_files": list(inferred_files),
         "depends_on": list(depends_on or []),
         "started_at": started_str,
         "started_ts": started,
         "pid": None,
     }
-    _save_json_atomic(
-        ACTIVE_RUN_PATH,
-        {
-            "status": "running",
-            "role": role,
-            "agent": target_agent,
-            "task_id": task_id,
-            "plan_id": plan_id,
-            "log_file": log_path.name,
-            "started_at": started_str,
-            "pid": None,
-        },
+    use_worktree = worktree
+    if worktree:
+        active_entry["workspace_mode"] = "worktree"
+    lease = acquire_file_lock(
+        run_id, role, target_agent, [] if worktree else lock_scope, wait_timeout,
+        "fail" if worktree_on_conflict else on_conflict, run_entry=active_entry,
     )
-    _upsert_active_run(active_entry, plan_id=plan_id)
+    if not lease["ok"]:
+        if worktree_on_conflict and lease.get("error_code") in ("LOCK_CONFLICT", "LOCK_DEADLOCK"):
+            use_worktree = True
+            _upsert_active_run(
+                {
+                    "run_id": run_id,
+                    "status": "running",
+                    "blocked_by": [],
+                    "workspace_mode": "worktree",
+                    "error_code": None,
+                    "error": None,
+                },
+                plan_id=plan_id,
+            )
+        else:
+            return 1, dict(lease, run_id=run_id, task_id=task_id, plan_id=plan_id)
+
+    blocked_files = [] if use_worktree else list(lease.get("blocked_files") or [])
+    final_prompt += "\n[当前被其他并发任务锁定的禁碰文件清单]\n"
+    final_prompt += "\n".join(f"- {path}" for path in blocked_files) or "（无）"
+    use_stdin_prompt, cmd = prepare_command(final_prompt)
+    started = time.time()
 
     output_chunks: list[str] = []
     timed_out = False
+    stalled = False
+    codex_wrapped_up = False
+    proc = None
+    out_of_scope_files: list[str] = []
     returncode = -1
     duration = 0.0
     spawn_error: str | None = None
+    last_output_ts = None
+    wt_path: Path | None = None
+    wt_branch: str | None = None
+
+    if use_worktree:
+        wt_res = create_worktree(
+            run_id,
+            list(inferred_files),
+            allow_dirty_base=allow_dirty_base,
+        )
+        if not wt_res.get("ok"):
+            _upsert_active_run(
+                {
+                    "run_id": run_id,
+                    "status": "failed",
+                    "error": wt_res.get("error"),
+                    "error_code": wt_res.get("error_code"),
+                },
+                plan_id=plan_id,
+            )
+            return 1, dict(wt_res, run_id=run_id, task_id=task_id, plan_id=plan_id)
+        wt_path = Path(str(wt_res["worktree_path"]))
+        wt_branch = str(wt_res.get("branch") or "")
+        _upsert_active_run(
+            {
+                "run_id": run_id,
+                "workspace_mode": "worktree",
+                "worktree_path": str(wt_path),
+                "branch": wt_branch,
+                "worktree_status": "running",
+                "status": "running",
+            },
+            plan_id=plan_id,
+        )
 
     popen_kwargs: dict[str, Any] = {
-        "cwd": str(REPO_ROOT),
+        "cwd": str(wt_path) if wt_path is not None else str(REPO_ROOT),
         "stdout": subprocess.PIPE,
         "stderr": subprocess.STDOUT,
-        "stdin": subprocess.PIPE if use_stdin_prompt else subprocess.DEVNULL,
         "text": True,
         "encoding": "utf-8",
         "errors": "replace",
         "bufsize": 1,
     }
+    if not use_stdin_prompt:
+        popen_kwargs["stdin"] = subprocess.DEVNULL
+    else:
+        popen_kwargs["stdin"] = subprocess.PIPE
     if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
         popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
 
     try:
+        before_diff = _dispatch_diff_files(wt_path)
+        prompt_path.write_text(final_prompt, encoding="utf-8")
         with log_path.open("w", encoding="utf-8") as run_fp:
             run_fp.write(header)
             run_fp.flush()
             _append_live_log(header)
+            if wt_path is not None:
+                for warning in wt_res["warnings"]:
+                    log_warning = f"[Worktree] {warning}\n"
+                    run_fp.write(log_warning)
+                    _append_live_log(log_warning)
 
             proc = subprocess.Popen(cmd, **popen_kwargs)
             _save_json_atomic(
@@ -810,41 +2019,115 @@ def execute_dispatch(
             )
             _upsert_active_run({"run_id": run_id, "pid": proc.pid}, plan_id=plan_id)
 
-            if use_stdin_prompt and proc.stdin is not None:
-                prompt_path.write_text(final_prompt, encoding="utf-8")
-                try:
-                    proc.stdin.write(final_prompt)
-                    proc.stdin.close()
-                except Exception:
-                    pass
+            def send_prompt() -> None:
+                if proc.stdin is not None:
+                    try:
+                        with proc.stdin:
+                            proc.stdin.write(final_prompt)
+                    except (OSError, ValueError):
+                        pass
+
+            execution_start = time.monotonic()
+            last_output = execution_start
+            next_heartbeat = execution_start
+            has_output = threading.Event()
 
             def _pump_output() -> None:
+                nonlocal last_output, last_output_ts
                 assert proc.stdout is not None
                 tag = f"{task_id}:" if task_id else ""
                 prefix = f"[{tag}{role}->{target_agent}] "
-                for line in proc.stdout:
-                    output_chunks.append(line)
-                    run_fp.write(line)
-                    run_fp.flush()
-                    _append_live_log(prefix + line)
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                with proc.stdout:
+                    while chunk := os.read(proc.stdout.fileno(), 8192):
+                        last_output = time.monotonic()
+                        last_output_ts = time.time()
+                        has_output.set()
+                        text = decoder.decode(chunk)
+                        output_chunks.append(text)
+                        run_fp.write(text)
+                        run_fp.flush()
+                        _append_live_log(prefix + text)
+                    text = decoder.decode(b"", final=True)
+                    output_chunks.append(text)
+                    run_fp.write(text)
 
             reader = threading.Thread(target=_pump_output, daemon=True)
             reader.start()
+            if use_stdin_prompt:
+                threading.Thread(target=send_prompt, daemon=True).start()
 
-            try:
-                returncode = proc.wait(timeout=eff_timeout)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                proc.kill()
-                returncode = 124
-            finally:
-                reader.join(timeout=5)
+            codex_seen_tokens = False
+            while proc.poll() is None:
+                now = time.monotonic()
+                if now >= next_heartbeat or has_output.is_set():
+                    has_output.clear()
+                    _upsert_active_run({
+                        "run_id": run_id,
+                        "heartbeat_ts": time.time(),
+                        "last_output_ts": last_output_ts,
+                    }, plan_id=plan_id)
+                    next_heartbeat = now + 10
+                elapsed = now - execution_start
+                idle = now - last_output
+                if target_agent == "codex" and not codex_seen_tokens:
+                    codex_seen_tokens = _codex_tokens_used_seen(output_chunks)
+                codex_network_stall = (
+                    target_agent == "codex" and _codex_network_stalled(output_chunks)
+                )
+                if (
+                    target_agent == "codex"
+                    and codex_seen_tokens
+                    and idle >= _CODEX_WRAP_UP_IDLE_SECONDS
+                ):
+                    # Codex 已输出 tokens used 后闲置，按正常完成收口，避免白等超时报 124
+                    timed_out = False
+                    stalled = False
+                    codex_wrapped_up = True
+                    _terminate_process_tree(proc)
+                    with contextlib.suppress(Exception):
+                        proc.wait(timeout=5)
+                    break
+                if (
+                    codex_network_stall
+                    and idle >= _CODEX_NETWORK_FAIL_IDLE_SECONDS
+                ):
+                    # 网络断连重连卡死：快速失败触发 Failover，无需干等 180s
+                    timed_out = False
+                    stalled = True
+                    _terminate_process_tree(proc)
+                    with contextlib.suppress(Exception):
+                        proc.wait(timeout=5)
+                    break
+                if elapsed >= eff_timeout or idle >= idle_timeout:
+                    timed_out = elapsed >= eff_timeout
+                    stalled = not timed_out
+                    _terminate_process_tree(proc)
+                    with contextlib.suppress(Exception):
+                        proc.wait(timeout=5)
+                    break
+                wait_budget = min(0.25, eff_timeout - elapsed, idle_timeout - idle)
+                if target_agent == "codex" and codex_seen_tokens:
+                    wait_budget = min(wait_budget, max(0.05, _CODEX_WRAP_UP_IDLE_SECONDS - idle))
+                if codex_network_stall:
+                    wait_budget = min(
+                        wait_budget, max(0.05, _CODEX_NETWORK_FAIL_IDLE_SECONDS - idle)
+                    )
+                try:
+                    proc.wait(timeout=max(0.05, wait_budget))
+                except subprocess.TimeoutExpired:
+                    pass
+            reader.join(timeout=5)
+            if codex_wrapped_up:
+                returncode = 0
+            else:
+                returncode = 124 if timed_out else 1 if stalled else proc.returncode
 
             duration = round(time.time() - started, 2)
             ended_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             footer = (
                 f"\n-------------------- [{ended_str}] "
-                f"{'执行超时' if timed_out else ('执行完成' if returncode == 0 else f'执行异常(exit={returncode})')} "
+                f"{'无输出卡死' if stalled else '执行超时' if timed_out else ('执行完成' if returncode == 0 else f'执行异常(exit={returncode})')} "
                 f"耗时 {duration}s --------------------\n"
             )
             run_fp.write(footer)
@@ -856,8 +2139,38 @@ def execute_dispatch(
         returncode = -1
         _append_live_log(f"[{role}->{target_agent}] 启动进程异常: {spawn_error}\n")
     finally:
-        final_status = "timeout" if timed_out else ("done" if returncode == 0 else "failed")
+        if proc is not None and proc.poll() is None:
+            _terminate_process_tree(proc)
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=5)
+        if proc is not None:
+            out_of_scope_files = sorted(
+                path for path in _dispatch_diff_files(wt_path) - before_diff
+                if any(not _files_overlap([path], scope) for scope in (role_scope, lock_scope) if scope)
+            )
+        final_status = "stalled" if stalled else "timeout" if timed_out else (
+            "done" if returncode == 0 else "failed"
+        )
         ended_now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        wt_update: dict[str, Any] = {}
+        if use_worktree and wt_path is not None and returncode == 0:
+            changed_files = _worktree_changed_files(wt_path)
+            diff_stat = _worktree_diff_stat(wt_path)
+            wt_update = {
+                "changed_files": changed_files,
+                "diff_stat": diff_stat,
+                "worktree_status": "ready_to_merge" if changed_files else "clean",
+                "workspace_mode": "worktree",
+                "worktree_path": str(wt_path),
+                "branch": wt_branch,
+            }
+        elif use_worktree and wt_path is not None:
+            wt_update = {
+                "workspace_mode": "worktree",
+                "worktree_path": str(wt_path),
+                "branch": wt_branch,
+                "worktree_status": "failed" if final_status != "done" else "running",
+            }
         _save_json_atomic(
             ACTIVE_RUN_PATH,
             {
@@ -880,6 +2193,9 @@ def execute_dispatch(
                 "ended_at": ended_now,
                 "duration_seconds": duration,
                 "returncode": returncode,
+                "out_of_scope_files": out_of_scope_files,
+                "last_output_ts": last_output_ts,
+                **wt_update,
                 **({"error": spawn_error} if spawn_error else {}),
             },
             plan_id=plan_id,
@@ -900,6 +2216,21 @@ def execute_dispatch(
             "duration_seconds": duration,
             "log_file": str(log_path),
             "output_tail": full_output.strip()[-2000:],
+            "out_of_scope_files": out_of_scope_files,
+        }
+
+    if stalled:
+        with log_path.open(encoding="utf-8", errors="replace") as log:
+            tail_lines = collections.deque(log, maxlen=20)
+        return returncode, {
+            "ok": False, "mode": "dispatch_cli", "run_id": run_id,
+            "role": role, "task_id": task_id, "plan_id": plan_id,
+            "assigned_to": target_agent, "returncode": returncode,
+            "error_code": "STALLED_NO_OUTPUT",
+            "error": f"连续 {idle_timeout:g} 秒无输出",
+            "duration_seconds": duration, "log_file": str(log_path),
+            "output_tail": "".join(tail_lines).rstrip(),
+            "out_of_scope_files": out_of_scope_files,
         }
 
     if timed_out:
@@ -916,6 +2247,7 @@ def execute_dispatch(
             "duration_seconds": duration,
             "log_file": str(log_path),
             "output_tail": full_output.strip()[-2000:],
+            "out_of_scope_files": out_of_scope_files,
         }
 
     tail = full_output.strip()[-2500:]
@@ -937,6 +2269,7 @@ def execute_dispatch(
             "duration_seconds": duration,
             "log_file": str(log_path),
             "output_tail": tail,
+            "out_of_scope_files": out_of_scope_files,
         }
     return (0 if returncode == 0 else returncode), {
         "ok": returncode == 0,
@@ -950,6 +2283,7 @@ def execute_dispatch(
         "duration_seconds": duration,
         "log_file": str(log_path),
         "output_tail": tail,
+        "out_of_scope_files": out_of_scope_files,
     }
 
 
@@ -1083,95 +2417,33 @@ def _build_candidate_pool(
     agents: dict[str, Any],
     routing: dict[str, Any],
     prefer_overrides: dict[str, Any],
-    complexity: str = "medium",
 ) -> list[str]:
-    candidates: list[str] = []
-    seen: set[str] = set()
-
-    def _add(aid: str) -> None:
-        if aid and aid not in seen:
-            seen.add(aid)
-            candidates.append(aid)
-
-    def _is_eligible_cli(aid: str, require_cap: bool = True) -> bool:
-        info = agents.get(aid)
-        if not info or info.get("disabled"):
-            return False
-        if not info.get("can_dispatch"):
-            return False
-        if require_cap and capability != "general":
-            return capability in (info.get("capabilities") or [])
-        return True
-
-    # 1. 任务显式 preferred_agent 优先
-    if preferred_agent and str(preferred_agent).strip():
-        pref = str(preferred_agent).strip()
-        if pref == "self" or pref == active_host:
-            _add(active_host)
-        elif _is_eligible_cli(pref, require_cap=False):
-            _add(pref)
-
-    # 2. routing.json 中与 capability 同名角色的 prefer 顺序（支持本机覆盖）
     role_spec = (routing.get("roles") or {}).get(capability) or {}
-    prefer_list = prefer_overrides.get(capability) or role_spec.get("prefer") or []
-    for cand in prefer_list:
-        if cand == "self" or cand == active_host:
-            host_info = agents.get(active_host)
-            if not host_info or not host_info.get("disabled"):
-                _add(active_host)
-            continue
-        if _is_eligible_cli(cand, require_cap=True):
-            _add(cand)
-
-    # 3. 动态补充：所有未禁用且具备该能力的在线外部 CLI，以及当前总控主体兜底
-    for aid in agents:
-        if aid == active_host:
-            continue
-        if _is_eligible_cli(aid, require_cap=True):
-            _add(aid)
-
-    _add(active_host)
-    return _rank_candidates(candidates, complexity, preferred_agent, active_host, agents)
-
-
-def _rank_candidates(
-    candidates: list[str],
-    complexity: str,
-    preferred_agent: str | None,
-    active_host: str,
-    agents: dict[str, Any],
-) -> list[str]:
-    """按复杂度×水位×冷却重排候选（稳定排序；全 green 且无冷却时顺序不变）。"""
-    now_ts = time.time()
-
-    def _info(aid: str) -> dict[str, Any]:
-        return agents.get(aid) or {}
-
-    def _cooling(aid: str) -> bool:
-        info = _info(aid)
-        return bool(info.get("in_cooldown")) or float(info.get("cooldown_until") or 0.0) > now_ts
-
-    def _rank(aid: str) -> int:
-        return _QUOTA_RANK.get(str(_info(aid).get("quota_level") or "green"), 0)
-
-    live = [aid for aid in candidates if not _cooling(aid)]
-    if not live:
-        live = [active_host]
-    cx = complexity if complexity in COMPLEXITY_LEVELS else "medium"
-    if cx == "high":
-        key = lambda aid: 1 if _rank(aid) >= 2 else 0  # noqa: E731  仅 red 降级，yellow 仍保障旗舰
-    elif cx == "low":
-        key = lambda aid: (_rank(aid), 0 if aid == active_host else 1)  # noqa: E731  低耗池优先
-    else:
-        key = _rank  # 优先 green，yellow 溢出分流
-    ranked = sorted(live, key=key)
-    pref = str(preferred_agent or "").strip()
-    if pref == "self":
-        pref = active_host
-    if pref in live and cx == "high":
-        ranked.remove(pref)
-        ranked.insert(0, pref)
+    prefer_list = prefer_overrides.get(capability) or role_spec.get("prefer") or ["self"]
+    ordered = dict.fromkeys(
+        active_host if aid == "self" else aid
+        for aid in [preferred_agent, *prefer_list, *agents]
+    )
+    candidates = [
+        aid for aid in ordered
+        if aid in agents
+        and (capability == "general" or capability in (agents[aid].get("capabilities") or []))
+    ]
+    ranked = _rank_candidates(candidates, agents)
+    preferred = active_host if preferred_agent == "self" else preferred_agent
+    if preferred in ranked:
+        ranked.remove(preferred)
+        ranked.insert(0, preferred)
     return ranked
+
+
+def _rank_candidates(candidates: list[str], agents: dict[str, Any]) -> list[str]:
+    """按动态权重降序排列，同分保留候选原始顺序。"""
+    return sorted(
+        (aid for aid in candidates if _is_routable(agents[aid])),
+        key=lambda aid: agents[aid]["effective_weight"],
+        reverse=True,
+    )
 
 
 def schedule_plan(plan_spec: dict[str, Any], host: str | None = None) -> dict[str, Any]:
@@ -1318,8 +2590,10 @@ def schedule_plan(plan_spec: dict[str, Any], host: str | None = None) -> dict[st
                 agents=agents,
                 routing=routing,
                 prefer_overrides=prefer_overrides,
-                complexity=t["complexity"],
             )
+
+            if not candidates:
+                return {"ok": False, "error": f"任务 {tid} 的 [{cap}] 当前无可用候选"}
 
             chosen_agent: str | None = None
             overflowed = False
@@ -1333,16 +2607,10 @@ def schedule_plan(plan_spec: dict[str, Any], host: str | None = None) -> dict[st
             all_full = False
             if chosen_agent is None:
                 all_full = True
-                if candidates:
-                    chosen_agent = min(
-                        candidates,
-                        key=lambda aid: (
-                            wave_load.get(aid, 0) / max(1, int(agents.get(aid, {}).get("max_concurrency", 2))),
-                            candidates.index(aid),
-                        ),
-                    )
-                else:
-                    chosen_agent = active_host
+                chosen_agent = min(
+                    candidates,
+                    key=lambda aid: wave_load[aid] / agents[aid]["max_concurrency"],
+                )
 
             wave_load[chosen_agent] = wave_load.get(chosen_agent, 0) + 1
             total_assigned[chosen_agent] = total_assigned.get(chosen_agent, 0) + 1
@@ -1378,6 +2646,7 @@ def schedule_plan(plan_spec: dict[str, Any], host: str | None = None) -> dict[st
                 "fallback_candidates": fallback_candidates,
                 "slot_usage": f"{cur_used}/{chosen_max}",
                 "decision_reason": reason,
+                "decision_trace": [f"{aid}: 动态权重 {agents[aid]['effective_weight']:.2f}" for aid in candidates],
             })
 
         scheduled_waves.append({
@@ -1475,76 +2744,89 @@ def run_plan(
     probe_map = probe_agents(host=active_host)["agents"]
     routing = load_routing()
 
+    override = load_local_override()
+    prefer_overrides = override.get("role_prefer_overrides") or {}
+    load_summary = scheduled["agent_load_summary"]
+    for info in load_summary.values():
+        info["assigned"] = 0
+
     pending_host_tasks: list[dict[str, Any]] = []
     boundary_violations: list[dict[str, Any]] = []
     wave_results: list[dict[str, Any]] = []
-    all_ok = True
+    tasks = {t["id"]: t for wave in scheduled["waves"] for t in wave["tasks"]}
+    pending = dict(tasks)
+    outcomes: dict[str, dict[str, Any]] = {}
+    attempts: dict[str, list[dict[str, Any]]] = {tid: [] for tid in tasks}
+    last_results: dict[str, tuple[int, dict[str, Any]]] = {}
+    prompts = {tid: _resolve_task_prompt(task) for tid, task in tasks.items()}
+    scopes = {
+        tid: _resolve_lock_scope(
+            (routing.get("roles") or {}).get(task["capability"], {}).get("scope") or [],
+            task["owned_files"], prompts[tid],
+        )
+        for tid, task in tasks.items()
+    }
 
-    def _exec_cli_task(task: dict[str, Any], wave_num: int) -> dict[str, Any]:
-        raw_prompt = _resolve_task_prompt(task)
-        cap = task["capability"]
+    def _record_host_task(t: dict[str, Any]) -> dict[str, Any]:
+        wave_num = t["wave"]
+        raw_prompt = _resolve_task_prompt(t)
+        cap = t["capability"]
         role_scope = (routing.get("roles") or {}).get(cap, {}).get("scope") or []
-        scoped_prompt = _build_scoped_prompt(cap, role_scope, raw_prompt, owned_files=task.get("owned_files"))
+        scoped_prompt = _build_scoped_prompt(cap, role_scope, raw_prompt, owned_files=t.get("owned_files"))
+        now_ts = time.time()
+        now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        host_run_id = f"{plan_id}:{t['id']}:{active_host}"
+        _upsert_active_run(
+            {
+                "run_id": host_run_id,
+                "plan_id": plan_id,
+                "task_id": t["id"],
+                "title": t["title"],
+                "role": cap,
+                "capability": cap,
+                "agent": active_host,
+                "wave": wave_num,
+                "status": "pending_host",
+                "owned_files": list(t.get("owned_files") or []),
+                "depends_on": list(t.get("depends_on") or []),
+                "started_at": now_str,
+                "started_ts": now_ts,
+            },
+            plan_id=plan_id,
+        )
+        host_item = {
+            "id": t["id"],
+            "title": t["title"],
+            "capability": cap,
+            "wave": wave_num,
+            "assigned_to": active_host,
+            "final_agent": active_host,
+            "execution_mode": "host_self",
+            "status": "pending_host",
+            "ok": True,
+            "owned_files": list(t.get("owned_files") or []),
+            "depends_on": list(t.get("depends_on") or []),
+            "scoped_prompt": scoped_prompt,
+            "message": f"请总控主体 [{active_host}] 使用内部子 Agent 并发执行该子任务。",
+        }
+        pending_host_tasks.append(host_item)
+        return host_item
 
-        attempts: list[str] = [task["assigned_to"]]
-        if failover_enabled:
-            for fb in task.get("fallback_candidates") or []:
-                if (
-                    fb != active_host
-                    and probe_map.get(fb, {}).get("can_dispatch")
-                    and not is_in_cooldown(fb)
-                    and fb not in attempts
-                ):
-                    attempts.append(fb)
-
-        failover_history: list[dict[str, Any]] = []
-        last_code = 1
-        last_res: dict[str, Any] = {}
-        final_agent = task["assigned_to"]
-
-        for agent_id in attempts:
-            final_agent = agent_id
-            code, res = execute_dispatch(
-                role=cap,
-                prompt=raw_prompt,
-                host=active_host,
-                forced_agent=agent_id,
-                timeout=task.get("timeout"),
-                dry_run=False,
-                task_id=task["id"],
-                plan_id=plan_id,
-                title=task["title"],
-                owned_files=task.get("owned_files"),
-                depends_on=task.get("depends_on"),
-                wave=wave_num,
-            )
-            last_code = code
-            last_res = res
-            if code == 0 and res.get("ok"):
-                return {
-                    "id": task["id"],
-                    "title": task["title"],
-                    "capability": cap,
-                    "wave": wave_num,
-                    "assigned_to": task["assigned_to"],
-                    "final_agent": final_agent,
-                    "execution_mode": "dispatch_cli",
-                    "status": "done",
-                    "ok": True,
-                    "returncode": 0,
-                    "failover_history": failover_history,
-                    "dispatch_result": res,
-                }
-            failover_history.append({
-                "agent": agent_id,
-                "returncode": code,
-                "error": res.get("error") or res.get("reason") or f"exit={code}",
-            })
-            if not failover_enabled:
-                break
-
+    def _finish_failed_task(
+        task: dict[str, Any], failover_history: list[dict[str, Any]],
+        last_code: int, last_res: dict[str, Any],
+    ) -> dict[str, Any]:
+        cap = task["capability"]
+        wave_num = task["wave"]
+        final_agent = failover_history[-1]["agent"] if failover_history else task["assigned_to"]
+        role_scope = (routing.get("roles") or {}).get(cap, {}).get("scope") or []
+        scoped_prompt = _build_scoped_prompt(cap, role_scope, prompts[task["id"]], owned_files=task["owned_files"])
         # 全部外部 CLI 尝试均失败
-        final_status = "fallback_to_host" if failover_enabled else ("timeout" if last_code == 124 else "failed")
+        host_available = active_host in task["candidate_pool"] and not is_in_cooldown(active_host)
+        if failover_enabled and host_available:
+            final_status = "fallback_to_host"
+        else:
+            final_status = "timeout" if last_code == 124 else "failed"
         now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         fb_run_id = str(last_res.get("run_id") or f"{plan_id}:{task['id']}:fallback")
         _upsert_active_run(
@@ -1582,120 +2864,172 @@ def run_plan(
             "scoped_prompt": scoped_prompt,
         }
 
-    for wave_obj in scheduled["waves"]:
-        wave_num = int(wave_obj["wave"])
-        wave_tasks = wave_obj["tasks"]
-        before_files = _git_status_files()
-
-        cli_tasks = [t for t in wave_tasks if t["execution_mode"] == "dispatch_cli"]
-        host_tasks = [t for t in wave_tasks if t["execution_mode"] == "host_self"]
-
-        task_outcomes_by_id: dict[str, dict[str, Any]] = {}
-
-        # 1. 登记 host_self 任务为 pending_host（交由总控主体使用内部子 Agent 并行执行）
-        for t in host_tasks:
-            raw_prompt = _resolve_task_prompt(t)
-            cap = t["capability"]
-            role_scope = (routing.get("roles") or {}).get(cap, {}).get("scope") or []
-            scoped_prompt = _build_scoped_prompt(cap, role_scope, raw_prompt, owned_files=t.get("owned_files"))
-            now_ts = time.time()
-            now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            host_run_id = f"{plan_id}:{t['id']}:{active_host}"
-            _upsert_active_run(
-                {
-                    "run_id": host_run_id,
-                    "plan_id": plan_id,
-                    "task_id": t["id"],
-                    "title": t["title"],
-                    "role": cap,
-                    "capability": cap,
-                    "agent": active_host,
-                    "wave": wave_num,
-                    "status": "pending_host",
-                    "owned_files": list(t.get("owned_files") or []),
-                    "depends_on": list(t.get("depends_on") or []),
-                    "started_at": now_str,
-                    "started_ts": now_ts,
-                },
-                plan_id=plan_id,
-            )
-            host_item = {
-                "id": t["id"],
-                "title": t["title"],
-                "capability": cap,
-                "wave": wave_num,
-                "assigned_to": active_host,
-                "final_agent": active_host,
-                "execution_mode": "host_self",
-                "status": "pending_host",
-                "ok": True,
-                "owned_files": list(t.get("owned_files") or []),
-                "depends_on": list(t.get("depends_on") or []),
-                "scoped_prompt": scoped_prompt,
-                "message": f"请总控主体 [{active_host}] 使用内部子 Agent 并发执行该子任务。",
-            }
-            pending_host_tasks.append(host_item)
-            task_outcomes_by_id[t["id"]] = host_item
-
-        # 2. 多线程并发执行本波次所有 dispatch_cli 任务
-        if cli_tasks:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(cli_tasks)) as pool:
-                future_map = {pool.submit(_exec_cli_task, t, wave_num): t["id"] for t in cli_tasks}
-                for fut in concurrent.futures.as_completed(future_map):
-                    tid = future_map[fut]
-                    outcome = fut.result()
-                    task_outcomes_by_id[tid] = outcome
-                    if not outcome.get("ok"):
-                        all_ok = False
-                        if outcome.get("status") == "fallback_to_host":
-                            pending_host_tasks.append({
-                                "id": outcome["id"],
-                                "title": outcome["title"],
-                                "capability": outcome["capability"],
-                                "wave": wave_num,
-                                "assigned_to": active_host,
-                                "status": "fallback_to_host",
-                                "owned_files": next(
-                                    (x["owned_files"] for x in cli_tasks if x["id"] == tid), []
-                                ),
-                                "failover_history": outcome.get("failover_history") or [],
-                                "scoped_prompt": outcome.get("scoped_prompt") or "",
-                                "message": f"所有外部 CLI 均执行失败，已降级由总控主体 [{active_host}] 兜底。",
-                            })
-
-        # 3. 波次后 git 文件边界越界核查
-        after_files = _git_status_files()
-        new_changed = sorted(
-            f for f in (after_files - before_files)
-            if not f.startswith(".agent-hub/runs/")
+    def _dispatch_task(task: dict[str, Any], agent: str) -> tuple[int, dict[str, Any]]:
+        return execute_dispatch(
+            role=task["capability"], prompt=prompts[task["id"]], host=active_host,
+            forced_agent=agent, timeout=task["timeout"], task_id=task["id"],
+            plan_id=plan_id, title=task["title"], owned_files=task["owned_files"],
+            depends_on=task["depends_on"], wave=task["wave"],
         )
-        wave_owned: list[str] = []
-        for t in wave_tasks:
-            for fpat in t.get("owned_files") or []:
-                if fpat and fpat not in wave_owned:
-                    wave_owned.append(fpat)
 
-        wave_violations: list[dict[str, Any]] = []
-        if wave_owned and new_changed:
-            for changed_file in new_changed:
-                if not _files_overlap([changed_file], wave_owned):
-                    violation = {
-                        "wave": wave_num,
-                        "file": changed_file,
-                        "allowed_owned_files": list(wave_owned),
-                        "message": f"Wave {wave_num} 变动文件 {changed_file} 超出本波次声明的 owned_files 范围",
+    def _result(task: dict[str, Any], agent: str, code: int, res: dict[str, Any]) -> dict[str, Any]:
+        ok = code == 0 and bool(res.get("ok"))
+        return {
+            "id": task["id"], "title": task["title"], "capability": task["capability"],
+            "wave": task["wave"], "assigned_to": task["assigned_to"],
+            "final_agent": agent, "execution_mode": "dispatch_cli",
+            "status": "done" if ok else "failed", "ok": ok, "returncode": code,
+            "failover_history": attempts[task["id"]], "dispatch_result": res,
+        }
+
+    before_files = _git_status_files()
+    running: dict[concurrent.futures.Future, tuple[str, str]] = {}
+    max_workers = sum(info["max_concurrency"] for aid, info in load_summary.items()
+                      if probe_map.get(aid, {}).get("can_dispatch"))
+    wait_deadline = None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
+        while pending or running:
+            completed_count = len(outcomes)
+            live_runs = [
+                run for run in load_active_runs(limit=200)["runs"]
+                if run.get("status") == "running" and run.get("plan_id") != plan_id
+                and _lease_is_live(run, time.time())
+            ]
+            slots = collections.Counter(run.get("agent") for run in live_runs)
+            slots.update(agent for _, agent in running.values())
+            locked_scopes = [_run_lock_scope(run) for run in live_runs]
+            locked_scopes.extend(scopes[tid] for tid, _ in running.values())
+
+            for tid, task in list(pending.items()):
+                if any(dep not in outcomes for dep in task["depends_on"]):
+                    continue
+                if any(_files_overlap(scopes[tid], scope) for scope in locked_scopes):
+                    continue
+
+                preferred = task["preferred_agent"]
+                candidates = _build_candidate_pool(
+                    task["capability"], preferred, active_host, probe_map, routing,
+                    prefer_overrides,
+                )
+                candidates = [aid for aid in candidates if not is_in_cooldown(aid)]
+                external = [aid for aid in candidates if aid != active_host]
+                history = attempts[tid]
+                attempted = {entry["agent"] for entry in history}
+                unfinished = [dep for dep in task["depends_on"] if outcomes[dep]["status"] != "done"]
+
+                # Keep a record when a candidate from the preview has since cooled down.
+                for aid in task["candidate_pool"]:
+                    if aid != active_host and aid not in attempted and aid not in external and is_in_cooldown(aid):
+                        history.append({"agent": aid, "returncode": None, "error": "冷却中，跳过"})
+                        attempted.add(aid)
+
+                if not unfinished and not history and candidates and candidates[0] == active_host:
+                    outcomes[tid] = _record_host_task(task)
+                    load_summary[active_host]["assigned"] += 1
+                    del pending[tid]
+                    continue
+
+                available = []
+                for aid in external:
+                    if aid in attempted:
+                        continue
+                    if is_in_cooldown(aid):
+                        history.append({"agent": aid, "returncode": None, "error": "冷却中，跳过"})
+                    else:
+                        available.append(aid)
+                if unfinished and (available or not history):
+                    outcomes[tid] = {
+                        **_result(task, task["assigned_to"], 1, {
+                            "error_code": "DEPENDENCY_BLOCKED",
+                            "error": f"前置任务尚未成功完成：{', '.join(unfinished)}",
+                        }),
+                        "status": "blocked_dependency",
                     }
-                    wave_violations.append(violation)
-                    boundary_violations.append(violation)
+                    del pending[tid]
+                    continue
+                if not available or (history and not failover_enabled):
+                    last_code, last_res = last_results.get(tid, (1, {}))
+                    outcome = _finish_failed_task(task, history, last_code, last_res)
+                    outcomes[tid] = outcome
+                    if outcome["status"] == "fallback_to_host":
+                        pending_host_tasks.append({
+                            **outcome, "assigned_to": active_host,
+                            "owned_files": task["owned_files"],
+                            "depends_on": task["depends_on"],
+                            "message": f"所有外部 CLI 均执行失败，已降级由总控主体 [{active_host}] 兜底。",
+                        })
+                    del pending[tid]
+                    continue
 
-        ordered_outcomes = [task_outcomes_by_id[t["id"]] for t in wave_tasks if t["id"] in task_outcomes_by_id]
+                agent = next((aid for aid in available
+                              if slots[aid] < load_summary[aid]["max_concurrency"]), None)
+                if agent is None:
+                    continue
+                if not history:
+                    task["assigned_to"] = agent
+                slots[agent] += 1
+                load_summary[agent]["assigned"] += 1
+                locked_scopes.append(scopes[tid])
+                running[pool.submit(_dispatch_task, task, agent)] = (tid, agent)
+                del pending[tid]
+
+            if running:
+                wait_deadline = None
+                done, _ = concurrent.futures.wait(
+                    running, timeout=0.25 if pending and live_runs else None,
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+                for future in done:
+                    tid, agent = running.pop(future)
+                    task = tasks[tid]
+                    code, res = future.result()
+                    if (code == 0 and res.get("ok")) or res.get("error_code") in {"LOCK_CONFLICT", "LOCK_DEADLOCK"}:
+                        outcomes[tid] = _result(task, agent, code, res)
+                        continue
+                    attempts[tid].append({
+                        "agent": agent, "returncode": code,
+                        "error": res.get("error") or res.get("reason") or f"exit={code}",
+                    })
+                    last_results[tid] = (code, res)
+                    pending[tid] = task
+            elif pending and len(outcomes) == completed_count:
+                # External runs can release slots or leases while the local queue is idle.
+                if wait_deadline is None:
+                    wait_deadline = time.monotonic() + 60
+                elif time.monotonic() >= wait_deadline:
+                    for tid, task in pending.items():
+                        outcomes[tid] = _result(task, task["assigned_to"], 1, {
+                            "error_code": "LOCK_CONFLICT", "error": "等待空闲槽位或文件租约超时",
+                        })
+                    pending.clear()
+                else:
+                    time.sleep(0.1)
+
+    new_changed = sorted(
+        f for f in _git_status_files() - before_files if not f.startswith(".agent-hub/runs/")
+    )
+    owned = list(dict.fromkeys(path for task in tasks.values() for path in task["owned_files"]))
+    for wave_obj in scheduled["waves"]:
+        wave_num = wave_obj["wave"]
+        wave_outcomes = [outcomes[t["id"]] for t in wave_obj["tasks"]]
+        wave_changed = [f for f in new_changed if any(
+            _files_overlap([f], t["owned_files"]) for t in wave_obj["tasks"]
+        )]
+        violations = []
+        if wave_num == 1 and owned:
+            for path in new_changed:
+                if not _files_overlap([path], owned):
+                    wave_changed.append(path)
+                    violations.append({
+                        "wave": wave_num, "file": path, "allowed_owned_files": owned,
+                        "message": f"变动文件 {path} 超出计划声明的 owned_files 范围",
+                    })
+        boundary_violations.extend(violations)
         wave_results.append({
-            "wave": wave_num,
-            "tasks": ordered_outcomes,
-            "new_changed_files": new_changed,
-            "boundary_violations": wave_violations,
+            "wave": wave_num, "tasks": wave_outcomes,
+            "new_changed_files": wave_changed, "boundary_violations": violations,
         })
-
+    all_ok = all(outcome["ok"] for outcome in outcomes.values())
     result = {
         "ok": all_ok,
         "mode": "run_plan",
@@ -1707,7 +3041,7 @@ def run_plan(
         "pending_host_tasks": pending_host_tasks,
         "auto_serialized_conflicts": scheduled["auto_serialized_conflicts"],
         "boundary_violations": boundary_violations,
-        "agent_load_summary": scheduled["agent_load_summary"],
+        "agent_load_summary": load_summary,
     }
     return (0 if all_ok else 1), result
 
@@ -1797,11 +3131,15 @@ def cmd_plan(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(plan, ensure_ascii=False, indent=2))
         return 0
-    workers = ", ".join(plan["online_cli_workers"]) if plan["online_cli_workers"] else "无（全部由总控主体兜底）"
+    workers = ", ".join(plan["online_cli_workers"]) if plan["online_cli_workers"] else "无"
     print(f"=== {plan['project']} 智能路由计划 | 机器: {plan['machine_label']} | 总控主体: {plan['host']} ===")
     print(f"可自动派单的外部 CLI Workers: {workers}\n")
     for role_id, item in plan["assignments"].items():
-        mode_zh = "外部CLI自动派单" if item["execution_mode"] == "dispatch_cli" else "总控主体自身/子Agent执行"
+        mode_zh = {
+            "dispatch_cli": "外部CLI自动派单",
+            "host_self": "总控主体自身/子Agent执行",
+            "unavailable": "无可用候选",
+        }[item["execution_mode"]]
         print(f"[{role_id}] {item['title']}")
         print(f"  -> 分配给: {item['assigned_to']} ({mode_zh})")
         print(f"  -> 目录锁: {', '.join(item['scope'])}")
@@ -1874,6 +3212,15 @@ def cmd_config(args: argparse.Namespace) -> int:
         print(f"已更新 [{args.agent}] 最大并发槽位为: {n}")
         return 0
 
+    if action == "set-external-first":
+        try:
+            set_external_first(args.enabled == "true")
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        print(f"external_first={args.enabled}")
+        return 0
+
     if action == "set-quota":
         try:
             set_quota_level(args.agent, args.level)
@@ -1935,9 +3282,56 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         forced_agent=args.agent,
         timeout=args.timeout,
         dry_run=args.dry_run,
+        title=args.title,
+        task_id=args.task_id,
+        owned_files=[path for group in args.owned_files for raw in group.split(",")
+                     if (path := raw.strip())],
+        wait_timeout=args.wait_timeout,
+        on_conflict=args.on_conflict,
+        idle_timeout=args.idle_timeout,
+        worktree=bool(getattr(args, "worktree", False)),
+        worktree_on_conflict=bool(getattr(args, "worktree_on_conflict", False)),
+        allow_dirty_base=bool(getattr(args, "allow_dirty_base", False)),
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return code
+
+
+def cmd_worktree(args: argparse.Namespace) -> int:
+    action = args.worktree_action
+    if action == "list":
+        items = list_worktrees()
+        if args.json:
+            print(json.dumps({"ok": True, "worktrees": items}, ensure_ascii=False, indent=2))
+        else:
+            if not items:
+                print("（无 Worktree 记录）")
+            for item in items:
+                print(
+                    f"- {item.get('run_id')} | status={item.get('worktree_status')} | "
+                    f"exists={item.get('exists')} | branch={item.get('branch')} | "
+                    f"changed={len(item.get('changed_files') or [])}"
+                )
+        return 0
+
+    if action == "prune":
+        res = prune_worktrees()
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+
+    run_id = args.run_id
+    if not run_id:
+        print(json.dumps({"ok": False, "error": "merge/discard 需要 run_id"}, ensure_ascii=False))
+        return 2
+
+    if action == "merge":
+        res = merge_worktree(run_id)
+    elif action == "discard":
+        res = discard_worktree(run_id)
+    else:
+        res = {"ok": False, "error": f"未知 worktree 动作: {action}"}
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
 
 
 def _load_plan_file(plan_file: str) -> tuple[dict[str, Any] | None, str | None]:
@@ -2035,6 +3429,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_scon = cfg_sub.add_parser("set-concurrency", help="配置某个 Agent 的最大并发槽位（1~8）")
     p_scon.add_argument("agent")
     p_scon.add_argument("concurrency", type=int)
+    p_ef = cfg_sub.add_parser("set-external-first", help="设置是否优先使用外部 CLI")
+    p_ef.add_argument("--enabled", required=True, choices=("true", "false"))
     p_sq = cfg_sub.add_parser("set-quota", help="设置某个 Agent 的额度水位（green/yellow/red）")
     p_sq.add_argument("--agent", required=True)
     p_sq.add_argument("--level", required=True, choices=list(QUOTA_LEVELS))
@@ -2054,11 +3450,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_disp.add_argument("--role", required=True, help="目标角色")
     p_disp.add_argument("--host", default=None, help="指定总控主体 ID")
     p_disp.add_argument("--agent", default=None, help="可选：强制指定某个外部 Agent")
+    p_disp.add_argument("--title", help="任务卡片标题")
+    p_disp.add_argument("--task-id", help="任务 ID")
     p_disp.add_argument("--prompt", default=None, help="任务描述文本")
     p_disp.add_argument("--prompt-file", default=None, help="从文件读取任务描述")
     p_disp.add_argument("--timeout", type=int, default=None, help="超时时间（秒）")
+    p_disp.add_argument("--owned-files", action="append", default=[], help="独占文件路径，支持逗号分隔或重复传入")
+    p_disp.add_argument("--wait-timeout", type=float, default=60.0, help="等锁超时（秒）")
+    p_disp.add_argument("--on-conflict", choices=("wait", "fail"), default="wait")
+    p_disp.add_argument("--idle-timeout", type=float, default=180.0, help="无输出超时（秒）")
+    p_disp.add_argument("--worktree", action="store_true", help="启用 Git Worktree 物理隔离工作区")
+    p_disp.add_argument(
+        "--worktree-on-conflict",
+        action="store_true",
+        help="文件锁冲突时自动降级到 Worktree 隔离执行",
+    )
+    p_disp.add_argument(
+        "--allow-dirty-base",
+        action="store_true",
+        help="允许在主仓脏工作区上创建 Worktree",
+    )
     p_disp.add_argument("--dry-run", action="store_true", help="仅预演命令与路由")
     p_disp.set_defaults(func=cmd_dispatch)
+
+    p_wt = sub.add_parser("worktree", help="管理 Git Worktree 物理隔离工作区")
+    p_wt.add_argument(
+        "worktree_action",
+        choices=("list", "merge", "discard", "prune"),
+        help="list|merge|discard|prune",
+    )
+    p_wt.add_argument("run_id", nargs="?", default=None, help="merge/discard 所需的 run_id")
+    p_wt.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_wt.set_defaults(func=cmd_worktree)
 
     p_sched = sub.add_parser("schedule", help="对多子任务 DAG 计划执行动态选将、冲突串行与负载均衡预演")
     p_sched.add_argument("--plan-file", required=True, help="DAG 计划 JSON 文件路径")
@@ -2066,7 +3489,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sched.add_argument("--json", action="store_true", help="以 JSON 格式输出")
     p_sched.set_defaults(func=cmd_schedule)
 
-    p_runp = sub.add_parser("run-plan", help="按波次多线程并发执行 DAG 计划（含 Auto-Failover 与边界核查）")
+    p_runp = sub.add_parser("run-plan", help="按依赖与空闲槽位动态执行 DAG 计划（含故障转移与边界核查）")
     p_runp.add_argument("--plan-file", required=True, help="DAG 计划 JSON 文件路径")
     p_runp.add_argument("--host", default=None, help="指定总控主体 ID")
     p_runp.add_argument("--dry-run", action="store_true", help="仅做调度预演不实际拉起子进程")

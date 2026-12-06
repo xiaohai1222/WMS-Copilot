@@ -104,6 +104,90 @@ function Test-TcpPort {
     }
 }
 
+function Sync-PythonPackage {
+    param(
+        [string]$PackageName,
+        [string]$PackageDir,
+        [string]$VenvDir,
+        [string]$SystemPython,
+        [string[]]$LockProcessNames = @()
+    )
+
+    $venvPy = Join-Path $VenvDir 'Scripts\python.exe'
+    $venvCreated = $false
+    if (-not (Test-Path -LiteralPath $venvPy)) {
+        Write-Host ("[安装] 创建 " + $PackageName + "/.venv 并同步依赖...")
+        & $SystemPython -m venv $VenvDir
+        if ($LASTEXITCODE -ne 0) {
+            throw ("创建 " + $PackageName + " venv 失败")
+        }
+        $venvCreated = $true
+    }
+
+    $pyprojectPath = Join-Path $PackageDir 'pyproject.toml'
+    $hashFile = Join-Path $VenvDir '.deps_hash'
+    $currentHash = $null
+    if (Test-Path -LiteralPath $pyprojectPath) {
+        $currentHash = (Get-FileHash -LiteralPath $pyprojectPath -Algorithm SHA256).Hash
+    }
+
+    if ((-not $venvCreated) -and $currentHash -and (Test-Path -LiteralPath $hashFile)) {
+        $savedHash = Get-Content -LiteralPath $hashFile -Raw -Encoding UTF8
+        if ($null -ne $savedHash) {
+            $savedHash = $savedHash.Trim()
+        }
+        if ($savedHash -eq $currentHash) {
+            Write-Host ("[跳过] " + $PackageName + " 依赖无变更（pyproject.toml 未变化）") -ForegroundColor DarkGray
+            return
+        }
+    }
+
+    if ((-not $venvCreated) -and ($LockProcessNames.Count -gt 0)) {
+        foreach ($procName in $LockProcessNames) {
+            $running = Get-Process -Name $procName -ErrorAction SilentlyContinue | Where-Object {
+                (-not $_.Path) -or ($_.Path -like ($VenvDir + '*'))
+            }
+            if ($running) {
+                Write-Host ("[警告] 检测到 wms-mcp.exe 正在运行导致文件占用，请先在 dev-control 停止服务后再重新同步，或使用 -SkipDeps 参数跳过依赖安装（已跳过 " + $PackageName + " 依赖更新，继续后续步骤）。") -ForegroundColor Yellow
+                return
+            }
+        }
+    }
+
+    Write-Host ("[同步] " + $PackageName + " Python 依赖...")
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $pipOutput = $null
+    $pipExit = 0
+    try {
+        $pipOutput = & $venvPy -m pip install -e $PackageDir --quiet 2>&1
+        $pipExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+
+    $pipText = ($pipOutput | Out-String).Trim()
+    if ($pipExit -ne 0) {
+        if ($pipText -match 'WinError 32|另一个程序正在使用此文件|being used by another process') {
+            if ($PackageName -eq 'apps/mcp-server') {
+                Write-Host ("[警告] 检测到 wms-mcp.exe 正在运行导致文件占用（WinError 32），请先在 dev-control 停止服务后再重新同步，或使用 -SkipDeps 参数跳过依赖安装（已跳过 " + $PackageName + " 依赖更新，继续后续步骤）。") -ForegroundColor Yellow
+            } else {
+                Write-Host ("[警告] 检测到服务进程正在运行导致 " + $PackageName + " 文件占用（WinError 32），请先在 dev-control 停止服务后再重新同步，或使用 -SkipDeps 参数跳过依赖安装（已跳过 " + $PackageName + " 依赖更新，继续后续步骤）。") -ForegroundColor Yellow
+            }
+            return
+        }
+        if (-not [string]::IsNullOrWhiteSpace($pipText)) {
+            Write-Host $pipText -ForegroundColor Red
+        }
+        throw ("同步 " + $PackageName + " 依赖失败（退出码 " + $pipExit + "）")
+    }
+
+    if ($currentHash) {
+        [System.IO.File]::WriteAllText($hashFile, $currentHash, (New-Object System.Text.UTF8Encoding($false)))
+    }
+    Write-Host ("[通过] " + $PackageName + " Python 依赖已同步。") -ForegroundColor Green
+}
+
 Write-Host ("WMS-Copilot 跨机环境同步开始，仓库路径: " + $RepoRoot) -ForegroundColor Green
 
 # ------------------------------------------------------------
@@ -153,23 +237,18 @@ if ($SkipDeps) {
     Write-Host ("  - apps/web/node_modules : " + (Test-Path -LiteralPath $WebNodeModules))
 } else {
     $sysPy = Resolve-SystemPython
-    if (-not (Test-Path -LiteralPath $McpPy)) {
-        Write-Host "[安装] 创建 apps/mcp-server/.venv 并同步依赖..."
-        & $sysPy -m venv (Join-Path $RepoRoot 'apps\mcp-server\.venv')
-        if ($LASTEXITCODE -ne 0) { throw "创建 mcp-server venv 失败" }
-    }
-    Write-Host "[同步] apps/mcp-server Python 依赖..."
-    & $McpPy -m pip install -e (Join-Path $RepoRoot 'apps\mcp-server') --quiet
-    if ($LASTEXITCODE -ne 0) { throw "同步 mcp-server 依赖失败" }
+    Sync-PythonPackage `
+        -PackageName 'apps/mcp-server' `
+        -PackageDir (Join-Path $RepoRoot 'apps\mcp-server') `
+        -VenvDir (Join-Path $RepoRoot 'apps\mcp-server\.venv') `
+        -SystemPython $sysPy `
+        -LockProcessNames @('wms-mcp')
 
-    if (-not (Test-Path -LiteralPath $AgentPy)) {
-        Write-Host "[安装] 创建 apps/agent/.venv 并同步依赖..."
-        & $sysPy -m venv (Join-Path $RepoRoot 'apps\agent\.venv')
-        if ($LASTEXITCODE -ne 0) { throw "创建 agent venv 失败" }
-    }
-    Write-Host "[同步] apps/agent Python 依赖..."
-    & $AgentPy -m pip install -e (Join-Path $RepoRoot 'apps\agent') --quiet
-    if ($LASTEXITCODE -ne 0) { throw "同步 agent 依赖失败" }
+    Sync-PythonPackage `
+        -PackageName 'apps/agent' `
+        -PackageDir (Join-Path $RepoRoot 'apps\agent') `
+        -VenvDir (Join-Path $RepoRoot 'apps\agent\.venv') `
+        -SystemPython $sysPy
 
     if (-not (Test-Path -LiteralPath $WebNodeModules)) {
         Write-Host "[安装] 同步 apps/web 前端依赖..."

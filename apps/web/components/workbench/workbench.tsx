@@ -2,6 +2,10 @@
 
 import { X } from "lucide-react";
 import { useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
+import {
+  CaseCaptureModal,
+  type CaseCaptureSource,
+} from "@/components/chat/case-capture-modal";
 import { Composer } from "@/components/chat/composer";
 import { MessageList } from "@/components/chat/message-list";
 import { WelcomePanel } from "@/components/chat/welcome-panel";
@@ -54,6 +58,9 @@ export function Workbench() {
   const [resizing, setResizing] = useState(false);
   const [handleActive, setHandleActive] = useState(false);
   const dragRef = useRef<{ startX: number; startWidth: number } | null>(null);
+  const [captureOpen, setCaptureOpen] = useState(false);
+  const [captureSource, setCaptureSource] = useState<CaseCaptureSource | null>(null);
+  const [caseActionBusy, setCaseActionBusy] = useState(false);
 
   useEffect(() => {
     if (seenSession.current === desk.activeId) return;
@@ -159,7 +166,11 @@ export function Workbench() {
   } as CSSProperties;
 
   const recentSessions = desk.sessions
-    .filter((session) => !session.isArchived)
+    .filter(
+      (session) =>
+        !session.isArchived &&
+        (session.messages.length > 0 || Boolean(session.lastMessagePreview?.trim())),
+    )
     .slice()
     .sort((a, b) => b.updatedAt - a.updatedAt)
     .slice(0, 5);
@@ -183,6 +194,7 @@ export function Workbench() {
         ) : (
           <MessageList
             messages={messages}
+            caseActionBusy={caseActionBusy}
             onCite={openCitation}
             onCiteHover={hoverCitation}
             onCiteLeave={leaveCitation}
@@ -194,12 +206,42 @@ export function Workbench() {
               if (!desk.activeSession) return;
               desk.submitApproval(desk.activeSession.id, messageId, decision, payload);
             }}
+            onConfirmCaseHit={(messageId, caseId, queryLogId) => {
+              setCaseActionBusy(true);
+              void desk.confirmCaseHit(messageId, caseId, queryLogId).finally(() => {
+                setCaseActionBusy(false);
+              });
+            }}
+            onBypassCaseHit={(userQuery, caseId, queryLogId) => {
+              setCaseActionBusy(true);
+              void desk.resendBypassL1(userQuery, caseId, queryLogId).finally(() => {
+                setCaseActionBusy(false);
+              });
+            }}
+            onCaptureCase={({ userQuery, assistantAnswer, suggestion }) => {
+              setCaptureSource({
+                userQuery,
+                assistantAnswer,
+                threadId: desk.activeSession?.id,
+                workspaceId: desk.activeSession?.workspaceId,
+                suggestion,
+              });
+              setCaptureOpen(true);
+            }}
           />
         )}
         <Composer
           disabled={Boolean(!desk.hydrated || streaming || waitingApproval)}
           hint={waitingApproval ? "请先处理审批卡片，再继续提问。" : undefined}
           onSend={desk.sendMessage}
+        />
+        <CaseCaptureModal
+          open={captureOpen}
+          onOpenChange={(open) => {
+            setCaptureOpen(open);
+            if (!open) setCaptureSource(null);
+          }}
+          source={captureSource}
         />
       </div>
       <aside

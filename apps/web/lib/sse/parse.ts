@@ -7,6 +7,8 @@ const EVENT_NAMES = new Set<SseEventName>([
   "citations",
   "token",
   "interrupt_approval",
+  "case_hit",
+  "case_suggestion",
   "done",
   "error",
 ]);

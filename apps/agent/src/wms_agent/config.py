@@ -78,6 +78,7 @@ class Settings(BaseSettings):
     )
     env_mode: str = Field(default="development", alias="ENV_MODE")
     demo_seed_enabled: bool = Field(default=True, alias="DEMO_SEED_ENABLED")
+    admin_seed_password: str = Field(default="", alias="ADMIN_SEED_PASSWORD")
     jwt_secret: str = Field(default="", alias="JWT_SECRET")
     jwt_expire_hours: int = Field(default=72, alias="JWT_EXPIRE_HOURS")
     default_retrieval_mode: str = Field(
@@ -107,6 +108,11 @@ class Settings(BaseSettings):
     log_format: str = Field(default="json", alias="LOG_FORMAT")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
     langfuse_enabled: bool = Field(default=True, alias="LANGFUSE_ENABLED")
+
+    # ---------- L1 案例库 / 发布与短路策略 ----------
+    case_publish_mode: str = Field(default="direct", alias="CASE_PUBLISH_MODE")
+    case_suggest_threshold: int = Field(default=3, alias="CASE_SUGGEST_THRESHOLD")
+    l1_short_circuit_threshold: float = Field(default=0.82, alias="L1_SHORT_CIRCUIT_THRESHOLD")
 
 
 settings = Settings()

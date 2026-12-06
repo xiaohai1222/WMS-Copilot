@@ -17,7 +17,7 @@ from psycopg import Connection
 
 from wms_agent.config import REPO_ROOT, settings
 from wms_agent.db import db
-from wms_agent.security import hash_password
+from wms_agent.security import hash_password, verify_password
 
 logger = logging.getLogger("wms_agent.migrations")
 
@@ -129,6 +129,7 @@ def _seed_on_connection(conn: Connection[Any]) -> dict[str, Any]:
                 )
 
         # 2. 仅当 DEMO_SEED_ENABLED=true 时幂等写入 4 个默认演示账号（绝不覆盖已改密码）
+        admin_seed_pwd = settings.admin_seed_password.strip()
         if settings.demo_seed_enabled:
             for item in DEFAULT_DEMO_USERS:
                 cur.execute(
@@ -137,7 +138,12 @@ def _seed_on_connection(conn: Connection[Any]) -> dict[str, Any]:
                 )
                 if cur.fetchone() is not None:
                     continue
-                pw_hash = hash_password(DEFAULT_DEMO_PASSWORD)
+                raw_password = (
+                    (admin_seed_pwd or DEFAULT_DEMO_PASSWORD)
+                    if item["username"] == "admin"
+                    else DEFAULT_DEMO_PASSWORD
+                )
+                pw_hash = hash_password(raw_password)
                 cur.execute(
                     """
                     INSERT INTO users (username, display_name, password_hash, role, is_active, allowed_tenants)
@@ -157,6 +163,31 @@ def _seed_on_connection(conn: Connection[Any]) -> dict[str, Any]:
                     created_users.append(item["username"])
         else:
             logger.info("DEMO_SEED_ENABLED=false，已跳过默认演示账号写入。")
+
+        # 3. 跨机平滑升级：若配置了 ADMIN_SEED_PASSWORD 且存量 admin 仍为默认弱口令，则幂等升级并吊销旧会话
+        if admin_seed_pwd:
+            cur.execute(
+                "SELECT id, password_hash FROM users WHERE username = %s LIMIT 1",
+                ("admin",),
+            )
+            existing_admin = cur.fetchone()
+            if existing_admin is not None:
+                existing_hash = str(existing_admin.get("password_hash") or "")
+                if (
+                    not verify_password(admin_seed_pwd, existing_hash)
+                    and verify_password(DEFAULT_DEMO_PASSWORD, existing_hash)
+                ):
+                    cur.execute(
+                        """
+                        UPDATE users
+                        SET password_hash = %s,
+                            token_version = token_version + 1,
+                            updated_at = NOW()
+                        WHERE id = %s
+                        """,
+                        (hash_password(admin_seed_pwd), int(existing_admin["id"])),
+                    )
+                    logger.info("已根据 ADMIN_SEED_PASSWORD 平滑更新 admin 密码并递增 token_version。")
 
     conn.commit()
     return {

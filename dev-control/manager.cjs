@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const http = require('node:http');
 const path = require('node:path');
 const net = require('node:net');
 const { spawn, execFile } = require('node:child_process');
@@ -13,6 +14,7 @@ const HUB_ACTIVE_FILE = path.join(HUB_RUNS_DIR, 'active_run.json');
 const WATCH_SCRIPT = path.join(__dirname, 'watch-agent.ps1');
 const SYNC_SCRIPT = path.join(ROOT, 'scripts', 'sync-env.ps1');
 const PID_FILE = path.join(RUNTIME_DIR, 'pids.json');
+const TOKEN_FILE = path.join(RUNTIME_DIR, 'control-token.json');
 const COMPOSE_FILE = path.join(ROOT, 'infra', 'docker-compose.yml');
 
 const NODE_EXE = fs.existsSync('D:\\nodejs\\node.exe') ? 'D:\\nodejs\\node.exe' : process.execPath;
@@ -328,9 +330,13 @@ class Manager {
   }
 
   async logs(serviceId) {
-    if (serviceId === 'sync') {
-      const file = logFilePath('sync');
-      if (!fs.existsSync(file)) return '暂无环境同步日志（点击顶部「同步环境」按钮即可执行跨机迁移与环境校验）';
+    if (serviceId === 'sync' || serviceId === 'git') {
+      const file = logFilePath(serviceId);
+      if (!fs.existsSync(file)) {
+        return serviceId === 'sync'
+          ? '暂无环境同步日志（点击顶部「同步环境」按钮即可执行跨机迁移与环境校验）'
+          : '暂无 Git 推送日志（点击「推送到 GitHub」后可查看提交与推送详情）';
+      }
       const content = fs.readFileSync(file, 'utf8');
       const lines = content.split(/\r?\n/);
       return redact(lines.slice(-260).join('\n'));
@@ -538,6 +544,200 @@ class Manager {
     return { operation: op, logService: 'sync' };
   }
 
+  async gitSummary() {
+    const [branchRes, statusRes, revRes] = await Promise.all([
+      execAsync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: ROOT, timeout: 8000 }),
+      execAsync('git', ['-c', 'core.quotePath=false', 'status', '--porcelain'], { cwd: ROOT, timeout: 8000 }),
+      execAsync('git', ['rev-list', '--left-right', '--count', 'origin/main...HEAD'], { cwd: ROOT, timeout: 8000 }),
+    ]);
+
+    if (!branchRes.ok) {
+      throw new Error(redact(branchRes.stderr || branchRes.error || '无法读取 Git 分支'));
+    }
+    if (!statusRes.ok) {
+      throw new Error(redact(statusRes.stderr || statusRes.error || '无法读取 Git 工作区状态'));
+    }
+
+    const branch = branchRes.stdout.trim() || 'HEAD';
+    const statusLines = statusRes.stdout.split(/\r?\n/).filter((line) => line.length > 0);
+    const changedCount = statusLines.length;
+    const changedFiles = statusLines.slice(0, 15).map((line) => line.slice(3).trim());
+
+    let ahead = 0;
+    let behind = 0;
+    if (revRes.ok && revRes.stdout.trim()) {
+      const parts = revRes.stdout.trim().split(/\s+/);
+      if (parts.length >= 2) {
+        behind = Number.parseInt(parts[0], 10) || 0;
+        ahead = Number.parseInt(parts[1], 10) || 0;
+      }
+    }
+
+    return {
+      branch,
+      changedCount,
+      changedFiles,
+      ahead,
+      behind,
+    };
+  }
+
+  async _resolveGitPushProxyArgs() {
+    const gitProxyRes = await execAsync('git', ['config', '--get', 'http.proxy'], { cwd: ROOT, timeout: 5000 });
+    if (gitProxyRes.ok && gitProxyRes.stdout.trim()) {
+      return [];
+    }
+
+    const regRes = await execAsync('reg', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'], { timeout: 5000 });
+    if (!regRes.ok || !regRes.stdout) return [];
+
+    const enableMatch = regRes.stdout.match(/^\s*ProxyEnable\s+REG_DWORD\s+0x([0-9a-f]+)\s*$/im);
+    const proxyEnabled = enableMatch ? Number.parseInt(enableMatch[1], 16) === 1 : false;
+    if (!proxyEnabled) return [];
+
+    const serverMatch = regRes.stdout.match(/^\s*ProxyServer\s+REG_SZ\s+([^\r\n]+)$/im);
+    const rawServer = serverMatch ? serverMatch[1].trim() : '';
+    if (!rawServer) return [];
+
+    const normalizeProxy = (val) => {
+      const trimmed = String(val || '').trim();
+      if (!trimmed) return '';
+      return /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) ? trimmed : `http://${trimmed}`;
+    };
+
+    let httpAddr = rawServer;
+    let httpsAddr = rawServer;
+    if (rawServer.includes('=')) {
+      const pairs = {};
+      for (const seg of rawServer.split(';')) {
+        const idx = seg.indexOf('=');
+        if (idx > 0) {
+          pairs[seg.slice(0, idx).trim().toLowerCase()] = seg.slice(idx + 1).trim();
+        }
+      }
+      httpAddr = pairs.http || pairs.https || '';
+      httpsAddr = pairs.https || pairs.http || '';
+    }
+
+    const httpUrl = normalizeProxy(httpAddr);
+    const httpsUrl = normalizeProxy(httpsAddr || httpAddr);
+    if (!httpUrl) return [];
+    return ['-c', `http.proxy=${httpUrl}`, '-c', `https.proxy=${httpsUrl}`];
+  }
+
+  gitPublish(options = {}) {
+    if (this.operation) {
+      throw new Error(`正在执行：${this.operation.message}，请稍候`);
+    }
+
+    const id = ++this.opSeq;
+    const op = {
+      id,
+      verb: 'git-publish',
+      target: 'git',
+      message: '正在检查工作区改动并推送至 GitHub…',
+      started: Date.now(),
+    };
+    this.operation = op;
+    this.addEvent(op.message);
+
+    this._runGitPublish(options, op).catch((err) => {
+      const msg = redact(err?.message || String(err));
+      this.addEvent(`Git 推送失败：${msg}`);
+      this.lastOperation = { id: op.id, message: op.message, error: msg };
+      this.operation = null;
+    });
+
+    return { operation: op, logService: 'git' };
+  }
+
+  async _runGitPublish(options, op) {
+    ensureRuntimeDir();
+    const outPath = logFilePath('git');
+    const appendGitLog = (text) => {
+      if (!text) return;
+      const safe = redact(text);
+      fs.appendFileSync(outPath, safe.endsWith('\n') ? safe : `${safe}\n`, 'utf8');
+    };
+
+    const header = `===== [${new Date().toLocaleString('zh-CN', { hour12: false })}] 执行 Git 提交与推送 =====\n`;
+    fs.writeFileSync(outPath, header, 'utf8');
+
+    const statusRes = await execAsync('git', ['-c', 'core.quotePath=false', 'status', '--porcelain'], { cwd: ROOT, timeout: 15000 });
+    if (!statusRes.ok) {
+      const errText = redact(statusRes.stderr || statusRes.error || 'git status 失败');
+      appendGitLog(errText);
+      throw new Error(errText);
+    }
+
+    const statusLines = statusRes.stdout.split(/\r?\n/).filter((line) => line.length > 0);
+    let committed = false;
+
+    if (statusLines.length > 0) {
+      const rawMsg = String(options?.message ?? '').replace(/[\r\n]+/g, ' ').trim();
+      const now = new Date();
+      const pad = (n) => String(n).padStart(2, '0');
+      const defaultMsg = `chore: publish updates (${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())})`;
+      const commitMsg = rawMsg || defaultMsg;
+
+      op.message = '正在暂存并提交工作区改动…';
+      appendGitLog(`$ git add -A`);
+      const addRes = await execAsync('git', ['add', '-A'], { cwd: ROOT, timeout: 20000 });
+      appendGitLog(addRes.stdout);
+      appendGitLog(addRes.stderr);
+      if (!addRes.ok) {
+        throw new Error(redact(addRes.stderr || addRes.error || 'git add 失败'));
+      }
+
+      appendGitLog(`$ git commit -m "${commitMsg}"`);
+      const commitRes = await execAsync('git', ['commit', '-m', commitMsg], { cwd: ROOT, timeout: 20000 });
+      appendGitLog(commitRes.stdout);
+      appendGitLog(commitRes.stderr);
+      if (!commitRes.ok) {
+        throw new Error(redact(commitRes.stderr || commitRes.error || 'git commit 失败'));
+      }
+      committed = true;
+    }
+
+    let ahead = 0;
+    const revRes = await execAsync('git', ['rev-list', '--left-right', '--count', 'origin/main...HEAD'], { cwd: ROOT, timeout: 8000 });
+    if (revRes.ok && revRes.stdout.trim()) {
+      const parts = revRes.stdout.trim().split(/\s+/);
+      if (parts.length >= 2) {
+        ahead = Number.parseInt(parts[1], 10) || 0;
+      }
+    }
+
+    if (!committed && ahead === 0) {
+      const idleMsg = '工作区无新改动且已与远程同步';
+      appendGitLog(idleMsg);
+      this._finishOp(op, idleMsg);
+      return;
+    }
+
+    op.message = '正在推送提交至 GitHub…';
+    const proxyArgs = await this._resolveGitPushProxyArgs();
+    const pushArgs = [...proxyArgs, 'push', 'origin', 'HEAD'];
+    appendGitLog(`$ git ${pushArgs.join(' ')}`);
+
+    const pushRes = await execAsync('git', pushArgs, { cwd: ROOT, timeout: 60000 });
+    appendGitLog(pushRes.stdout);
+    appendGitLog(pushRes.stderr);
+    if (!pushRes.ok) {
+      throw new Error(redact(pushRes.stderr || pushRes.error || pushRes.stdout || 'git push 失败'));
+    }
+
+    const hashRes = await execAsync('git', ['rev-parse', '--short', 'HEAD'], { cwd: ROOT, timeout: 5000 });
+    const shortHash = hashRes.ok ? hashRes.stdout.trim() : '';
+    const doneMsg = redact(
+      shortHash
+        ? `提交 ${shortHash} 已推送至 GitHub，GitHub Actions 将自动质检并滚动部署到服务器`
+        : '已推送至 GitHub，GitHub Actions 将自动质检并滚动部署到服务器'
+    );
+    appendGitLog(doneMsg);
+    this._finishOp(op, doneMsg);
+  }
+
   action(verb, target = 'all') {
     if (!['start', 'stop', 'restart'].includes(verb)) throw new Error('不支持的操作');
     if (target !== 'all' && !SERVICE_DEFS.some((s) => s.id === target)) throw new Error('未知目标服务');
@@ -661,18 +861,25 @@ class Manager {
     const header = `\n===== [${new Date().toLocaleString('zh-CN', { hour12: false })}] 启动 ${def.name} =====\n`;
     fs.appendFileSync(outPath, header, 'utf8');
     const outFd = fs.openSync(outPath, 'a');
-
-    // Windows 上必须使用 detached: false + windowsHide: true（对应 CREATE_NO_WINDOW），
-    // 否则 Next.js 16 内部 fork 出的 next-server 子进程会因无控制台宿主而弹出空白黑框。
-    const child = spawn(def.cmd, def.args, {
-      cwd: def.cwd,
-      detached: false,
-      windowsHide: true,
-      stdio: ['ignore', outFd, outFd],
-      env: { ...process.env, PYTHONUTF8: '1', PYTHONUNBUFFERED: '1' },
-    });
-    child.unref();
-    fs.closeSync(outFd);
+    // Keep both streams in the service log without inheriting the terminal.
+    const errFd = outFd;
+    let child;
+    try {
+      child = spawn(def.cmd, def.args, {
+        cwd: def.cwd,
+        detached: false,
+        windowsHide: true,
+        stdio: ['ignore', outFd, errFd],
+        env: { ...process.env, PYTHONUTF8: '1', PYTHONUNBUFFERED: '1' },
+      });
+      await new Promise((resolve, reject) => {
+        child.once('spawn', resolve);
+        child.once('error', reject);
+      });
+      child.unref();
+    } finally {
+      fs.closeSync(outFd);
+    }
     savePid(serviceId, child.pid);
 
     const ready = await waitUntilPort(port, true, serviceId === 'web' ? 20000 : 15000);
@@ -711,4 +918,185 @@ class Manager {
   }
 }
 
-module.exports = { Manager, SERVICE_DEFS, redact };
+function requestJson(urlStr, { method = 'GET', headers = {}, body, timeoutMs = 2000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const targetUrl = new URL(urlStr);
+    const payload = body !== undefined ? JSON.stringify(body) : null;
+    const reqHeaders = { ...headers };
+    if (payload !== null) {
+      reqHeaders['Content-Type'] = reqHeaders['Content-Type'] || 'application/json';
+      reqHeaders['Content-Length'] = Buffer.byteLength(payload);
+    }
+
+    const req = http.request(
+      {
+        hostname: targetUrl.hostname,
+        port: targetUrl.port,
+        path: `${targetUrl.pathname}${targetUrl.search}`,
+        method,
+        headers: reqHeaders,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let data = null;
+          if (text) {
+            try {
+              data = JSON.parse(text);
+            } catch {
+              return reject(new Error('Invalid JSON response'));
+            }
+          }
+          resolve({ status: res.statusCode || 0, data });
+        });
+      }
+    );
+
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(new Error('Request timeout'));
+    });
+    req.on('error', reject);
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
+async function tryDelegateToControlServer(verb, target, options = {}) {
+  const tokenFile = options.tokenFile || TOKEN_FILE;
+  const instanceTimeoutMs = options.instanceTimeoutMs ?? 2000;
+  const pollIntervalMs = options.pollIntervalMs ?? 200;
+  const maxWaitMs = options.maxWaitMs ?? 60000;
+
+  let port;
+  let token;
+  try {
+    const raw = fs.readFileSync(tokenFile, 'utf8');
+    const parsed = JSON.parse(raw);
+    port = Number(parsed?.port);
+    token = parsed?.token;
+    if (!Number.isInteger(port) || port <= 0 || port > 65535 || typeof token !== 'string' || !token) {
+      return { delegated: false };
+    }
+  } catch {
+    return { delegated: false };
+  }
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const instanceRes = await requestJson(`${baseUrl}/instance`, { timeoutMs: instanceTimeoutMs });
+    if (instanceRes.status !== 200 || instanceRes.data?.product !== 'WMS-Copilot-Dev-Control') {
+      return { delegated: false };
+    }
+  } catch {
+    return { delegated: false };
+  }
+
+  let opId;
+  try {
+    const actionRes = await requestJson(`${baseUrl}/api/action`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-control-token': token,
+      },
+      body: { verb, target },
+      timeoutMs: 5000,
+    });
+    if (actionRes.status === 403) {
+      return { delegated: false };
+    }
+    if (actionRes.status === 400) {
+      console.error(redact(actionRes.data?.error || '控制台拒绝执行该操作'));
+      process.exitCode = 1;
+      return { delegated: true };
+    }
+    if (actionRes.status !== 202 || actionRes.data?.operation?.id == null) {
+      return { delegated: false };
+    }
+    opId = actionRes.data.operation.id;
+  } catch {
+    return { delegated: false };
+  }
+
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() <= deadline) {
+    let stateRes;
+    try {
+      stateRes = await requestJson(`${baseUrl}/api/state`, {
+        headers: { 'x-control-token': token },
+        timeoutMs: 5000,
+      });
+    } catch {
+      console.error('轮询控制台状态失败，请检查控制台运行状态');
+      process.exitCode = 1;
+      return { delegated: true };
+    }
+
+    if (stateRes.status === 403) {
+      return { delegated: false };
+    }
+    if (stateRes.status !== 200) {
+      console.error(redact(stateRes.data?.error || `查询控制台状态失败（HTTP ${stateRes.status}）`));
+      process.exitCode = 1;
+      return { delegated: true };
+    }
+
+    if (stateRes.data?.operation?.id !== opId) {
+      const lastOp = stateRes.data?.lastOperation;
+      if (lastOp?.error) {
+        console.error(redact(lastOp.error));
+        process.exitCode = 1;
+      } else {
+        console.info(redact(lastOp?.message || '操作已完成'));
+      }
+      return { delegated: true };
+    }
+
+    await new Promise((r) => setTimeout(r, pollIntervalMs));
+  }
+
+  console.error('等待控制台操作超时（超过 60 秒）');
+  process.exitCode = 1;
+  return { delegated: true };
+}
+
+module.exports = { Manager, SERVICE_DEFS, redact, tryDelegateToControlServer, TOKEN_FILE };
+
+if (require.main === module) {
+  (async () => {
+    const [, , verb, target = 'all'] = process.argv;
+    const validVerbs = ['start', 'stop', 'restart'];
+    const validTargets = ['hub', 'agent', 'mcp', 'web', 'infra', 'all'];
+    if (!validVerbs.includes(verb) || !validTargets.includes(target)) {
+      console.error(`用法: node dev-control/manager.cjs <${validVerbs.join('|')}> <${validTargets.join('|')}>`);
+      process.exitCode = 1;
+      return;
+    }
+
+    const delegation = await tryDelegateToControlServer(verb, target);
+    if (delegation.delegated) {
+      return;
+    }
+
+    console.error('提示：控制台 :17332 未就绪或未重启加载新令牌，已回退到本地直连模式。');
+
+    const manager = new Manager();
+    const op = manager.action(verb, target);
+    while (manager.operation && manager.operation.id === op.id) {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+
+    const last = manager.lastOperation;
+    if (last?.error) {
+      console.error(redact(last.error));
+      process.exitCode = 1;
+      return;
+    }
+    console.info(redact(last?.message || '操作已完成'));
+  })().catch((err) => {
+    console.error(redact(err?.message || String(err)));
+    process.exitCode = 1;
+  });
+}

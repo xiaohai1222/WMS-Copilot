@@ -2,6 +2,11 @@ import { AGENT_API_URL } from "@/lib/constants";
 import { authFetch } from "@/lib/auth";
 import type {
   AdminSettings,
+  AnalyticsOverviewOut,
+  CaseDraftOut,
+  CaseNoteOut,
+  CaseNoteType,
+  CaseOut,
   KbDocMeta,
   SessionGroupOut,
   ThreadMetaOut,
@@ -206,6 +211,8 @@ export async function deleteThread(threadId: string): Promise<void> {
   const response = await authFetch(`${AGENT_API_URL}/api/threads/${encodeURIComponent(threadId)}`, {
     method: "DELETE",
   });
+  // 幂等：资源已不存在视为删除成功，避免前端回滚空草稿
+  if (response.status === 404) return;
   if (!response.ok) {
     throw new Error(await readErrorMessage(response, "会话删除失败"));
   }
@@ -322,6 +329,9 @@ export async function adminPatchSettings(
       | "default_retrieval_mode"
       | "llm_timeout_seconds"
       | "request_timeout_seconds"
+      | "case_publish_mode"
+      | "case_suggest_threshold"
+      | "l1_short_circuit_threshold"
     >
   >,
 ): Promise<AdminSettings> {
@@ -373,4 +383,166 @@ export async function adminReindexKb(): Promise<{ ok: true; doc_count: number; c
   const response = await authFetch(`${AGENT_API_URL}/api/admin/kb/reindex`, { method: "POST" });
   if (!response.ok) throw new Error(await readErrorMessage(response, "重新入库失败"));
   return (await response.json()) as { ok: true; doc_count: number; chunk_count: number };
+}
+
+/* ---------- Cases / Analytics APIs ---------- */
+
+export async function fetchCases(options: {
+  workspaceId?: number;
+  status?: string;
+  category?: string;
+  q?: string;
+  limit?: number;
+  offset?: number;
+  signal?: AbortSignal;
+}): Promise<{ cases: CaseOut[]; total: number }> {
+  const params = new URLSearchParams();
+  if (options.workspaceId != null) params.set("workspace_id", String(options.workspaceId));
+  if (options.status) params.set("status", options.status);
+  if (options.category) params.set("category", options.category);
+  if (options.q) params.set("q", options.q);
+  params.set("limit", String(options.limit ?? 50));
+  params.set("offset", String(options.offset ?? 0));
+  const response = await authFetch(`${AGENT_API_URL}/api/cases?${params}`, {
+    method: "GET",
+    signal: options.signal,
+  });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "案例列表拉取失败"));
+  const body = (await response.json()) as { cases?: CaseOut[]; total?: number };
+  return { cases: body.cases ?? [], total: body.total ?? 0 };
+}
+
+export async function fetchCaseDetail(
+  caseId: number,
+  signal?: AbortSignal,
+): Promise<CaseOut> {
+  const response = await authFetch(`${AGENT_API_URL}/api/cases/${caseId}`, {
+    method: "GET",
+    signal,
+  });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "案例详情拉取失败"));
+  return (await response.json()) as CaseOut;
+}
+
+export async function draftCaseFromChat(payload: {
+  user_query: string;
+  assistant_answer: string;
+  thread_id?: string;
+  title?: string;
+  category?: string;
+  workspace_id?: number;
+}): Promise<CaseDraftOut> {
+  const response = await authFetch(`${AGENT_API_URL}/api/cases/draft-from-chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "案例预填失败"));
+  return (await response.json()) as CaseDraftOut;
+}
+
+export async function createCase(payload: {
+  title: string;
+  symptom: string;
+  resolution: string;
+  category?: string;
+  pattern_key?: string | null;
+  tags?: string[];
+  source_thread_id?: string | null;
+  workspace_id?: number;
+  status?: string;
+}): Promise<CaseOut> {
+  const response = await authFetch(`${AGENT_API_URL}/api/cases`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "创建案例失败"));
+  return (await response.json()) as CaseOut;
+}
+
+export async function patchCase(
+  caseId: number,
+  payload: {
+    title?: string;
+    symptom?: string;
+    resolution?: string;
+    category?: string;
+    pattern_key?: string | null;
+    tags?: string[];
+    status?: string;
+  },
+): Promise<CaseOut> {
+  const response = await authFetch(`${AGENT_API_URL}/api/cases/${caseId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "更新案例失败"));
+  return (await response.json()) as CaseOut;
+}
+
+export async function deleteCase(caseId: number): Promise<void> {
+  const response = await authFetch(`${AGENT_API_URL}/api/cases/${caseId}`, {
+    method: "DELETE",
+  });
+  if (response.status === 404) return;
+  if (!response.ok) throw new Error(await readErrorMessage(response, "删除案例失败"));
+}
+
+export async function createCaseNote(
+  caseId: number,
+  payload: {
+    note_type: CaseNoteType | string;
+    content: string;
+    author_role: UserRole | string;
+    author_name?: string;
+  },
+): Promise<CaseNoteOut> {
+  const response = await authFetch(`${AGENT_API_URL}/api/cases/${caseId}/notes`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "添加批注失败"));
+  return (await response.json()) as CaseNoteOut;
+}
+
+export async function deleteCaseNote(caseId: number, noteId: number): Promise<void> {
+  const response = await authFetch(`${AGENT_API_URL}/api/cases/${caseId}/notes/${noteId}`, {
+    method: "DELETE",
+  });
+  if (response.status === 404) return;
+  if (!response.ok) throw new Error(await readErrorMessage(response, "删除批注失败"));
+}
+
+export async function submitCaseFeedback(
+  caseId: number,
+  payload: {
+    action: "confirm" | "bypass";
+    query_log_id?: number | null;
+  },
+): Promise<{ ok: true }> {
+  const response = await authFetch(`${AGENT_API_URL}/api/cases/${caseId}/feedback`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "案例反馈提交失败"));
+  return (await response.json()) as { ok: true };
+}
+
+export async function fetchAnalyticsOverview(options?: {
+  workspaceId?: number;
+  signal?: AbortSignal;
+}): Promise<AnalyticsOverviewOut> {
+  const params = new URLSearchParams();
+  if (options?.workspaceId != null) params.set("workspace_id", String(options.workspaceId));
+  const qs = params.toString();
+  const response = await authFetch(
+    `${AGENT_API_URL}/api/admin/analytics/overview${qs ? `?${qs}` : ""}`,
+    { method: "GET", signal: options?.signal },
+  );
+  if (!response.ok) throw new Error(await readErrorMessage(response, "统计概览拉取失败"));
+  return (await response.json()) as AnalyticsOverviewOut;
 }

@@ -2,14 +2,16 @@
 
 import { Suspense, useEffect, useMemo } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { AdminForbidden, AdminShell, type AdminTab } from "@/components/admin/admin-shell";
-import { UsersPanel } from "@/components/admin/users-panel";
-import { WorkspacesPanel } from "@/components/admin/workspaces-panel";
+import { AdminShell, type AdminTab } from "@/components/admin/admin-shell";
+import { AnalyticsPanel } from "@/components/admin/analytics-panel";
+import { CasesPanel } from "@/components/admin/cases-panel";
 import { KbPanel } from "@/components/admin/kb-panel";
 import { SettingsPanel } from "@/components/admin/settings-panel";
+import { UsersPanel } from "@/components/admin/users-panel";
+import { WorkspacesPanel } from "@/components/admin/workspaces-panel";
 import { useAuth } from "@/components/providers/auth-provider";
 
-const VALID_TABS: AdminTab[] = ["users", "workspaces", "kb", "settings"];
+const VALID_TABS: AdminTab[] = ["users", "workspaces", "kb", "analytics", "cases", "settings"];
 
 function resolveTab(raw: string | null): AdminTab {
   if (raw && VALID_TABS.includes(raw as AdminTab)) return raw as AdminTab;
@@ -28,6 +30,12 @@ function AdminPageInner() {
     }
   }, [status, requireAuth, token, router]);
 
+  useEffect(() => {
+    if (status === "ready" && user && user.role !== "admin") {
+      router.replace("/");
+    }
+  }, [status, user, router]);
+
   if (status === "loading" || (requireAuth && !token)) {
     return (
       <div className="flex h-full items-center justify-center text-sm text-muted">
@@ -37,7 +45,7 @@ function AdminPageInner() {
   }
 
   if (!user || user.role !== "admin") {
-    return <AdminForbidden />;
+    return null;
   }
 
   return (
@@ -45,6 +53,8 @@ function AdminPageInner() {
       {tab === "users" ? <UsersPanel /> : null}
       {tab === "workspaces" ? <WorkspacesPanel /> : null}
       {tab === "kb" ? <KbPanel /> : null}
+      {tab === "analytics" ? <AnalyticsPanel /> : null}
+      {tab === "cases" ? <CasesPanel /> : null}
       {tab === "settings" ? <SettingsPanel /> : null}
     </AdminShell>
   );

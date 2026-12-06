@@ -26,6 +26,13 @@
         "command": "python ../.agent-hub/bin/agy_hook.py --event PreInvocation",
         "timeout": 10
       }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python ../.agent-hub/bin/agy_hook.py --event Stop",
+        "timeout": 10
+      }
     ]
   }
 }

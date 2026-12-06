@@ -15,6 +15,7 @@ from wms_agent.db import db
 logger = logging.getLogger("wms_agent.runtime_settings")
 
 ALLOWED_RETRIEVAL_MODES = ("vector_only", "hybrid", "hybrid_rerank")
+ALLOWED_CASE_PUBLISH_MODES = ("direct", "review")
 
 # 允许通过 /api/admin/settings 热更新并持久化的受控字段白名单（绝不含任何密钥字段）
 MUTABLE_SETTING_FIELDS = (
@@ -24,6 +25,9 @@ MUTABLE_SETTING_FIELDS = (
     "default_retrieval_mode",
     "llm_timeout_seconds",
     "request_timeout_seconds",
+    "case_publish_mode",
+    "case_suggest_threshold",
+    "l1_short_circuit_threshold",
 )
 
 
@@ -60,6 +64,9 @@ def build_public_settings_view() -> dict[str, Any]:
     mode = settings.default_retrieval_mode
     if mode not in ALLOWED_RETRIEVAL_MODES:
         mode = "hybrid_rerank"
+    publish_mode = settings.case_publish_mode
+    if publish_mode not in ALLOWED_CASE_PUBLISH_MODES:
+        publish_mode = "direct"
     return {
         "llm_model": settings.llm_model,
         "llm_temperature": float(settings.llm_temperature),
@@ -67,6 +74,9 @@ def build_public_settings_view() -> dict[str, Any]:
         "default_retrieval_mode": mode,
         "llm_timeout_seconds": float(settings.llm_timeout_seconds),
         "request_timeout_seconds": float(settings.request_timeout_seconds),
+        "case_publish_mode": publish_mode,
+        "case_suggest_threshold": int(settings.case_suggest_threshold),
+        "l1_short_circuit_threshold": float(settings.l1_short_circuit_threshold),
         "llm_base_url": sanitize_base_url(settings.llm_base_url),
         "embedding_model": settings.embedding_model,
         "rerank_model": settings.rerank_model,
@@ -110,6 +120,24 @@ def apply_runtime_setting_in_memory(key: str, value: Any) -> bool:
         if not (10.0 <= val <= 600.0):
             return False
         settings.request_timeout_seconds = val
+        return True
+    if key == "case_publish_mode":
+        mode = str(value or "").strip()
+        if mode not in ALLOWED_CASE_PUBLISH_MODES:
+            return False
+        settings.case_publish_mode = mode
+        return True
+    if key == "case_suggest_threshold":
+        val = int(value)
+        if not (2 <= val <= 10):
+            return False
+        settings.case_suggest_threshold = val
+        return True
+    if key == "l1_short_circuit_threshold":
+        val = float(value)
+        if not (0.50 <= val <= 0.98):
+            return False
+        settings.l1_short_circuit_threshold = val
         return True
     return False
 

@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -54,6 +56,17 @@ def _mock_plan(frontend_mode: str = "dispatch_cli", reviewer_mode: str = "dispat
 
 
 class TestAgyHook(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        active_runs = mock.patch.object(hub, "ACTIVE_RUNS_PATH", Path(tmp.name) / "active_runs.json")
+        active_runs.start()
+        self.addCleanup(active_runs.stop)
+        for attr in ("AUDIT_LOG_FILE", "LOCAL_OVERRIDE_FILE"):
+            patcher = mock.patch.object(agy_hook, attr, Path(tmp.name) / attr)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def test_session_start_injects_routing(self) -> None:
         with mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()):
             res = agy_hook.handle_session_start({"hookEventName": "SessionStart"})
@@ -63,6 +76,20 @@ class TestAgyHook(unittest.TestCase):
         self.assertIn("TEST-PC", msg)
         self.assertIn("cursor", msg)
         self.assertIn("codex", msg)
+
+    def test_pre_tool_use_denies_live_external_lease(self) -> None:
+        target = str(hub.REPO_ROOT / "scripts" / "leased.py")
+        payload = {"toolCall": {"name": "edit_file", "args": {"Path": target}}}
+        hub.acquire_file_lock("live-lease", "tooling", "codex", ["scripts/leased.py"])
+        with mock.patch.object(agy_hook, "get_cached_plan", return_value={"assignments": {}}):
+            result = agy_hook.handle_pre_tool_use(payload)
+            self.assertEqual(result["decision"], "deny")
+            self.assertIn("live-lease", result["reason"])
+            self.assertIn("8200", result["reason"])
+            with mock.patch.object(hub, "_is_pid_alive", return_value=False):
+                self.assertEqual(agy_hook.handle_pre_tool_use(payload)["decision"], "allow")
+            hub.force_release_lock("live-lease")
+            self.assertEqual(agy_hook.handle_pre_tool_use(payload)["decision"], "allow")
 
     def test_pre_tool_use_denies_online_frontend_cli(self) -> None:
         target = str(hub.REPO_ROOT / "apps" / "web" / "app" / "login" / "page.tsx")
@@ -195,10 +222,10 @@ class TestAgyHook(unittest.TestCase):
 
         for res in (ss_res, pi_res):
             msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertIn("子 Agent 复杂度→模型分档铁律", msg)
-            self.assertIn("low→Model=flash_lite/flash", msg)
-            self.assertIn("medium→flash", msg)
-            self.assertIn("high→inherit/pro", msg)
+            self.assertIn("子 Agent 模型建议", msg)
+            self.assertIn("可用 flash_lite", msg)
+            self.assertIn("常规开发可用 flash", msg)
+            self.assertIn("inherit 或 pro", msg)
             self.assertIn("antigravity=green", msg)
             self.assertIn("cursor=green", msg)
             self.assertIn("codex=green", msg)
@@ -256,6 +283,462 @@ class TestAgyHook(unittest.TestCase):
         self.assertIn("codex=green", pi_res["injectSteps"][0]["systemMessage"]["systemMessage"])
         self.assertEqual(gate_res.get("decision"), "deny")
 
+    def test_session_start_and_pre_invocation_iso_cooldown_and_reject_bool(self) -> None:
+        now = 1_700_000_000.0
+        future_iso = dt.datetime.fromtimestamp(now + 600, tz=dt.timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        past_iso = dt.datetime.fromtimestamp(now - 60, tz=dt.timezone.utc).isoformat()
+        override_data = {
+            "quota_levels": {
+                "antigravity": "green",
+                "cursor": "yellow",
+                "codex": "yellow",
+                "claude": "red",
+            },
+            "cooldowns": {
+                "codex": future_iso,
+                "claude": True,
+                "cursor": past_iso,
+                "antigravity": "inf",
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            override_file = Path(tmp_dir) / "local.override.json"
+            override_file.write_text(json.dumps(override_data), encoding="utf-8")
+            with (
+                mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()),
+                mock.patch.object(agy_hook, "LOCAL_OVERRIDE_FILE", override_file),
+                mock.patch.object(agy_hook.time, "time", return_value=now),
+            ):
+                ss_res = agy_hook.handle_session_start({"hookEventName": "SessionStart"})
+                pi_res = agy_hook.handle_pre_invocation({"invocationNum": 12, "initialNumSteps": 2})
+
+            for res in (ss_res, pi_res):
+                msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
+                self.assertIn("codex=yellow(冷却中,剩10m)", msg)
+                self.assertIn("claude=red", msg)
+                self.assertNotIn("claude=red(冷却中", msg)
+                self.assertNotIn("cursor=yellow(冷却中", msg)
+                self.assertNotIn("antigravity=green(冷却中", msg)
+
+            with (
+                mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()),
+                mock.patch.object(agy_hook, "LOCAL_OVERRIDE_FILE", override_file),
+                mock.patch.object(agy_hook.time, "time", return_value=0.5),
+            ):
+                ss_early = agy_hook.handle_session_start({"hookEventName": "SessionStart"})
+                pi_early = agy_hook.handle_pre_invocation({"invocationNum": 1, "initialNumSteps": 20})
+            for res in (ss_early, pi_early):
+                msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
+                self.assertNotIn("claude=red(冷却中", msg)
+
+    def test_parse_cooldown_prefers_hub_and_rejects_invalid_values(self) -> None:
+        self.assertEqual(agy_hook._parse_cooldown_until(True), 0.0)
+        self.assertEqual(agy_hook._parse_cooldown_until(False), 0.0)
+        self.assertEqual(agy_hook._parse_cooldown_until(float("inf")), 0.0)
+        self.assertEqual(agy_hook._parse_cooldown_until(float("nan")), 0.0)
+        self.assertEqual(agy_hook._parse_cooldown_until("nan"), 0.0)
+
+        with mock.patch.object(
+            hub, "parse_cooldown_until", create=True, return_value=1_700_000_900.0
+        ) as mocked_parser:
+            val = agy_hook._parse_cooldown_until("2099-01-01T00:00:00Z")
+        self.assertEqual(val, 1_700_000_900.0)
+        mocked_parser.assert_called_once_with("2099-01-01T00:00:00Z")
+
+    def test_subagent_full_lifecycle(self) -> None:
+        backend_target = str(hub.REPO_ROOT / "apps" / "agent" / "src" / "wms_agent" / "api" / "app.py")
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            state_file = Path(tmp_dir) / ".subagent_state.json"
+            with (
+                mock.patch.object(agy_hook, "SUBAGENT_STATE_FILE", state_file),
+                mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()),
+                mock.patch.object(hub, "record_subagent_start", create=True) as mock_start,
+                mock.patch.object(hub, "record_subagent_file", create=True) as mock_file,
+                mock.patch.object(hub, "record_subagent_stop", create=True) as mock_stop,
+            ):
+                agy_hook.LOCAL_OVERRIDE_FILE.write_text('{"external_first": false}', encoding="utf-8")
+                # 1. Parent PreToolUse(invoke_subagent)
+                spawn_res = agy_hook.dispatch_event(
+                    "PreToolUse",
+                    {
+                        "conversationId": "root-1",
+                        "rootConversationId": "root-1",
+                        "toolCall": {
+                            "id": "tc-101",
+                            "name": "invoke_subagent",
+                            "args": {
+                                "Role": "Backend Coder",
+                                "Model": "flash",
+                                "Prompt": "请修改 apps/agent/src/wms_agent/api/app.py、.agent-hub/bin/hub.py 与 apps/agent/src/wms_agent/api/app.py。",
+                            },
+                        },
+                    },
+                )
+                self.assertEqual(spawn_res, {"decision": "allow"})
+                mock_start.assert_called_once_with(
+                    run_id="subagent:tc-101",
+                    role="Backend Coder",
+                    model="flash",
+                    owned_files=[
+                        "apps/agent/src/wms_agent/api/app.py",
+                        ".agent-hub/bin/hub.py",
+                    ],
+                )
+                state_after_spawn = json.loads(state_file.read_text(encoding="utf-8"))
+                self.assertEqual(len(state_after_spawn["pending"]), 1)
+                self.assertEqual(state_after_spawn["pending"][0]["run_id"], "subagent:tc-101")
+
+                # 2. Subagent SessionStart binds pending record to conversationId
+                ss_res = agy_hook.dispatch_event(
+                    "SessionStart",
+                    {
+                        "hookEventName": "SessionStart",
+                        "conversationId": "sub-conv-1",
+                        "rootConversationId": "root-1",
+                        "modelName": "flash",
+                    },
+                )
+                self.assertIn("injectSteps", ss_res)
+                self.assertEqual(mock_start.call_count, 1)
+                state_after_ss = json.loads(state_file.read_text(encoding="utf-8"))
+                self.assertEqual(state_after_ss["pending"], [])
+                self.assertEqual(state_after_ss["bindings"], {"sub-conv-1": "subagent:tc-101"})
+
+                # 3. Subagent PreToolUse writes allowed file -> records touched file
+                write_res = agy_hook.dispatch_event(
+                    "PreToolUse",
+                    {
+                        "conversationId": "sub-conv-1",
+                        "rootConversationId": "root-1",
+                        "toolCall": {"name": "edit_file", "args": {"Path": backend_target}},
+                    },
+                )
+                self.assertEqual(write_res, {"decision": "allow"})
+                mock_file.assert_called_once_with(
+                    "subagent:tc-101",
+                    "apps/agent/src/wms_agent/api/app.py",
+                )
+
+                # 4. Subagent Stop finalizes run and removes binding
+                stop_res = agy_hook.dispatch_event(
+                    "Stop",
+                    {
+                        "hookEventName": "Stop",
+                        "conversationId": "sub-conv-1",
+                        "rootConversationId": "root-1",
+                        "terminationReason": "STOP",
+                    },
+                )
+                self.assertEqual(stop_res, {})
+                mock_stop.assert_called_once_with(run_id="subagent:tc-101", status="done")
+                state_after_stop = json.loads(state_file.read_text(encoding="utf-8"))
+                self.assertEqual(state_after_stop["bindings"], {})
+
+    def test_subagent_session_start_fallback_and_stop_failed(self) -> None:
+        now = 1_700_000_500.0
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            state_file = Path(tmp_dir) / ".subagent_state.json"
+            state_file.write_text(
+                json.dumps(
+                    {
+                        "pending": [
+                            {
+                                "run_id": "subagent:expired",
+                                "role": "Old",
+                                "model": "flash",
+                                "started_ts": now - 200.0,
+                            }
+                        ],
+                        "bindings": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(agy_hook, "SUBAGENT_STATE_FILE", state_file),
+                mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()),
+                mock.patch.object(agy_hook.time, "time", return_value=now),
+                mock.patch.object(hub, "record_subagent_start", create=True) as mock_start,
+                mock.patch.object(hub, "record_subagent_stop", create=True) as mock_stop,
+            ):
+                agy_hook.dispatch_event(
+                    "SessionStart",
+                    {
+                        "conversationId": "sub-fallback-1",
+                        "rootConversationId": "root-1",
+                        "modelName": "flash_lite",
+                    },
+                )
+                mock_start.assert_called_once_with(
+                    run_id="subagent:sub-fallback-1",
+                    role="subagent",
+                    model="flash_lite",
+                    owned_files=[],
+                )
+
+                # Root Stop must be ignored
+                agy_hook.dispatch_event(
+                    "Stop",
+                    {
+                        "conversationId": "root-1",
+                        "rootConversationId": "root-1",
+                        "terminationReason": "ERROR",
+                    },
+                )
+                self.assertEqual(mock_stop.call_count, 0)
+
+                # Subagent Stop with ERROR marks failed
+                agy_hook.dispatch_event(
+                    "Stop",
+                    {
+                        "conversationId": "sub-fallback-1",
+                        "rootConversationId": "root-1",
+                        "terminationReason": "ERROR",
+                        "error": "boom",
+                    },
+                )
+                mock_stop.assert_called_once_with(
+                    run_id="subagent:sub-fallback-1",
+                    status="failed",
+                    error="boom",
+                )
+
+    def test_subagent_prompt_path_dedup_limit_and_corrupt_state_safe(self) -> None:
+        prompt = " ".join(f"apps/agent/file_{i}.py" for i in range(12)) + " apps/agent/file_0.py"
+        paths = agy_hook._extract_owned_files_from_prompt(prompt, limit=8)
+        self.assertEqual(len(paths), 8)
+        self.assertEqual(paths[0], "apps/agent/file_0.py")
+        self.assertEqual(paths[-1], "apps/agent/file_7.py")
+
+        target = str(hub.REPO_ROOT / "apps" / "agent" / "src" / "wms_agent" / "api" / "app.py")
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            corrupt_state = Path(tmp_dir) / ".subagent_state.json"
+            corrupt_state.write_text("{corrupt-json", encoding="utf-8")
+            with (
+                mock.patch.object(agy_hook, "SUBAGENT_STATE_FILE", corrupt_state),
+                mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()),
+            ):
+                res = agy_hook.handle_pre_tool_use(
+                    {
+                        "conversationId": "sub-x",
+                        "rootConversationId": "root-1",
+                        "toolCall": {"name": "edit_file", "args": {"Path": target}},
+                    }
+                )
+            self.assertEqual(res, {"decision": "allow"})
+
+    def test_format_quota_summary_auto_degrade_label(self) -> None:
+        override_data = {
+            "quota_levels": {
+                "antigravity": "green",
+                "codex": "yellow",
+            }
+        }
+
+        def fake_get_quota_level(tool: str, _override: dict | None = None) -> str:
+            if tool == "antigravity":
+                return "yellow"
+            if tool == "codex":
+                return "yellow"
+            return "green"
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            override_file = Path(tmp_dir) / "local.override.json"
+            override_file.write_text(json.dumps(override_data), encoding="utf-8")
+            with (
+                mock.patch.object(agy_hook, "LOCAL_OVERRIDE_FILE", override_file),
+                mock.patch.object(hub, "get_quota_level", side_effect=fake_get_quota_level),
+            ):
+                summary = agy_hook._format_quota_summary(now=1_700_000_000.0)
+
+        self.assertIn("antigravity=yellow(自动降档)", summary)
+        self.assertIn("codex=yellow", summary)
+        self.assertNotIn("codex=yellow(自动降档)", summary)
+
+    def test_pre_invocation_context_80k_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            brain_root = Path(tmp_dir)
+            state_file = brain_root / "runs" / ".hook_ctx_warn_state.json"
+
+            # 1. Transcript with 95K (<150K): no warning
+            logs_95k = brain_root / "conv-95k" / ".system_generated" / "logs"
+            logs_95k.mkdir(parents=True, exist_ok=True)
+            (logs_95k / "transcript_full.jsonl").write_text(
+                json.dumps({"input_tokens": 80_000, "cache_read_tokens": 15_000}) + "\n",
+                encoding="utf-8",
+            )
+
+            # 2. Transcript with 130K (<150K): no warning
+            logs_130k = brain_root / "conv-130k" / ".system_generated" / "logs"
+            logs_130k.mkdir(parents=True, exist_ok=True)
+            (logs_130k / "transcript_full.jsonl").write_text(
+                json.dumps({"input_tokens": 100_000, "cache_read_tokens": 30_000}) + "\n",
+                encoding="utf-8",
+            )
+
+            # 3. Transcript with 165K (>=150K): triggers tier 150K
+            logs_165k = brain_root / "conv-165k" / ".system_generated" / "logs"
+            logs_165k.mkdir(parents=True, exist_ok=True)
+            transcript_165k = logs_165k / "transcript_full.jsonl"
+            transcript_165k.write_text(
+                json.dumps({"input_tokens": 120_000, "cache_read_tokens": 45_000}) + "\n",
+                encoding="utf-8",
+            )
+
+            with (
+                mock.patch.dict(os.environ, {"AGY_BRAIN_DIR": str(brain_root)}),
+                mock.patch.object(agy_hook, "CTX_WARN_STATE_FILE", state_file),
+                mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()),
+            ):
+                # 1) 95K (<150K) not triggering
+                res_95k = agy_hook.handle_pre_invocation(
+                    {
+                        "conversationId": "conv-95k",
+                        "rootConversationId": "conv-95k",
+                    }
+                )
+                self.assertEqual(res_95k, {})
+
+                # 2) 130K (<150K) does not trigger
+                res_130k = agy_hook.handle_pre_invocation(
+                    {
+                        "conversationId": "conv-130k",
+                        "rootConversationId": "conv-130k",
+                    }
+                )
+                self.assertEqual(res_130k, {})
+
+                # 3) 165K triggers 150K tier warning once
+                res_165k_1 = agy_hook.handle_pre_invocation(
+                    {
+                        "conversationId": "conv-165k",
+                        "rootConversationId": "conv-165k",
+                    }
+                )
+                warning_step = None
+                for step in res_165k_1.get("injectSteps", []):
+                    msg = step.get("systemMessage", {}).get("systemMessage", "")
+                    if "[.agent-hub 上下文膨胀预警]" in msg:
+                        warning_step = msg
+                        break
+                self.assertIsNotNone(warning_step)
+                self.assertIn("165K", warning_step)
+                self.assertIn("120K", warning_step)
+                self.assertIn("150K 档位", warning_step)
+
+                # Same tier (165K) silence
+                res_165k_2 = agy_hook.handle_pre_invocation(
+                    {
+                        "conversationId": "conv-165k",
+                        "rootConversationId": "conv-165k",
+                    }
+                )
+                self.assertEqual(res_165k_2, {})
+
+                # 4) Cross over 220K (mock 235K) triggers 220K tier warning once, then silence
+                with mock.patch.object(
+                    agy_hook, "_get_conversation_context_usage", return_value=(235_000, 190_000)
+                ):
+                    res_235k_1 = agy_hook.handle_pre_invocation(
+                        {
+                            "conversationId": "conv-165k",
+                            "rootConversationId": "conv-165k",
+                        }
+                    )
+                    msg2 = res_235k_1["injectSteps"][0]["systemMessage"]["systemMessage"]
+                    self.assertIn("235K", msg2)
+                    self.assertIn("190K", msg2)
+                    self.assertIn("220K 档位", msg2)
+
+                    res_235k_2 = agy_hook.handle_pre_invocation(
+                        {
+                            "conversationId": "conv-165k",
+                            "rootConversationId": "conv-165k",
+                        }
+                    )
+                    self.assertNotIn("injectSteps", res_235k_2)
+
+                # 5) Compacted back to 30K (<150K) resets state, then rewriting 165K triggers again
+                transcript_165k.write_text(
+                    json.dumps({"input_tokens": 20_000, "cache_read_tokens": 10_000}) + "\n",
+                    encoding="utf-8",
+                )
+                res_30k = agy_hook.handle_pre_invocation(
+                    {
+                        "conversationId": "conv-165k",
+                        "rootConversationId": "conv-165k",
+                    }
+                )
+                self.assertNotIn("injectSteps", res_30k)
+                self.assertNotIn("conv-165k", json.loads(state_file.read_text(encoding="utf-8")))
+
+                transcript_165k.write_text(
+                    json.dumps({"input_tokens": 120_000, "cache_read_tokens": 45_000}) + "\n",
+                    encoding="utf-8",
+                )
+                res_again = agy_hook.handle_pre_invocation(
+                    {
+                        "conversationId": "conv-165k",
+                        "rootConversationId": "conv-165k",
+                    }
+                )
+                again_msg = res_again["injectSteps"][0]["systemMessage"]["systemMessage"]
+                self.assertIn("[.agent-hub 上下文膨胀预警]", again_msg)
+                self.assertIn("165K", again_msg)
+                self.assertIn("120K", again_msg)
+                self.assertIn("150K 档位", again_msg)
+
+                # 6) Subagent does not trigger
+                sub_logs = brain_root / "conv-sub" / ".system_generated" / "logs"
+                sub_logs.mkdir(parents=True, exist_ok=True)
+                (sub_logs / "transcript_full.jsonl").write_text(
+                    json.dumps({"input_tokens": 200_000, "cache_read_tokens": 50_000}) + "\n",
+                    encoding="utf-8",
+                )
+                res_sub = agy_hook.handle_pre_invocation(
+                    {
+                        "conversationId": "conv-sub",
+                        "rootConversationId": "root-parent",
+                    }
+                )
+                self.assertNotIn("injectSteps", res_sub)
+
+    def test_subagent_gate_uses_quota_and_disabled_state(self) -> None:
+        with mock.patch.object(agy_hook, "_record_invoke_subagent") as record:
+            for level, disabled in (("green", False), ("yellow", False), ("red", False), ("green", True)):
+                agy_hook.LOCAL_OVERRIDE_FILE.write_text(json.dumps({
+                    "external_first": True,
+                    "quota_levels": {"antigravity": level},
+                    "disabled_agents": ["antigravity"] if disabled else [],
+                }), encoding="utf-8")
+                for type_name in ("coder", "research", "browser"):
+                    with self.subTest(level=level, disabled=disabled, type_name=type_name):
+                        payload = {"toolCall": {"name": "invoke_subagent", "args": {
+                            "TypeName": type_name, "Role": "Backend Coder", "Model": "pro",
+                        }}}
+                        result = agy_hook.handle_pre_tool_use(payload)
+                        expected = "deny" if type_name == "coder" and (level == "red" or disabled) else "allow"
+                        self.assertEqual(result["decision"], expected)
+                        if expected == "deny":
+                            self.assertIn("antigravity", result["reason"])
+            self.assertEqual(record.call_count, 10)
+
+    def test_external_first_status_in_injected_messages(self) -> None:
+        with mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()):
+            for enabled in (True, False):
+                agy_hook.LOCAL_OVERRIDE_FILE.write_text(
+                    json.dumps({"external_first": enabled}), encoding="utf-8"
+                )
+                expected = f"省主控模式: external_first={'ON' if enabled else 'OFF'}"
+                session = agy_hook.handle_session_start({})
+                heartbeat = agy_hook.handle_pre_invocation({"invocationNum": 12})
+                for result in (session, heartbeat):
+                    message = result["injectSteps"][0]["systemMessage"]["systemMessage"]
+                    self.assertIn(expected, message)
+                    if enabled:
+                        self.assertIn("外部 CLI 高权重优先，总控子 Agent 按小权重协同分担", message)
 
 if __name__ == "__main__":
     unittest.main()
