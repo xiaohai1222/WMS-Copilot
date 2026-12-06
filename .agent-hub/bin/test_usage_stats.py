@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+.agent-hub/bin/usage_stats.py 单元测试（纯 Python 标准库 unittest，零外部依赖）
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+BIN_DIR = Path(__file__).resolve().parent
+if str(BIN_DIR) not in sys.path:
+    sys.path.insert(0, str(BIN_DIR))
+
+import usage_stats  # noqa: E402
+
+
+def _iso_utc(ts: float) -> str:
+    return dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _write_lines(path: Path, lines: list[str | dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    content = []
+    for item in lines:
+        if isinstance(item, dict):
+            content.append(json.dumps(item, ensure_ascii=False))
+        else:
+            content.append(item)
+    path.write_text("\n".join(content) + "\n", encoding="utf-8")
+
+
+class UsageStatsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        usage_stats.clear_cache()
+
+    def tearDown(self) -> None:
+        usage_stats.clear_cache()
+
+    def test_transcript_windows_fallback_bad_lines_and_mtime_skip(self) -> None:
+        now_ts = 1796520000.0  # 固定基准时间（UTC）
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp)
+
+            # 会话 1：同时存在 transcript_full.jsonl 与 transcript.jsonl（只读 full，不重复统计）
+            conv1_logs = brain / "conv-1" / ".system_generated" / "logs"
+            full_path = conv1_logs / "transcript_full.jsonl"
+            compact_path = conv1_logs / "transcript.jsonl"
+            _write_lines(
+                full_path,
+                [
+                    # 5H 内：gemini-pro
+                    {
+                        "created_at": _iso_utc(now_ts - 3600),
+                        "model": "gemini-pro",
+                        "input_tokens": 100,
+                        "output_tokens": 50,
+                        "cache_read_tokens": 200,
+                    },
+                    # 5H - 24H 间：gemini-pro
+                    {
+                        "created_at": _iso_utc(now_ts - 10 * 3600),
+                        "model": "gemini-pro",
+                        "input_tokens": 300,
+                        "output_tokens": 100,
+                        "cache_read_tokens": 500,
+                    },
+                    # 5H 内：gemini-flash
+                    {
+                        "created_at": _iso_utc(now_ts - 2 * 3600),
+                        "model": "gemini-flash",
+                        "input_tokens": 40,
+                        "output_tokens": 10,
+                        "cache_read_tokens": 25,
+                    },
+                    # 24H 外：必须忽略
+                    {
+                        "created_at": _iso_utc(now_ts - 25 * 3600),
+                        "model": "gemini-pro",
+                        "input_tokens": 9999,
+                        "output_tokens": 9999,
+                        "cache_read_tokens": 9999,
+                    },
+                    # 各类坏行 / 缺字段：静默跳过
+                    "{invalid json",
+                    "[]",
+                    "",
+                    {"created_at": _iso_utc(now_ts - 60), "input_tokens": 10, "output_tokens": 10},
+                    {"created_at": _iso_utc(now_ts - 60), "model": "   ", "input_tokens": 10, "output_tokens": 10},
+                    {"created_at": _iso_utc(now_ts - 60), "model": "gemini-pro", "input_tokens": 10},
+                    {"created_at": _iso_utc(now_ts - 60), "model": "gemini-pro", "input_tokens": True, "output_tokens": 5},
+                    {"created_at": _iso_utc(now_ts - 60), "model": "gemini-pro", "input_tokens": -1, "output_tokens": 5},
+                    {"created_at": "bad-timestamp", "model": "gemini-pro", "input_tokens": 10, "output_tokens": 5},
+                ],
+            )
+            _write_lines(
+                compact_path,
+                [
+                    {
+                        "created_at": _iso_utc(now_ts - 600),
+                        "model": "should-not-count",
+                        "input_tokens": 8888,
+                        "output_tokens": 8888,
+                    }
+                ],
+            )
+            os.utime(full_path, (now_ts - 60, now_ts - 60))
+            os.utime(compact_path, (now_ts - 60, now_ts - 60))
+
+            # 会话 2：仅 transcript.jsonl（回退读取），且缺少 cache_read_tokens（按 0 处理）
+            conv2_logs = brain / "conv-2" / ".system_generated" / "logs"
+            conv2_compact = conv2_logs / "transcript.jsonl"
+            _write_lines(
+                conv2_compact,
+                [
+                    {
+                        "created_at": _iso_utc(now_ts - 1800),
+                        "model": "gemini-flash",
+                        "input_tokens": 70,
+                        "output_tokens": 30,
+                    }
+                ],
+            )
+            os.utime(conv2_compact, (now_ts - 100, now_ts - 100))
+
+            # 会话 3：文件 mtime 早于 now - 24h，整文件跳过（即使行内时间看起来在 24h 内）
+            conv3_logs = brain / "conv-3" / ".system_generated" / "logs"
+            old_full = conv3_logs / "transcript_full.jsonl"
+            _write_lines(
+                old_full,
+                [
+                    {
+                        "created_at": _iso_utc(now_ts - 60),
+                        "model": "gemini-pro",
+                        "input_tokens": 50000,
+                        "output_tokens": 50000,
+                    }
+                ],
+            )
+            old_mtime = now_ts - 25 * 3600
+            os.utime(old_full, (old_mtime, old_mtime))
+
+            before_text = full_path.read_text(encoding="utf-8")
+
+            with mock.patch.object(
+                usage_stats.hub,
+                "load_active_runs",
+                return_value={"runs": []},
+            ):
+                res = usage_stats.summarize_usage(now=now_ts, brain_dir=brain)
+
+            # 只读验证：文件内容未改动
+            self.assertEqual(full_path.read_text(encoding="utf-8"), before_text)
+            self.assertEqual(res["transcripts_scanned"], 2)
+
+            agy = res["antigravity"]
+            # 5H: (100+50) + (40+10) + (70+30) = 300
+            self.assertEqual(agy["tokens_5h"], 300)
+            # 24H: 300 + (300+100) = 700
+            self.assertEqual(agy["tokens_24h"], 700)
+            # cache_read 单独累计，不计入 tokens
+            self.assertEqual(agy["cache_read_5h"], 225)
+            self.assertEqual(agy["cache_read_24h"], 725)
+
+            models_map = {m["model"]: m for m in agy["models"]}
+            self.assertEqual(set(models_map.keys()), {"gemini-pro", "gemini-flash"})
+            self.assertEqual(models_map["gemini-pro"], {"model": "gemini-pro", "tokens_5h": 150, "tokens_24h": 550})
+            self.assertEqual(models_map["gemini-flash"], {"model": "gemini-flash", "tokens_5h": 150, "tokens_24h": 150})
+
+    def test_agy_brain_dir_env_and_missing_dir(self) -> None:
+        now_ts = 1796520000.0
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp) / "custom_brain"
+            tpath = brain / "c1" / ".system_generated" / "logs" / "transcript.jsonl"
+            _write_lines(
+                tpath,
+                [
+                    {
+                        "created_at": _iso_utc(now_ts - 300),
+                        "model": "claude-sonnet",
+                        "input_tokens": 12,
+                        "output_tokens": 8,
+                        "cache_read_tokens": 5,
+                    }
+                ],
+            )
+            os.utime(tpath, (now_ts - 10, now_ts - 10))
+
+            with mock.patch.dict(os.environ, {"AGY_BRAIN_DIR": str(brain)}), mock.patch.object(
+                usage_stats.hub, "load_active_runs", return_value={"runs": []}
+            ):
+                res = usage_stats.summarize_usage(now=now_ts)
+
+            self.assertEqual(res["transcripts_scanned"], 1)
+            self.assertEqual(res["antigravity"]["tokens_5h"], 20)
+            self.assertEqual(res["antigravity"]["cache_read_5h"], 5)
+
+            missing = Path(tmp) / "does_not_exist"
+            with mock.patch.object(usage_stats.hub, "load_active_runs", return_value={"runs": []}):
+                res_missing = usage_stats.summarize_usage(now=now_ts, brain_dir=missing)
+            self.assertEqual(res_missing["transcripts_scanned"], 0)
+            self.assertEqual(res_missing["antigravity"]["tokens_24h"], 0)
+            self.assertEqual(res_missing["antigravity"]["models"], [])
+
+    def test_external_runs_aggregation_and_fault_tolerance(self) -> None:
+        now_ts = 1796520000.0
+        fake_runs = {
+            "updated_at": "2026-12-06 00:00:00",
+            "runs": [
+                # codex 5H 内
+                {
+                    "agent": "codex",
+                    "started_ts": now_ts - 1800,
+                    "duration_seconds": 12.5,
+                },
+                # codex 5H-24H 间
+                {
+                    "agent": "codex",
+                    "started_ts": now_ts - 8 * 3600,
+                    "duration_seconds": 30.0,
+                },
+                # codex 24H 外（忽略）
+                {
+                    "agent": "codex",
+                    "started_ts": now_ts - 26 * 3600,
+                    "duration_seconds": 999.0,
+                },
+                # cursor 仅传 started_at（UTC Z）与 duration 兼容字段
+                {
+                    "agent": "cursor",
+                    "started_at": _iso_utc(now_ts - 3600),
+                    "duration": 5.5,
+                },
+                # antigravity 自身必须排除
+                {
+                    "agent": "antigravity",
+                    "started_ts": now_ts - 100,
+                    "duration_seconds": 50.0,
+                },
+                # 坏数据静默忽略
+                "not-a-dict",
+                {"agent": "", "started_ts": now_ts - 100},
+                {"agent": "claude", "started_at": "unparseable-time"},
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_brain = Path(tmp)
+            with mock.patch.object(usage_stats.hub, "load_active_runs", return_value=fake_runs) as m_load:
+                res = usage_stats.summarize_usage(now=now_ts, brain_dir=empty_brain)
+                m_load.assert_called_once_with(limit=100000)
+
+            self.assertEqual(
+                res["external"],
+                {
+                    "codex": {"dispatch_5h": 1, "dispatch_24h": 2, "duration_seconds_24h": 42.5},
+                    "cursor": {"dispatch_5h": 1, "dispatch_24h": 1, "duration_seconds_24h": 5.5},
+                },
+            )
+
+            # load_active_runs 抛异常时返回空 dict，不抛异常
+            usage_stats.clear_cache()
+            with mock.patch.object(usage_stats.hub, "load_active_runs", side_effect=RuntimeError("boom")):
+                res_err = usage_stats.summarize_usage(now=now_ts, brain_dir=empty_brain)
+            self.assertEqual(res_err["external"], {})
+
+            # load_active_runs 返回非法结构时返回空 dict
+            usage_stats.clear_cache()
+            with mock.patch.object(usage_stats.hub, "load_active_runs", return_value={"runs": "invalid"}):
+                res_bad = usage_stats.summarize_usage(now=now_ts, brain_dir=empty_brain)
+            self.assertEqual(res_bad["external"], {})
+
+    def test_memory_cache_60s_and_clear_cache(self) -> None:
+        now_ts = 1796520000.0
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp)
+            mono_values = iter([100.0, 100.0, 120.0, 121.0, 121.0, 185.0, 185.0])
+
+            with mock.patch.object(
+                usage_stats.hub,
+                "load_active_runs",
+                return_value={"runs": [{"agent": "codex", "started_ts": now_ts - 60, "duration_seconds": 2.0}]},
+            ) as m_load, mock.patch.object(
+                usage_stats.time,
+                "monotonic",
+                side_effect=lambda: next(mono_values),
+            ):
+                first = usage_stats.summarize_usage(now=now_ts, brain_dir=brain)
+                # 外部修改返回值不应污染缓存
+                first["external"]["codex"]["dispatch_5h"] = 999
+
+                # 20 秒后同参数命中缓存，不重复调用 load_active_runs
+                second = usage_stats.summarize_usage(now=now_ts, brain_dir=brain)
+                self.assertEqual(m_load.call_count, 1)
+                self.assertEqual(second["external"]["codex"]["dispatch_5h"], 1)
+
+                # clear_cache 后立即重新计算
+                usage_stats.clear_cache()
+                third = usage_stats.summarize_usage(now=now_ts, brain_dir=brain)
+                self.assertEqual(m_load.call_count, 2)
+                self.assertEqual(third["external"]["codex"]["dispatch_5h"], 1)
+
+                # 超过 60 秒 TTL 自动失效重算
+                fourth = usage_stats.summarize_usage(now=now_ts, brain_dir=brain)
+                self.assertEqual(m_load.call_count, 3)
+                self.assertEqual(fourth["external"]["codex"]["dispatch_5h"], 1)
+
+    def test_memory_cache_with_default_now_none(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp)
+            with mock.patch.object(usage_stats.hub, "load_active_runs", return_value={"runs": []}) as m_load:
+                usage_stats.summarize_usage(brain_dir=brain)
+                usage_stats.summarize_usage(brain_dir=brain)
+                self.assertEqual(m_load.call_count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

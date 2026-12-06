@@ -31,6 +31,13 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+try:
+    import usage_stats  # type: ignore
+except Exception:
+    usage_stats = None  # type: ignore
+
+_USAGE_STATS_IMPORTED = usage_stats is not None
+
 
 HUB_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = HUB_DIR.parent
@@ -44,6 +51,9 @@ ACTIVE_RUN_PATH = RUNS_DIR / "active_run.json"
 ACTIVE_RUNS_PATH = RUNS_DIR / "active_runs.json"
 
 _STATE_LOCK = threading.RLock()
+_USAGE_CACHE_LOCK = threading.Lock()
+_USAGE_CACHE_TTL_SECONDS = 60.0
+_USAGE_CACHE: dict[str, Any] = {"ts": None, "data": {}}
 _CONCURRENCY_MIN = 1
 _CONCURRENCY_MAX = 8
 
@@ -202,6 +212,7 @@ def load_local_override() -> dict[str, Any]:
         "custom_binaries": {},
         "quota_levels": {},
         "cooldowns": {},
+        "quota_thresholds": {},
     }
     raw = _load_json(LOCAL_OVERRIDE_PATH, {})
     base.update(raw)
@@ -222,11 +233,115 @@ _RATE_LIMIT_RE = re.compile(
 )
 
 
+def clear_usage_cache() -> None:
+    """清空 5H/24H 用量汇总缓存。"""
+    with _USAGE_CACHE_LOCK:
+        _USAGE_CACHE["ts"] = None
+        _USAGE_CACHE["data"] = {}
+
+
+def _get_usage_summary_cached(ttl_seconds: float = _USAGE_CACHE_TTL_SECONDS) -> dict[str, Any]:
+    """带 60 秒 TTL 缓存调用 usage_stats.summarize_usage()，模块缺失或异常时返回空字典。"""
+    now = time.time()
+    with _USAGE_CACHE_LOCK:
+        cached_ts = _USAGE_CACHE.get("ts")
+        if cached_ts is not None and (now - float(cached_ts)) < ttl_seconds:
+            return dict(_USAGE_CACHE.get("data") or {})
+
+        mod = usage_stats
+        if mod is None and not _USAGE_STATS_IMPORTED:
+            mod = sys.modules.get("usage_stats")
+            if mod is None and "usage_stats" not in sys.modules:
+                try:
+                    import usage_stats as mod  # type: ignore
+                except Exception:
+                    mod = None
+        if mod is None:
+            return {}
+        try:
+            raw = mod.summarize_usage()
+        except Exception:
+            return {}
+        data = dict(raw) if isinstance(raw, dict) else {}
+        _USAGE_CACHE["ts"] = now
+        _USAGE_CACHE["data"] = data
+        return dict(data)
+
+
+def _parse_threshold_value(raw: Any) -> int:
+    if isinstance(raw, bool):
+        return 0
+    try:
+        val = int(raw or 0)
+    except (TypeError, ValueError):
+        return 0
+    return val if val > 0 else 0
+
+
+def get_quota_threshold(agent: str, override: dict[str, Any] | None = None) -> int:
+    """读取某 Agent 的 5H Token 软阈值（0 或缺失表示不启用）。"""
+    ov = override if override is not None else load_local_override()
+    thresholds = ov.get("quota_thresholds")
+    if not isinstance(thresholds, dict):
+        return 0
+    return _parse_threshold_value(thresholds.get(f"{agent}_5h_tokens", 0))
+
+
+def set_quota_threshold(agent: str, tokens: int) -> None:
+    """设置某 Agent 的 5H Token 软阈值（N>=0 整数，0 表示不启用），否则抛 ValueError。"""
+    if isinstance(tokens, bool):
+        raise ValueError(f"阈值必须为 >=0 的整数（收到: {tokens}）")
+    try:
+        n = int(tokens)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"阈值必须为 >=0 的整数（收到: {tokens}）") from exc
+    if n < 0:
+        raise ValueError(f"阈值必须为 >=0 的整数（收到: {n}）")
+    aid = str(agent or "").strip()
+    if not aid:
+        raise ValueError("agent 不能为空")
+    with _STATE_LOCK:
+        ov = load_local_override()
+        raw_th = ov.get("quota_thresholds")
+        thresholds = dict(raw_th) if isinstance(raw_th, dict) else {}
+        thresholds[f"{aid}_5h_tokens"] = n
+        ov["quota_thresholds"] = thresholds
+        save_local_override(ov)
+
+
+def get_auto_degrade_info(agent: str, override: dict[str, Any] | None = None) -> dict[str, Any]:
+    """返回软阈值自动降档评估信息：{"over_threshold": bool, "threshold": int, "tokens_5h": int}。"""
+    threshold = get_quota_threshold(agent, override)
+    usage = _get_usage_summary_cached()
+    agent_usage = usage.get(agent) if isinstance(usage, dict) else None
+    tokens_5h = 0
+    if isinstance(agent_usage, dict):
+        raw_tok = agent_usage.get("tokens_5h", 0)
+        if not isinstance(raw_tok, bool):
+            try:
+                tokens_5h = max(0, int(raw_tok or 0))
+            except (TypeError, ValueError):
+                tokens_5h = 0
+    over_threshold = threshold > 0 and tokens_5h > threshold
+    return {
+        "over_threshold": over_threshold,
+        "threshold": threshold,
+        "tokens_5h": tokens_5h,
+    }
+
+
 def get_quota_level(agent: str, override: dict[str, Any] | None = None) -> str:
-    """读取某 Agent 的额度水位（缺失或非法值均视为 green）。"""
+    """读取某 Agent 的有效额度水位（人工 yellow/red 保持不变；green 且超 5H 软阈值时自动降为 yellow）。"""
     ov = override if override is not None else load_local_override()
     level = str((ov.get("quota_levels") or {}).get(agent) or "green").strip().lower()
-    return level if level in QUOTA_LEVELS else "green"
+    manual = level if level in QUOTA_LEVELS else "green"
+    if manual != "green":
+        return manual
+    if get_quota_threshold(agent, ov) <= 0:
+        return "green"
+    if get_auto_degrade_info(agent, ov)["over_threshold"]:
+        return "yellow"
+    return "green"
 
 
 def get_cooldown_until(agent: str, override: dict[str, Any] | None = None) -> float:
@@ -1768,6 +1883,17 @@ def cmd_config(args: argparse.Namespace) -> int:
         print(f"已将 [{args.agent}] 额度水位设为: {args.level}")
         return 0
 
+    if action == "set-threshold":
+        try:
+            set_quota_threshold(args.agent, args.tokens)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        n = int(args.tokens)
+        status_msg = "不启用" if n == 0 else f"{n} tokens"
+        print(f"已将 [{args.agent}] 5H 软阈值设为: {status_msg}")
+        return 0
+
     if action == "clear-cooldown":
         clear_cooldown(args.agent)
         print(f"已清除 [{args.agent}] 的冷却状态")
@@ -1912,6 +2038,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_sq = cfg_sub.add_parser("set-quota", help="设置某个 Agent 的额度水位（green/yellow/red）")
     p_sq.add_argument("--agent", required=True)
     p_sq.add_argument("--level", required=True, choices=list(QUOTA_LEVELS))
+    p_st = cfg_sub.add_parser("set-threshold", help="设置某个 Agent 的 5H Token 软阈值（0 表示不启用）")
+    p_st.add_argument("--agent", required=True)
+    p_st.add_argument("--tokens", required=True, type=int)
     p_cc = cfg_sub.add_parser("clear-cooldown", help="清除某个 Agent 的 429 冷却状态")
     p_cc.add_argument("--agent", required=True)
     p_sp = cfg_sub.add_parser("set-prefer", help="覆盖本机某角色的路由优先级")

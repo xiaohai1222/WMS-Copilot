@@ -112,8 +112,10 @@ class HubSchedulerTestBase(unittest.TestCase):
         ]
         for p in self._patches:
             p.start()
+        hub.clear_usage_cache()
 
     def tearDown(self) -> None:
+        hub.clear_usage_cache()
         for p in reversed(self._patches):
             p.stop()
         self._tmp.cleanup()
@@ -662,6 +664,138 @@ class TestQuotaCooldownAndComplexityRouting(HubSchedulerTestBase):
             hub.count_today_dispatches(now=now, agent_ids=["claude", "claude_code"]),
             {"claude": 0, "claude_code": 1},
         )
+
+
+class TestSoftThresholdAutoDegrade(HubSchedulerTestBase):
+    """⑦ Stage B2：5H Token 软阈值自动降档、缓存与容错。"""
+
+    BINS = {"codex": "/bin/codex", "cursor-agent": "/bin/cursor-agent"}
+
+    @staticmethod
+    def _fake_usage_module(summary: dict | None = None, exc: Exception | None = None):
+        class _FakeUsageStats:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def summarize_usage(self, now=None, brain_dir=None):
+                self.calls += 1
+                if exc is not None:
+                    raise exc
+                return summary or {}
+
+        return _FakeUsageStats()
+
+    def test_threshold_disabled_when_missing_or_zero(self) -> None:
+        fake = self._fake_usage_module({"antigravity": {"tokens_5h": 999999, "tokens_24h": 999999}})
+        with mock.patch.object(hub, "usage_stats", fake):
+            info = hub.get_auto_degrade_info("antigravity")
+            self.assertEqual(info, {"over_threshold": False, "threshold": 0, "tokens_5h": 999999})
+            self.assertEqual(hub.get_quota_level("antigravity"), "green")
+
+            hub.set_quota_threshold("antigravity", 0)
+            info2 = hub.get_auto_degrade_info("antigravity")
+            self.assertEqual(info2, {"over_threshold": False, "threshold": 0, "tokens_5h": 999999})
+            self.assertEqual(hub.get_quota_level("antigravity"), "green")
+
+    def test_below_or_equal_threshold_stays_green(self) -> None:
+        hub.set_quota_threshold("antigravity", 100000)
+        fake = self._fake_usage_module({"antigravity": {"tokens_5h": 100000, "tokens_24h": 150000}})
+        with mock.patch.object(hub, "usage_stats", fake), self._mock_binaries(self.BINS):
+            info = hub.get_auto_degrade_info("antigravity")
+            self.assertEqual(info, {"over_threshold": False, "threshold": 100000, "tokens_5h": 100000})
+            self.assertEqual(hub.get_quota_level("antigravity"), "green")
+            probe = hub.probe_agents(host="antigravity")
+            self.assertEqual(probe["agents"]["antigravity"]["quota_level"], "green")
+
+    def test_over_threshold_auto_degrades_to_yellow_without_mutating_file(self) -> None:
+        hub.set_quota_threshold("antigravity", 100000)
+        before_raw = self.override_path.read_text(encoding="utf-8")
+        fake = self._fake_usage_module({"antigravity": {"tokens_5h": 100001, "tokens_24h": 200000}})
+        with mock.patch.object(hub, "usage_stats", fake), self._mock_binaries(self.BINS):
+            info = hub.get_auto_degrade_info("antigravity")
+            self.assertEqual(info, {"over_threshold": True, "threshold": 100000, "tokens_5h": 100001})
+            self.assertEqual(hub.get_quota_level("antigravity"), "yellow")
+
+            probe = hub.probe_agents(host="antigravity")
+            self.assertEqual(probe["agents"]["antigravity"]["quota_level"], "yellow")
+
+            # 有效水位 yellow 在 medium 复杂度下触发溢出分流给 green 的 codex
+            plan_res = hub.schedule_plan(
+                {"plan_id": "p_degrade", "tasks": [{"id": "t1", "capability": "backend", "complexity": "medium"}]},
+                host="antigravity",
+            )
+            self.assertTrue(plan_res["ok"])
+            self.assertEqual(plan_res["waves"][0]["tasks"][0]["assigned_to"], "codex")
+
+        # 验证未自动改写 local.override.json 文件内容
+        after_raw = self.override_path.read_text(encoding="utf-8")
+        self.assertEqual(before_raw, after_raw)
+
+    def test_manual_red_and_yellow_not_overridden(self) -> None:
+        hub.set_quota_threshold("antigravity", 100000)
+        hub.set_quota_level("antigravity", "red")
+        fake_over = self._fake_usage_module({"antigravity": {"tokens_5h": 500000}})
+        with mock.patch.object(hub, "usage_stats", fake_over), self._mock_binaries(self.BINS):
+            self.assertEqual(hub.get_quota_level("antigravity"), "red")
+            self.assertEqual(hub.probe_agents(host="antigravity")["agents"]["antigravity"]["quota_level"], "red")
+
+        # 人工设为 yellow 且用量未超阈值时，也不自动升回 green
+        hub.set_quota_level("antigravity", "yellow")
+        hub.clear_usage_cache()
+        fake_low = self._fake_usage_module({"antigravity": {"tokens_5h": 10}})
+        with mock.patch.object(hub, "usage_stats", fake_low):
+            self.assertEqual(hub.get_quota_level("antigravity"), "yellow")
+
+    def test_usage_module_missing_or_exception_fallback(self) -> None:
+        hub.set_quota_threshold("antigravity", 1000)
+        # 1. 模块缺失（None）
+        with mock.patch.object(hub, "usage_stats", None), mock.patch.object(hub, "_USAGE_STATS_IMPORTED", True):
+            self.assertEqual(hub.get_auto_degrade_info("antigravity"), {"over_threshold": False, "threshold": 1000, "tokens_5h": 0})
+            self.assertEqual(hub.get_quota_level("antigravity"), "green")
+
+        # 2. summarize_usage 抛异常
+        hub.clear_usage_cache()
+        fake_err = self._fake_usage_module(exc=RuntimeError("corrupt transcript"))
+        with mock.patch.object(hub, "usage_stats", fake_err), self._mock_binaries(self.BINS):
+            self.assertEqual(hub.get_auto_degrade_info("antigravity"), {"over_threshold": False, "threshold": 1000, "tokens_5h": 0})
+            self.assertEqual(hub.get_quota_level("antigravity"), "green")
+            probe = hub.probe_agents(host="antigravity")
+            self.assertEqual(probe["agents"]["antigravity"]["quota_level"], "green")
+
+    def test_usage_cache_ttl_60s_prevents_rescan(self) -> None:
+        hub.set_quota_threshold("antigravity", 50000)
+        fake = self._fake_usage_module({"antigravity": {"tokens_5h": 60000}})
+        with (
+            mock.patch.object(hub, "usage_stats", fake),
+            mock.patch.object(hub.time, "time", side_effect=[1000.0, 1020.0, 1059.9, 1060.0]),
+        ):
+            self.assertEqual(hub.get_quota_level("antigravity"), "yellow")
+            self.assertEqual(hub.get_quota_level("antigravity"), "yellow")
+            self.assertEqual(hub.get_auto_degrade_info("antigravity")["tokens_5h"], 60000)
+            self.assertEqual(fake.calls, 1)  # 60 秒内命中缓存
+            self.assertEqual(hub.get_auto_degrade_info("antigravity")["tokens_5h"], 60000)
+            self.assertEqual(fake.calls, 2)  # 到达 60 秒后刷新
+
+    def test_config_cli_set_threshold(self) -> None:
+        parser = hub.build_parser()
+        args = parser.parse_args(["config", "set-threshold", "--agent", "antigravity", "--tokens", "120000"])
+        self.assertEqual(args.func(args), 0)
+        self.assertEqual(hub.get_quota_threshold("antigravity"), 120000)
+        ov = hub.load_local_override()
+        self.assertEqual(ov["quota_thresholds"]["antigravity_5h_tokens"], 120000)
+
+        # 设为 0 关闭软阈值
+        args_zero = parser.parse_args(["config", "set-threshold", "--agent", "antigravity", "--tokens", "0"])
+        self.assertEqual(args_zero.func(args_zero), 0)
+        self.assertEqual(hub.get_quota_threshold("antigravity"), 0)
+
+        # 负数拦截
+        with mock.patch("sys.stderr"):
+            bad_args = parser.parse_args(["config", "set-threshold", "--agent", "antigravity", "--tokens", "-5"])
+            self.assertNotEqual(bad_args.func(bad_args), 0)
+
+        with self.assertRaises(ValueError):
+            hub.set_quota_threshold("antigravity", -1)
 
 
 if __name__ == "__main__":

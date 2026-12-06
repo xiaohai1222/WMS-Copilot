@@ -361,6 +361,95 @@
     .today-count { font-family: Consolas, Monaco, monospace; font-size: 13px; font-weight: 600; }
     .quota-err { font-size: 11.5px; color: #fca5a5; grid-column: 1 / -1; }
 
+    /* 额度消耗摘要（SB4） */
+    .usage-panel {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin-bottom: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .usage-head {
+      display: flex; justify-content: space-between; align-items: center;
+      gap: 10px; flex-wrap: wrap;
+    }
+    .usage-title { font-size: 13.5px; font-weight: 700; }
+    .usage-meta { font-size: 11.5px; color: var(--muted); }
+    .usage-err { font-size: 11.5px; color: #fca5a5; }
+    .usage-grid {
+      display: grid;
+      grid-template-columns: 1.4fr 1fr;
+      gap: 12px;
+    }
+    @media (max-width: 860px) {
+      .usage-grid { grid-template-columns: 1fr; }
+    }
+    .usage-block {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      background: #0e1427;
+    }
+    .usage-block-title {
+      font-size: 12.5px; font-weight: 700;
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    }
+    .usage-hint {
+      font-size: 11.5px; color: var(--amber); font-weight: 500;
+    }
+    .usage-stats {
+      display: flex; flex-wrap: wrap; gap: 8px 16px;
+      font-size: 12.5px;
+    }
+    .usage-stat-label { color: var(--muted); margin-right: 4px; }
+    .usage-stat-val {
+      font-family: Consolas, Monaco, monospace; font-weight: 600;
+    }
+    .usage-cache {
+      font-size: 11.5px; color: var(--muted);
+      font-family: Consolas, Monaco, monospace;
+    }
+    .usage-table {
+      width: 100%; border-collapse: collapse; font-size: 12px;
+    }
+    .usage-table th, .usage-table td {
+      text-align: left; padding: 4px 6px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    }
+    .usage-table th { color: var(--muted); font-weight: 600; font-size: 11.5px; }
+    .usage-table td.num {
+      font-family: Consolas, Monaco, monospace; font-weight: 600;
+      text-align: right;
+    }
+    .usage-table th.num { text-align: right; }
+    .usage-ext-row {
+      display: grid;
+      grid-template-columns: 1.1fr 0.9fr 0.9fr 1fr;
+      gap: 6px 10px;
+      padding: 5px 0;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+      align-items: center;
+      font-size: 12px;
+    }
+    .usage-ext-row:last-child { border-bottom: none; }
+    .usage-ext-head { color: var(--muted); font-size: 11.5px; font-weight: 600; }
+    .usage-threshold {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+      padding-top: 8px;
+    }
+    .usage-threshold label { font-size: 12px; color: var(--muted); white-space: nowrap; }
+    .usage-threshold input[type="number"] {
+      width: 120px; padding: 4px 8px;
+      font-family: Consolas, Monaco, monospace; font-size: 12.5px;
+    }
+
     .role-table { display: flex; flex-direction: column; gap: 10px; }
     .role-row {
       background: var(--panel-2);
@@ -480,6 +569,18 @@
           <input type="text" id="newAgentDesc" placeholder="例如：擅长长上下文代码审查与文档整理" />
         </div>
         <button id="submitAddAgentBtn">保存接入到仓库 registry.json</button>
+      </div>
+
+      <!-- 额度消耗只读摘要（SB4） -->
+      <div class="usage-panel" id="usagePanel">
+        <div class="usage-head">
+          <div class="usage-title">额度消耗</div>
+          <div class="usage-meta" id="usageMeta">等待拉取...</div>
+        </div>
+        <div class="usage-err" id="usageErr" style="display:none;"></div>
+        <div class="usage-grid" id="usageBody">
+          <div class="section-sub">正在加载额度消耗...</div>
+        </div>
       </div>
 
       <div class="grid-agents" id="agentsGrid"></div>
@@ -636,6 +737,12 @@
     const QUOTA_LEVELS = ["green", "yellow", "red"];
     const QUOTA_LEVEL_LABEL = { green: "绿", yellow: "黄", red: "红" };
 
+    // 额度消耗摘要（SB4）：30 秒轮询，失败保持原状
+    let USAGE = null;
+    let USAGE_ERR = "";
+    let USAGE_POLL_TIMER = null;
+    let USAGE_THRESHOLD_BUSY = false;
+
     const SAMPLE_DAG_PLAN = {
       name: "WMS-Copilot 4任务并发与文件冲突自动串行演示",
       tasks: [
@@ -759,6 +866,198 @@
       return `${mm}:${ss}`;
     }
 
+    function formatThousands(n) {
+      const num = Number(n);
+      if (!Number.isFinite(num)) return "0";
+      return Math.floor(num).toLocaleString("en-US");
+    }
+
+    function formatDurationSec(sec) {
+      const s = Math.max(0, Number(sec) || 0);
+      if (s < 60) return `${s.toFixed(1)}s`;
+      const m = Math.floor(s / 60);
+      const rem = Math.floor(s % 60);
+      if (m < 60) return `${m}m ${rem}s`;
+      const h = Math.floor(m / 60);
+      const rm = m % 60;
+      return `${h}h ${rm}m`;
+    }
+
+    function ensureUsageTimer() {
+      if (!USAGE_POLL_TIMER) {
+        USAGE_POLL_TIMER = setInterval(() => { fetchUsage({ silent: true }); }, 30000);
+      }
+    }
+
+    function setUsageErr(msg) {
+      USAGE_ERR = msg || "";
+      const errEl = document.getElementById("usageErr");
+      if (!errEl) return;
+      if (USAGE_ERR) {
+        errEl.style.display = "block";
+        errEl.textContent = USAGE_ERR;
+      } else {
+        errEl.style.display = "none";
+        errEl.textContent = "";
+      }
+    }
+
+    function renderUsagePanel() {
+      const body = document.getElementById("usageBody");
+      const meta = document.getElementById("usageMeta");
+      if (!body) return;
+
+      if (!USAGE || !USAGE.usage) {
+        if (!USAGE_ERR) {
+          body.innerHTML = `<div class="section-sub">暂无额度消耗数据</div>`;
+        }
+        if (meta) meta.textContent = USAGE_ERR ? "拉取失败，保持原状" : "等待拉取...";
+        return;
+      }
+
+      const u = USAGE.usage;
+      const ag = (u.antigravity && typeof u.antigravity === "object") ? u.antigravity : {};
+      const ext = (u.external && typeof u.external === "object") ? u.external : {};
+      const scanned = Number(u.transcripts_scanned ?? 0);
+      const over = !!ag.over_threshold;
+      const threshold = Number(ag.threshold_5h ?? 0) || 0;
+      const models = Array.isArray(ag.models) ? ag.models : [];
+
+      if (meta) {
+        meta.textContent = `已扫描 transcript ${formatThousands(scanned)} 条 · 每 30 秒刷新`;
+      }
+
+      const modelRows = models.length
+        ? models.map(m => `
+            <tr>
+              <td>${escapeHtml(m.model || "-")}</td>
+              <td class="num">${formatThousands(m.tokens_5h)}</td>
+              <td class="num">${formatThousands(m.tokens_24h)}</td>
+            </tr>`).join("")
+        : `<tr><td colspan="3" style="color:var(--muted);">暂无按模型明细</td></tr>`;
+
+      const extEntries = Object.entries(ext);
+      const extRows = extEntries.length
+        ? `<div class="usage-ext-row usage-ext-head">
+             <span>Agent</span><span>近 5H 派单</span><span>近 24H 派单</span><span>近 24H 耗时</span>
+           </div>` +
+          extEntries.map(([id, row]) => {
+            const r = row && typeof row === "object" ? row : {};
+            return `<div class="usage-ext-row">
+              <span class="mono">${escapeHtml(id)}</span>
+              <span class="usage-stat-val">${formatThousands(r.dispatch_5h)}</span>
+              <span class="usage-stat-val">${formatThousands(r.dispatch_24h)}</span>
+              <span class="usage-stat-val">${escapeHtml(formatDurationSec(r.duration_seconds_24h))}</span>
+            </div>`;
+          }).join("")
+        : `<div class="section-sub">暂无外部 CLI 消耗记录</div>`;
+
+      const overHint = over
+        ? `<span class="usage-hint">已超阈值，水位自动降为黄</span>`
+        : "";
+
+      body.innerHTML = `
+        <div class="usage-block">
+          <div class="usage-block-title">
+            <span>Antigravity</span>
+            ${overHint}
+          </div>
+          <div class="usage-stats">
+            <div><span class="usage-stat-label">近 5H token</span><span class="usage-stat-val">${formatThousands(ag.tokens_5h)}</span></div>
+            <div><span class="usage-stat-label">近 24H token</span><span class="usage-stat-val">${formatThousands(ag.tokens_24h)}</span></div>
+          </div>
+          <div class="usage-cache">缓存读取 · 5H ${formatThousands(ag.cache_read_5h)} / 24H ${formatThousands(ag.cache_read_24h)}</div>
+          <table class="usage-table">
+            <thead>
+              <tr><th>模型</th><th class="num">5H</th><th class="num">24H</th></tr>
+            </thead>
+            <tbody>${modelRows}</tbody>
+          </table>
+          <div class="usage-threshold">
+            <label for="usageThresholdInput">5H 软阈值（0=不启用）</label>
+            <input type="number" id="usageThresholdInput" min="0" step="1" value="${escapeHtml(threshold)}" ${USAGE_THRESHOLD_BUSY ? "disabled" : ""} />
+            <button class="small secondary" id="usageThresholdSaveBtn" ${USAGE_THRESHOLD_BUSY ? "disabled" : ""}>保存</button>
+          </div>
+        </div>
+        <div class="usage-block">
+          <div class="usage-block-title">外部 CLI</div>
+          ${extRows}
+        </div>
+      `;
+
+      const saveBtn = document.getElementById("usageThresholdSaveBtn");
+      if (saveBtn) {
+        saveBtn.addEventListener("click", saveUsageThreshold);
+      }
+    }
+
+    async function fetchUsage(opts) {
+      const silent = !!(opts && opts.silent);
+      try {
+        const res = await fetch("/api/usage");
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if (!data || data.ok === false) {
+          throw new Error((data && data.error) || "接口返回失败");
+        }
+        USAGE = data;
+        setUsageErr("");
+        renderUsagePanel();
+        updateQuotaRowDom("antigravity");
+        ensureUsageTimer();
+        return true;
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        setUsageErr(`额度消耗拉取失败：${msg}`);
+        if (USAGE) {
+          const meta = document.getElementById("usageMeta");
+          if (meta) meta.textContent = "拉取失败，保持上次数据";
+        } else {
+          renderUsagePanel();
+        }
+        if (!silent) {
+          console.warn("[usage] 拉取失败，保持原状:", msg);
+        }
+        ensureUsageTimer();
+        return false;
+      }
+    }
+
+    async function saveUsageThreshold() {
+      if (USAGE_THRESHOLD_BUSY) return;
+      const input = document.getElementById("usageThresholdInput");
+      const raw = input ? input.value.trim() : "0";
+      const val = Number(raw);
+      if (!Number.isInteger(val) || val < 0) {
+        setUsageErr("阈值须为 ≥0 的整数");
+        return;
+      }
+      USAGE_THRESHOLD_BUSY = true;
+      renderUsagePanel();
+      try {
+        const res = await fetch("/api/usage/threshold", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ antigravity_5h_tokens: val }),
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data || data.ok === false) {
+          const errMsg = (data && data.error) || `HTTP ${res.status}`;
+          setUsageErr(errMsg);
+          return;
+        }
+        USAGE = data;
+        setUsageErr("");
+        showToast(`已保存 5H 软阈值：${val === 0 ? "不启用" : formatThousands(val)}`);
+      } catch (err) {
+        setUsageErr(err && err.message ? err.message : "保存阈值失败");
+      } finally {
+        USAGE_THRESHOLD_BUSY = false;
+        renderUsagePanel();
+        updateQuotaRowDom("antigravity");
+      }
+    }
+
     function quotaForAgent(agentId) {
       return QUOTA.agents[agentId] || {
         level: "green",
@@ -774,6 +1073,9 @@
       const err = QUOTA_ERRORS[agentId] || "";
       const remaining = Number(q.cooldown_remaining_seconds || 0);
       const inCooldown = remaining > 0;
+      const usageOver = agentId === "antigravity"
+        && USAGE && USAGE.usage && USAGE.usage.antigravity
+        && !!USAGE.usage.antigravity.over_threshold;
 
       const levelBtns = QUOTA_LEVELS.map(lv => {
         const active = q.level === lv ? "is-active" : "";
@@ -793,6 +1095,7 @@
           <div class="quota-col">
             <div class="quota-col-label">额度水位</div>
             <div class="quota-level-group">${levelBtns}</div>
+            ${usageOver ? `<div class="usage-hint">已超阈值，水位自动降为黄</div>` : ""}
           </div>
           <div class="quota-col">
             <div class="quota-col-label">冷却</div>
@@ -1450,6 +1753,7 @@
       const data = await apiGet(`/api/state${q}`);
       if (data.ok) renderAll(data);
       await fetchQuota({ silent: true });
+      await fetchUsage({ silent: true });
     }
 
     async function saveAgentConcurrency(agentId, saveScope) {

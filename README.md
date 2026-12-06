@@ -62,8 +62,8 @@ python .agent-hub/bin/hub.py plan --host antigravity     # 查看本机实时路
 python .agent-hub/bin/ui_server.py --port 8200           # 启动 Web 调度看板
 ```
 
-![Agent Hub 智能体池与额度水位控制](docs/assets/agent-hub-pool.jpg)
-![Agent Hub 智能路由与并发任务泳道](docs/assets/agent-hub-routing-lanes.jpg)
+[![Agent Hub 智能体池与额度水位控制](docs/assets/agent-hub-pool.png)](https://raw.githubusercontent.com/xiaohai1222/WMS-Copilot/main/docs/assets/agent-hub-pool.png)
+[![Agent Hub 智能路由与并发任务泳道](docs/assets/agent-hub-routing-lanes.png)](https://raw.githubusercontent.com/xiaohai1222/WMS-Copilot/main/docs/assets/agent-hub-routing-lanes.png)
 
 ### 2. 本地一键启停控制台（`dev-control/` · 本地 `:17332`）
 单页静默托管本地全栈服务（PostgreSQL、Langfuse、MCP、Agent API、Next.js、Agent Hub）：
@@ -75,7 +75,7 @@ node dev-control/server.cjs                              # 启动控制台 http:
 powershell -ExecutionPolicy Bypass -File dev-control/install-shortcut.ps1  # 创建桌面图标
 ```
 
-![本地一键启停控制台与双路实时日志监视器](docs/assets/dev-control-console.jpg)
+[![本地一键启停控制台与双路实时日志监视器](docs/assets/dev-control-console.png)](https://raw.githubusercontent.com/xiaohai1222/WMS-Copilot/main/docs/assets/dev-control-console.png)
 
 ---
 

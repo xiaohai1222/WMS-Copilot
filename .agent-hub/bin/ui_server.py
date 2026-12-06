@@ -104,6 +104,138 @@ def _count_today_dispatches(agent_ids: list[str]) -> dict[str, int]:
     return counts
 
 
+def _safe_nonneg_int(val: Any) -> int:
+    if val is None or isinstance(val, bool):
+        return 0
+    try:
+        num = int(val)
+        return num if num >= 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _safe_nonneg_float(val: Any) -> float:
+    if val is None or isinstance(val, bool):
+        return 0.0
+    try:
+        num = float(val)
+        return num if math.isfinite(num) and num >= 0 else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _get_auto_degrade_info_safe(agent_id: str) -> dict[str, Any]:
+    fn = getattr(hub, "get_auto_degrade_info", None)
+    if callable(fn):
+        try:
+            info = fn(agent_id)
+            if isinstance(info, dict):
+                return {
+                    "over_threshold": bool(info.get("over_threshold", False)),
+                    "threshold": _safe_nonneg_int(info.get("threshold")),
+                    "tokens_5h": _safe_nonneg_int(info.get("tokens_5h")),
+                }
+        except Exception:
+            pass
+    return {"over_threshold": False, "threshold": 0, "tokens_5h": 0}
+
+
+def _read_antigravity_threshold_5h() -> int:
+    with _OVERRIDE_LOCK:
+        override = _read_local_override_raw()
+    thresholds = override.get("quota_thresholds")
+    if not isinstance(thresholds, dict):
+        return 0
+    raw = thresholds.get("antigravity_5h_tokens")
+    if raw is None or isinstance(raw, bool):
+        return 0
+    if isinstance(raw, float) and not raw.is_integer():
+        return 0
+    return _safe_nonneg_int(raw)
+
+
+def _summarize_usage_safe() -> dict[str, Any]:
+    raw_summary: Any = None
+    try:
+        import usage_stats  # type: ignore
+
+        summarize_fn = getattr(usage_stats, "summarize_usage", None)
+        if callable(summarize_fn):
+            raw_summary = summarize_fn()
+    except Exception:
+        raw_summary = None
+
+    if not isinstance(raw_summary, dict):
+        raw_summary = {}
+
+    raw_ag = raw_summary.get("antigravity")
+    if not isinstance(raw_ag, dict):
+        raw_ag = {}
+
+    models_out: list[dict[str, Any]] = []
+    raw_models = raw_ag.get("models")
+    if isinstance(raw_models, list):
+        for item in raw_models:
+            if not isinstance(item, dict):
+                continue
+            model_name = str(item.get("model") or "").strip()
+            if not model_name:
+                continue
+            models_out.append({
+                "model": model_name,
+                "tokens_5h": _safe_nonneg_int(item.get("tokens_5h")),
+                "tokens_24h": _safe_nonneg_int(item.get("tokens_24h")),
+            })
+
+    external_out: dict[str, dict[str, Any]] = {}
+    raw_ext = raw_summary.get("external")
+    if isinstance(raw_ext, dict):
+        for agent_id, stats in raw_ext.items():
+            aid = str(agent_id or "").strip()
+            if not aid or not isinstance(stats, dict):
+                continue
+            external_out[aid] = {
+                "dispatch_5h": _safe_nonneg_int(stats.get("dispatch_5h")),
+                "dispatch_24h": _safe_nonneg_int(stats.get("dispatch_24h")),
+                "duration_seconds_24h": _safe_nonneg_float(stats.get("duration_seconds_24h")),
+            }
+
+    return {
+        "antigravity": {
+            "tokens_5h": _safe_nonneg_int(raw_ag.get("tokens_5h")),
+            "tokens_24h": _safe_nonneg_int(raw_ag.get("tokens_24h")),
+            "cache_read_5h": _safe_nonneg_int(raw_ag.get("cache_read_5h")),
+            "cache_read_24h": _safe_nonneg_int(raw_ag.get("cache_read_24h")),
+            "models": models_out,
+        },
+        "external": external_out,
+        "transcripts_scanned": _safe_nonneg_int(raw_summary.get("transcripts_scanned")),
+    }
+
+
+def _build_usage_state() -> dict[str, Any]:
+    summary = _summarize_usage_safe()
+    ag = summary["antigravity"]
+    threshold_5h = _read_antigravity_threshold_5h()
+    over_threshold = bool(threshold_5h > 0 and ag["tokens_5h"] >= threshold_5h)
+    return {
+        "ok": True,
+        "usage": {
+            "antigravity": {
+                "tokens_5h": ag["tokens_5h"],
+                "tokens_24h": ag["tokens_24h"],
+                "cache_read_5h": ag["cache_read_5h"],
+                "cache_read_24h": ag["cache_read_24h"],
+                "threshold_5h": threshold_5h,
+                "over_threshold": over_threshold,
+                "models": ag["models"],
+            },
+            "external": summary["external"],
+            "transcripts_scanned": summary["transcripts_scanned"],
+        },
+    }
+
+
 def _build_quota_state() -> dict[str, Any]:
     registry = hub.load_registry()
     agent_ids = list((registry.get("agents") or {}).keys())
@@ -134,6 +266,7 @@ def _build_quota_state() -> dict[str, Any]:
             "cooldown_until": cooldown_until,
             "cooldown_remaining_seconds": remaining_seconds,
             "today_dispatch_count": today_counts.get(aid, 0),
+            "auto_degrade": _get_auto_degrade_info_safe(aid),
         }
     return {"ok": True, "agents": agents_quota}
 
@@ -222,6 +355,10 @@ class HubUIHandler(BaseHTTPRequestHandler):
 
         if path == "/api/quota":
             self._send_json(200, _build_quota_state())
+            return
+
+        if path == "/api/usage":
+            self._send_json(200, _build_usage_state())
             return
 
         if path.startswith("/api/runs/"):
@@ -562,6 +699,33 @@ class HubUIHandler(BaseHTTPRequestHandler):
                     override["cooldowns"] = cooldowns_map
                     _write_local_override_atomic(override)
                 self._send_json(200, _build_quota_state())
+                return
+
+            if path == "/api/usage/threshold":
+                if not isinstance(body, dict):
+                    self._send_json(400, {"ok": False, "error": "请求体必须为 JSON 对象"})
+                    return
+                if "antigravity_5h_tokens" not in body or body.get("antigravity_5h_tokens") is None:
+                    self._send_json(400, {"ok": False, "error": "缺少 antigravity_5h_tokens 字段"})
+                    return
+                raw_threshold = body.get("antigravity_5h_tokens")
+                if not isinstance(raw_threshold, int) or isinstance(raw_threshold, bool):
+                    self._send_json(400, {"ok": False, "error": "antigravity_5h_tokens 必须为非负整数"})
+                    return
+                if raw_threshold < 0:
+                    self._send_json(400, {"ok": False, "error": "antigravity_5h_tokens 不能为负数"})
+                    return
+                with _OVERRIDE_LOCK:
+                    override = _read_local_override_raw()
+                    thresholds_map = override.get("quota_thresholds")
+                    if not isinstance(thresholds_map, dict):
+                        thresholds_map = {}
+                    else:
+                        thresholds_map = dict(thresholds_map)
+                    thresholds_map["antigravity_5h_tokens"] = raw_threshold
+                    override["quota_thresholds"] = thresholds_map
+                    _write_local_override_atomic(override)
+                self._send_json(200, _build_usage_state())
                 return
 
             self._send_json(404, {"ok": False, "error": f"未知接口: {path}"})
