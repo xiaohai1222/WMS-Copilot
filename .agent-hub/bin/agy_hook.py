@@ -38,6 +38,56 @@ WRITE_TOOL_NAMES = {
     "write_to_file",
     "create_file",
 }
+RUN_COMMAND_TOOL_NAMES = {"run_command", "run_shell_command", "execute_command", "bash", "shell"}
+REPORTING_TABLES_RULE = (
+    "派单与收官铁律：发车必报 4 列「派单明细表」（执行体/模型/任务）；"
+    "收工必跑 `python .agent-hub/bin/hub.py summary --last <N>` 输出「收官结算表」（耗时/Token/结果）。"
+)
+ROLLING_BACKFILL_RULE = (
+    "空闲槽位补位：发车前维护待办补位池（超出槽位的独立分片或仅依赖单路的局部核验/单测/文档）；"
+    "任意一路先收工时，若待办池存在前置已完且与在跑路 --owned-files 无冲突的任务，立即补派给空闲槽位，严禁半路抢占在跑路文件。"
+)
+POST_WAVE_REVIEW_RULE = (
+    "收口轻量二次审核：全部开发收齐并跑完基础测试后，按复杂度派只读子 Agent 复核 git diff"
+    "（微小改动 0 路跳过；常规 2~4 文件 1 路 flash_lite/flash；复杂或跨栈大 Wave 2~3 路并行分盯契约/逻辑安全/前端去AI味）。"
+    "审核员严禁改代码、禁通读全仓、只输出 <=5 条精简结论；与已有 reviewer 不重复审同切面；仅发现 P0/P1 阻断项才定向派修，无阻断直接对齐用户。"
+)
+_COMMANDER_WHITELIST_RES = (
+    re.compile(
+        r"^\s*(?:&\s*)?(?:python[\d.]*|py)(?:\.exe)?['\"]?(?:\s+-[\w-]+)*\s+['\"]?[^\s'\"]*hub\.py(?![\w.])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^\s*(?:&\s*)?node(?:\.exe)?['\"]?\s+['\"]?[^\s'\"]*dev-control[/\\]manager\.cjs(?![\w.])",
+        re.IGNORECASE,
+    ),
+)
+_COMMANDER_VIOLATION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "数据库写操作",
+        re.compile(
+            r"\b(INSERT\s+INTO|UPDATE\s+[A-Za-z_][\w.]*\s+SET|DELETE\s+FROM|"
+            r"DROP\s+(?:TABLE|DATABASE)|TRUNCATE\s+TABLE|ALTER\s+TABLE)\b|\.commit\s*\(",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "测试/构建/安装命令",
+        re.compile(
+            r"\b(pytest|unittest|npm\s+run\s+build|pnpm\s+(?:build|test|install)|vitest|"
+            r"playwright|mypy|ruff\s+check|pip\s+install|uv\s+sync)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "Shell 写文件绕过",
+        re.compile(
+            r"\b(Set-Content|Out-File|Add-Content|New-Item)\b|\.write_(?:text|bytes)\s*\(|"
+            r"open\([^)]*,\s*['\"][wa]|\bsed\s+-i\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
 LOCAL_OVERRIDE_FILE = hub.REPO_ROOT / ".agent-hub" / "local.override.json"
 DEFAULT_QUOTA_TOOLS = ("antigravity", "cursor", "codex", "claude")
 VALID_QUOTA_LEVELS = {"green", "yellow", "red"}
@@ -444,6 +494,38 @@ def _format_external_first(enabled: bool) -> str:
     return f"省主控模式: external_first={'ON' if enabled else 'OFF'}"
 
 
+def _format_concurrency_pool_rule(plan: dict[str, Any], external_first: bool) -> str:
+    pool = plan.get("concurrency_pool")
+    if not isinstance(pool, dict) or not pool:
+        return ""
+
+    external_pool = {aid: slots for aid, slots in pool.items() if aid != "antigravity"}
+    ext_slots = sum(external_pool.values())
+    host_slots = pool.get("antigravity", 0)
+    total_slots = ext_slots + host_slots
+    if total_slots <= 0:
+        return ""
+
+    details = [f"{aid}×{slots}" for aid, slots in external_pool.items()]
+    if host_slots:
+        details.append(f"antigravity×{host_slots}")
+    summary = f"本机可用并发池共 {total_slots} 槽位（{', '.join(details)}）"
+    if total_slots < 3:
+        return f"{summary}：多模块任务按文件边界并发派发并显式传 --owned-files。"
+
+    rule = (
+        f"{summary}：大任务/多模块 Wave 禁止按角色打包成 2 路，必须按子模块/页面/文件边界拆成 "
+        f"3~{total_slots} 路同回合并发发车。同角色可并发多路，如 2 路 cursor 分写不同页面、"
+        "codex 写核心逻辑、反重力子 Agent 协同分担。并发 dispatch 必传 --owned-files。"
+    )
+    if external_first and ext_slots > 0 and host_slots:
+        rule += (
+            f"省主控模式优先填满外部 CLI 前 {ext_slots} 槽，第 {ext_slots + 1}~{total_slots} 路"
+            "自动分给反重力子 Agent（flash/flash_lite），勿空置槽位。"
+        )
+    return rule
+
+
 def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
     """Handle SessionStart: refresh routing plan and inject orchestration context."""
     if _is_subagent(payload):
@@ -482,6 +564,11 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
     )
     lines.append(MODEL_TIER_RULE)
     lines.append(_format_quota_summary())
+    lines.append(REPORTING_TABLES_RULE)
+    lines.extend([ROLLING_BACKFILL_RULE, POST_WAVE_REVIEW_RULE])
+    concurrency_rule = _format_concurrency_pool_rule(plan, external_first)
+    if concurrency_rule:
+        lines.append(concurrency_rule)
     return {
         "injectSteps": [
             {
@@ -714,10 +801,88 @@ def _record_invoke_subagent(payload: dict[str, Any], tool_call: dict[str, Any]) 
     )
 
 
+def _split_unquoted_segments(command_line: str) -> list[str]:
+    """Split a command line on unquoted `;`, newlines, `&&` and `||`, keeping quoted text intact."""
+    segments: list[str] = []
+    buf: list[str] = []
+    quote = ""
+    i = 0
+    n = len(command_line)
+    while i < n:
+        ch = command_line[i]
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in (";", "\n", "\r"):
+            segments.append("".join(buf))
+            buf = []
+            i += 1
+            continue
+        if command_line[i : i + 2] in ("&&", "||"):
+            segments.append("".join(buf))
+            buf = []
+            i += 2
+            continue
+        buf.append(ch)
+        i += 1
+    segments.append("".join(buf))
+    return [s for s in segments if s.strip()]
+
+
+def _classify_commander_command_violation(command_line: str) -> str | None:
+    """Return Chinese violation category for a commander-session shell command, or None if allowed."""
+    if not command_line or not isinstance(command_line, str):
+        return None
+    segments = _split_unquoted_segments(command_line)
+    for segment in segments:
+        if any(rule.match(segment) for rule in _COMMANDER_WHITELIST_RES):
+            continue
+        for category, pattern in _COMMANDER_VIOLATION_RULES:
+            if pattern.search(segment):
+                return category
+    return None
+
+
 def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     """Handle PreToolUse: enforce dynamic role scope locks and commander-only supervision."""
     tool_call = payload.get("toolCall") or {}
     tool_name = str(tool_call.get("name") or "").strip().lower()
+    if tool_name in RUN_COMMAND_TOOL_NAMES:
+        if _is_subagent(payload):
+            return {"decision": "allow"}
+        cmd_args = tool_call.get("args") or {}
+        if not isinstance(cmd_args, dict):
+            cmd_args = {}
+        cmd = str(cmd_args.get("CommandLine") or cmd_args.get("command") or cmd_args.get("cmd") or "")
+        violation = _classify_commander_command_violation(cmd)
+        if violation:
+            _append_audit(
+                "PreToolUse",
+                {
+                    "tool": tool_name,
+                    "category": violation,
+                    "is_subagent": False,
+                    "decision": "deny",
+                    "command_preview": cmd[:120],
+                },
+            )
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"[.agent-hub 纯指挥官命令硬门禁] 检测到主会话尝试通过 `{tool_name}` 直接执行「{violation}」操作。"
+                    "主会话严禁亲自下场执行写库、写文件或跑测构建！请改用 `python .agent-hub/bin/hub.py dispatch --role <role>` "
+                    "派给外部 CLI，或调用 `invoke_subagent` 派给子 Agent（小任务可用 flash_lite）执行，并在完工后跑 `hub.py summary` 输出结算表。"
+                ),
+            }
+        return {"decision": "allow"}
     if tool_name == "invoke_subagent":
         args = tool_call.get("args") or {}
         if not isinstance(args, dict):
@@ -920,8 +1085,14 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
                 f"[.agent-hub 防漂移心跳] 严守纯指挥官模式：{dispatch_rule}（{summary}），严禁串行单干。",
                 MODEL_TIER_RULE,
                 _format_quota_summary(),
+                REPORTING_TABLES_RULE,
+                ROLLING_BACKFILL_RULE,
+                POST_WAVE_REVIEW_RULE,
             ]
         )
+        concurrency_rule = _format_concurrency_pool_rule(plan, external_first)
+        if concurrency_rule:
+            lines.append(concurrency_rule)
     lines.append(_format_external_first(external_first))
     if should_warn_ctx:
         lines.append(

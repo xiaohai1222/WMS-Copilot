@@ -939,6 +939,7 @@ function requestJson(urlStr, { method = 'GET', headers = {}, body, timeoutMs = 2
       (res) => {
         const chunks = [];
         res.on('data', (chunk) => chunks.push(chunk));
+        res.on('error', reject);
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8');
           let data = null;
@@ -954,9 +955,10 @@ function requestJson(urlStr, { method = 'GET', headers = {}, body, timeoutMs = 2
       }
     );
 
-    req.setTimeout(timeoutMs, () => {
+    const timeout = setTimeout(() => {
       req.destroy(new Error('Request timeout'));
-    });
+    }, timeoutMs);
+    req.once('close', () => clearTimeout(timeout));
     req.on('error', reject);
     if (payload !== null) req.write(payload);
     req.end();
@@ -967,7 +969,8 @@ async function tryDelegateToControlServer(verb, target, options = {}) {
   const tokenFile = options.tokenFile || TOKEN_FILE;
   const instanceTimeoutMs = options.instanceTimeoutMs ?? 2000;
   const pollIntervalMs = options.pollIntervalMs ?? 200;
-  const maxWaitMs = options.maxWaitMs ?? 60000;
+  const stateTimeoutMs = options.stateTimeoutMs ?? 12000;
+  const maxWaitMs = options.maxWaitMs ?? 90000;
 
   let port;
   let token;
@@ -993,45 +996,74 @@ async function tryDelegateToControlServer(verb, target, options = {}) {
     return { delegated: false };
   }
 
-  let opId;
-  try {
-    const actionRes = await requestJson(`${baseUrl}/api/action`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-control-token': token,
-      },
-      body: { verb, target },
-      timeoutMs: 5000,
-    });
-    if (actionRes.status === 403) {
-      return { delegated: false };
-    }
-    if (actionRes.status === 400) {
-      console.error(redact(actionRes.data?.error || '控制台拒绝执行该操作'));
-      process.exitCode = 1;
-      return { delegated: true };
-    }
-    if (actionRes.status !== 202 || actionRes.data?.operation?.id == null) {
-      return { delegated: false };
-    }
-    opId = actionRes.data.operation.id;
-  } catch {
-    return { delegated: false };
-  }
-
   const deadline = Date.now() + maxWaitMs;
-  while (Date.now() <= deadline) {
+  const headers = { 'x-control-token': token };
+  const waitForNextPoll = () => new Promise((resolve) => {
+    setTimeout(resolve, Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())));
+  });
+  let shouldSubmit = true;
+  let opId;
+  let consecutiveStateFailures = 0;
+  while (Date.now() < deadline) {
+    if (shouldSubmit) {
+      let actionRes;
+      try {
+        actionRes = await requestJson(`${baseUrl}/api/action`, {
+          method: 'POST',
+          headers,
+          body: { verb, target },
+          timeoutMs: Math.min(5000, deadline - Date.now()),
+        });
+      } catch {
+        if (Date.now() >= deadline) break;
+        return { delegated: false };
+      }
+
+      const actionError = actionRes.data?.error;
+      const isBusy = [400, 409].includes(actionRes.status)
+        && typeof actionError === 'string'
+        && actionError.includes('正在执行');
+      if (!isBusy) {
+        if (actionRes.status === 400) {
+          console.error(redact(actionError || '控制台拒绝执行该操作'));
+          process.exitCode = 1;
+          return { delegated: true };
+        }
+        if (actionRes.status !== 202 || actionRes.data?.operation?.id == null) {
+          return { delegated: false };
+        }
+        opId = actionRes.data.operation.id;
+      }
+      shouldSubmit = false;
+      continue;
+    }
+
     let stateRes;
     try {
       stateRes = await requestJson(`${baseUrl}/api/state`, {
-        headers: { 'x-control-token': token },
-        timeoutMs: 5000,
+        headers,
+        timeoutMs: Math.min(stateTimeoutMs, deadline - Date.now()),
       });
     } catch {
+      if (Date.now() >= deadline) break;
+      consecutiveStateFailures += 1;
+      if (consecutiveStateFailures < 3) {
+        await waitForNextPoll();
+        continue;
+      }
       console.error('轮询控制台状态失败，请检查控制台运行状态');
       process.exitCode = 1;
       return { delegated: true };
+    }
+
+    consecutiveStateFailures = 0;
+    if (opId === undefined) {
+      if (stateRes.data?.operation == null) {
+        shouldSubmit = true;
+      } else {
+        await waitForNextPoll();
+      }
+      continue;
     }
 
     if (stateRes.status === 403) {
@@ -1054,10 +1086,10 @@ async function tryDelegateToControlServer(verb, target, options = {}) {
       return { delegated: true };
     }
 
-    await new Promise((r) => setTimeout(r, pollIntervalMs));
+    await waitForNextPoll();
   }
 
-  console.error('等待控制台操作超时（超过 60 秒）');
+  console.error(`等待控制台操作超时（超过 ${maxWaitMs / 1000} 秒）`);
   process.exitCode = 1;
   return { delegated: true };
 }
@@ -1066,35 +1098,38 @@ module.exports = { Manager, SERVICE_DEFS, redact, tryDelegateToControlServer, TO
 
 if (require.main === module) {
   (async () => {
-    const [, , verb, target = 'all'] = process.argv;
+    const verb = process.argv[2];
+    const targets = process.argv.slice(3);
+    if (targets.length === 0) targets.push('all');
     const validVerbs = ['start', 'stop', 'restart'];
     const validTargets = ['hub', 'agent', 'mcp', 'web', 'infra', 'all'];
-    if (!validVerbs.includes(verb) || !validTargets.includes(target)) {
-      console.error(`用法: node dev-control/manager.cjs <${validVerbs.join('|')}> <${validTargets.join('|')}>`);
+    if (!validVerbs.includes(verb) || targets.some((target) => !validTargets.includes(target))) {
+      console.error(`用法: node dev-control/manager.cjs <${validVerbs.join('|')}> [<${validTargets.join('|')}> ...]`);
       process.exitCode = 1;
       return;
     }
 
-    const delegation = await tryDelegateToControlServer(verb, target);
-    if (delegation.delegated) {
-      return;
-    }
+    for (const target of targets) {
+      const delegation = await tryDelegateToControlServer(verb, target);
+      if (!delegation.delegated) {
+        console.error('提示：控制台 :17332 未就绪或未重启加载新令牌，已回退到本地直连模式。');
 
-    console.error('提示：控制台 :17332 未就绪或未重启加载新令牌，已回退到本地直连模式。');
+        const manager = new Manager();
+        const op = manager.action(verb, target);
+        while (manager.operation && manager.operation.id === op.id) {
+          await new Promise((r) => setTimeout(r, 150));
+        }
 
-    const manager = new Manager();
-    const op = manager.action(verb, target);
-    while (manager.operation && manager.operation.id === op.id) {
-      await new Promise((r) => setTimeout(r, 150));
+        const last = manager.lastOperation;
+        if (last?.error) {
+          console.error(redact(last.error));
+          process.exitCode = 1;
+        } else {
+          console.info(redact(last?.message || '操作已完成'));
+        }
+      }
+      if (process.exitCode) return;
     }
-
-    const last = manager.lastOperation;
-    if (last?.error) {
-      console.error(redact(last.error));
-      process.exitCode = 1;
-      return;
-    }
-    console.info(redact(last?.message || '操作已完成'));
   })().catch((err) => {
     console.error(redact(err?.message || String(err)));
     process.exitCode = 1;

@@ -218,20 +218,59 @@ class TestFileLeases(HubSchedulerTestBase):
         self.assertIn("keep_waiting", remaining)
         self.assertNotIn("drop_timeout", remaining)
         self.assertNotIn("drop_error", remaining)
-        # stale 模式仍只清 abandoned / lock_timeout，不影响 timeout 之外的活跃记录
         hub._upsert_active_run({
             "run_id": "drop_abandoned", "status": "abandoned", "pid": 205,
         })
         hub._upsert_active_run({
             "run_id": "stay_failed", "status": "failed", "pid": 206,
         })
+        hub._upsert_active_run({
+            "run_id": "drop_lock_timeout", "status": "lock_timeout",
+        })
+        hub._upsert_active_run({
+            "run_id": "drop_stalled", "status": "stalled",
+        })
         stale = hub.prune_runs("stale")
         self.assertTrue(stale["ok"])
-        self.assertEqual(stale["deleted"], 1)
-        self.assertEqual(stale["deleted_run_ids"], ["drop_abandoned"])
+        self.assertEqual(stale["deleted"], 3)
+        self.assertCountEqual(
+            stale["deleted_run_ids"], ["drop_abandoned", "drop_lock_timeout", "drop_stalled"]
+        )
         after_stale = {run["run_id"] for run in hub.load_active_runs()["runs"]}
-        self.assertIn("stay_failed", after_stale)
-        self.assertIn("keep_running", after_stale)
+        self.assertEqual(after_stale, {"stay_failed", "keep_running", "keep_waiting"})
+
+    def test_lock_alert_age_filters_display_and_preserves_history(self) -> None:
+        import ui_server
+
+        now_ts = 1_800_000_000.0
+        old_finished_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts - 5 * 3600))
+        runs = [
+            {"run_id": "recent_stalled", "status": "stalled", "ended_ts": now_ts - 60},
+            {"run_id": "recent_timeout", "status": "lock_timeout", "finished_ts": now_ts - 120},
+            {"run_id": "boundary", "status": "stalled", "started_ts": now_ts - 1800},
+            {"run_id": "unknown_end", "status": "lock_timeout"},
+            {"run_id": "old_stalled", "status": "stalled", "ended_ts": now_ts - 31 * 60},
+            {"run_id": "old_timeout", "status": "lock_timeout", "finished_at": old_finished_at},
+        ]
+        for run in runs:
+            hub._upsert_active_run(run)
+        history_before = hub.load_active_runs()
+
+        with mock.patch.object(ui_server.time, "time", return_value=now_ts):
+            alerts = ui_server._build_locks_payload()["alerts"]
+            all_alerts = ui_server._build_locks_payload(alert_max_age_seconds=0)["alerts"]
+
+        self.assertEqual(
+            {alert["run_id"]: alert["status"] for alert in alerts},
+            {
+                "recent_stalled": "stalled",
+                "recent_timeout": "lock_timeout",
+                "boundary": "stalled",
+                "unknown_end": "lock_timeout",
+            },
+        )
+        self.assertCountEqual([alert["run_id"] for alert in all_alerts], [run["run_id"] for run in runs])
+        self.assertEqual(hub.load_active_runs(), history_before)
 
     def test_reap_dead_and_expired_runs_before_acquisition(self) -> None:
         with mock.patch.object(hub, "_is_pid_alive", side_effect=lambda pid: pid != 101):
@@ -870,6 +909,20 @@ class TestQuotaCooldownAndComplexityRouting(HubSchedulerTestBase):
         self.assertNotIn(".slot-badge.busy", paths)
         self.assertNotIn(".agent-card.is-host", paths)
         self.assertTrue(all("1.45" not in p and "13px" not in p for p in paths))
+
+    def test_extract_prompt_paths_ignores_forbidden_clauses_and_code_identifiers(self) -> None:
+        forbidden = "严禁修改 `.agent-hub/ui/index.html`、`HANDOFF.md`"
+        for clause in (f"（{forbidden}）", f"({forbidden})", forbidden):
+            with self.subTest(clause=clause):
+                prompt = (
+                    f"{clause}；涉及 data.locks、item.run_id、alertList.innerHTML、"
+                    "event.stopPropagation、hub.load_active_runs、os.environ.get。"
+                    "修改 `.agent-hub/bin/hub.py`、`ui_server.py`、`local.override.json`、`.env`。"
+                )
+                self.assertEqual(
+                    hub._extract_prompt_paths(prompt),
+                    [".agent-hub/bin/hub.py", "ui_server.py", "local.override.json", ".env"],
+                )
 
     def test_codex_network_stalled_detects_reconnect_errors(self) -> None:
         self.assertFalse(hub._codex_network_stalled([]))

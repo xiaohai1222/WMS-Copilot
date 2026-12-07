@@ -978,9 +978,15 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       alertList.innerHTML = alerts.map(item => {
         const st = String(item.status || "alert");
         const stLabel = st === "stalled" ? "卡死" : (st === "lock_timeout" ? "锁超时" : st);
+        const runId = String(item.run_id || "");
+        const busy = !!(RUN_DELETE_BUSY[runId] || RUNS_CLEAR_BUSY);
         return `<div class="alr is-alert">
           <div class="h"><b>${escapeHtml(item.agent || "-")} · <span class="mono" style="font-weight:500">${escapeHtml(item.role || "-")}</span></b>
-            <span class="bd bad">${escapeHtml(stLabel)}</span></div>
+            <span style="display:inline-flex;align-items:center;gap:6px">
+              <span class="bd bad">${escapeHtml(stLabel)}</span>
+              <button type="button" class="btn sm danger" ${busy ? "disabled" : ""}
+                onclick="event.stopPropagation(); deleteActiveRun('${encodeURIComponent(runId)}')">删除</button>
+            </span></div>
           <div class="m mono">${escapeHtml(item.run_id || "-")}</div>
           <div class="m">耗时 <span class="num">${escapeHtml(formatDurationSec(item.elapsed_seconds))}</span>
             ${item.ended_at ? ` · 结束 <span class="num">${escapeHtml(item.ended_at)}</span>` : ""}</div>
@@ -1059,11 +1065,17 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       if (!okConfirm) return;
       RUN_DELETE_BUSY[runId] = true;
       if (STATE) renderActiveRuns(STATE);
+      renderLocksPanel();
       try {
         const data = await apiPost("/api/runs/delete", { run_id: runId });
         if (!data || data.ok === false) {
           showToast((data && data.error) || "删除任务失败");
           return;
+        }
+        if (data.locks && typeof data.locks === "object") {
+          LOCKS = filterLocksPayload(data.locks);
+          renderLocksPanel();
+          ensureLocksTimer();
         }
         showToast(`已删除：${shortTaskId({ run_id: runId }) || runId}`);
         await lightRefreshState();
@@ -1072,6 +1084,7 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       } finally {
         delete RUN_DELETE_BUSY[runId];
         if (STATE) renderActiveRuns(STATE);
+        renderLocksPanel();
       }
     }
 
@@ -1094,6 +1107,11 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
         }
         const removed = data.removed_count ?? data.cleared ?? data.count;
         const suffix = (removed !== undefined && removed !== null) ? `（${removed} 条）` : "";
+        if (data.locks && typeof data.locks === "object") {
+          LOCKS = filterLocksPayload(data.locks);
+          renderLocksPanel();
+          ensureLocksTimer();
+        }
         showToast(`${label}完成${suffix}`);
         await lightRefreshState();
       } catch (err) {
@@ -1102,6 +1120,7 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
         RUNS_CLEAR_BUSY = false;
         if (staleBtn) staleBtn.disabled = false;
         if (doneBtn) doneBtn.disabled = false;
+        renderLocksPanel();
       }
     }
 

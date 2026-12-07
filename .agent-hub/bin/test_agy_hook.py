@@ -740,6 +740,61 @@ class TestAgyHook(unittest.TestCase):
                     if enabled:
                         self.assertIn("外部 CLI 高权重优先，总控子 Agent 按小权重协同分担", message)
 
+    def test_session_start_and_pre_invocation_inject_concurrency_pool_rule(self) -> None:
+        plan = _mock_plan()
+        plan["concurrency_pool"] = {"antigravity": 2, "cursor": 2, "codex": 1}
+        for enabled in (True, False):
+            agy_hook.LOCAL_OVERRIDE_FILE.write_text(
+                json.dumps({"external_first": enabled}), encoding="utf-8"
+            )
+            with mock.patch.object(agy_hook, "get_cached_plan", return_value=plan):
+                session = agy_hook.handle_session_start({})
+                heartbeat = agy_hook.handle_pre_invocation({"invocationNum": 12})
+            for result in (session, heartbeat):
+                with self.subTest(external_first=enabled, result=result):
+                    message = result["injectSteps"][0]["systemMessage"]["systemMessage"]
+                    self.assertIn("本机可用并发池共 5 槽位（cursor×2, codex×1, antigravity×2）", message)
+                    self.assertIn("3~5 路同回合并发发车", message)
+                    self.assertIn("并发 dispatch 必传 --owned-files", message)
+                    priority = "省主控模式优先填满外部 CLI 前 3 槽，第 4~5 路自动分给反重力子 Agent"
+                    self.assertEqual(priority in message, enabled)
+
+    def test_session_start_and_pre_invocation_accept_legacy_plan(self) -> None:
+        plan = _mock_plan()
+        with mock.patch.object(agy_hook, "get_cached_plan", return_value=plan):
+            session = agy_hook.handle_session_start({})
+            heartbeat = agy_hook.handle_pre_invocation({"invocationNum": 12})
+        for result in (session, heartbeat):
+            message = result["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertNotIn("本机可用并发池", message)
+
+    def test_session_start_and_pre_invocation_inject_backfill_and_review_rules(self) -> None:
+        legacy_plan = _mock_plan()
+        plan_with_pool = {**legacy_plan, "concurrency_pool": {"antigravity": 2, "cursor": 2, "codex": 1}}
+        for plan in (legacy_plan, plan_with_pool):
+            with mock.patch.object(agy_hook, "get_cached_plan", return_value=plan):
+                results = {
+                    "SessionStart": agy_hook.handle_session_start({}),
+                    "PreInvocation": agy_hook.handle_pre_invocation({"invocationNum": 12}),
+                }
+            for event, result in results.items():
+                with self.subTest(event=event, has_pool="concurrency_pool" in plan):
+                    message = result["injectSteps"][0]["systemMessage"]["systemMessage"]
+                    self.assertIn("空闲槽位补位：发车前维护待办补位池", message)
+                    self.assertIn("前置已完且与在跑路 --owned-files 无冲突", message)
+                    self.assertIn("立即补派给空闲槽位，严禁半路抢占在跑路文件", message)
+                    self.assertIn("收口轻量二次审核：全部开发收齐并跑完基础测试后", message)
+                    self.assertIn("按复杂度派只读子 Agent 复核 git diff", message)
+                    self.assertIn("仅发现 P0/P1 阻断项才定向派修", message)
+
+    def test_format_concurrency_pool_rule_for_small_or_empty_pool(self) -> None:
+        self.assertEqual(agy_hook._format_concurrency_pool_rule({"concurrency_pool": {}}, True), "")
+        plan = {"concurrency_pool": {"antigravity": 1, "codex": 1}}
+        self.assertEqual(
+            agy_hook._format_concurrency_pool_rule(plan, True),
+            "本机可用并发池共 2 槽位（codex×1, antigravity×1）：多模块任务按文件边界并发派发并显式传 --owned-files。",
+        )
+
     def test_summarize_conversation_tokens_and_edge_cases(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             brain_root = Path(tmp_dir)
@@ -853,6 +908,86 @@ class TestAgyHook(unittest.TestCase):
                     "source": "transcript",
                 },
             )
+
+    @staticmethod
+    def _run_cmd_payload(command: str, subagent: bool = False, tool: str = "run_command") -> dict:
+        return {
+            "conversationId": "sub-9" if subagent else "root-1",
+            "rootConversationId": "root-1",
+            "toolCall": {"name": tool, "args": {"CommandLine": command}},
+        }
+
+    def test_run_command_denies_db_write_for_commander(self) -> None:
+        for cmd in (
+            "mysql -e \"UPDATE users SET name='x' WHERE id=1\"",
+            "psql -c \"INSERT INTO t VALUES (1)\"",
+            "sqlite3 a.db \"DELETE FROM orders\"",
+        ):
+            with self.subTest(cmd=cmd):
+                res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd))
+                self.assertEqual(res["decision"], "deny")
+                self.assertIn("数据库写操作", res["reason"])
+
+    def test_run_command_denies_test_build_install_for_commander(self) -> None:
+        for cmd in (
+            "python -m unittest discover -s .agent-hub/bin",
+            "pytest apps/agent",
+            "pnpm build",
+        ):
+            with self.subTest(cmd=cmd):
+                res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd))
+                self.assertEqual(res["decision"], "deny")
+                self.assertIn("测试/构建/安装命令", res["reason"])
+
+    def test_run_command_denies_shell_file_write_for_commander(self) -> None:
+        for cmd in (
+            "Set-Content -Path a.txt -Value hi",
+            "python -c \"from pathlib import Path; Path('a').write_text('x')\"",
+        ):
+            with self.subTest(cmd=cmd):
+                res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd))
+                self.assertEqual(res["decision"], "deny")
+                self.assertIn("Shell 写文件绕过", res["reason"])
+
+    def test_run_command_allows_hub_and_manager_and_readonly_git(self) -> None:
+        for cmd in (
+            'python .agent-hub/bin/hub.py dispatch --role tooling --prompt "run unittest and UPDATE"',
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            'python .agent-hub/bin/hub.py dispatch --role tooling --prompt "pytest; UPDATE t SET a=1"',
+            "python .agent-hub/bin/hub.py summary --last 3",
+            "node dev-control/manager.cjs restart hub",
+            "git status --short",
+            "Remove-Item Env:FOO",
+            "Get-Content a.txt | Select-String foo",
+        ):
+            with self.subTest(cmd=cmd):
+                res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd))
+                self.assertEqual(res, {"decision": "allow"})
+
+    def test_run_command_denies_destructive_chain_after_whitelist(self) -> None:
+        res = agy_hook.handle_pre_tool_use(
+            self._run_cmd_payload("python .agent-hub/bin/hub.py status; pytest apps/agent")
+        )
+        self.assertEqual(res["decision"], "deny")
+
+    def test_run_command_allows_subagent(self) -> None:
+        for cmd in (
+            "python -m unittest discover -s .agent-hub/bin",
+            "mysql -e \"UPDATE users SET name='x'\"",
+        ):
+            with self.subTest(cmd=cmd):
+                res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd, subagent=True))
+                self.assertEqual(res, {"decision": "allow"})
+
+    def test_reporting_tables_rule_injected(self) -> None:
+        with mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()):
+            ss = agy_hook.handle_session_start({"hookEventName": "SessionStart"})
+            pi = agy_hook.handle_pre_invocation({"invocationNum": 12, "initialNumSteps": 2})
+        for res in (ss, pi):
+            msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("派单明细表", msg)
+            self.assertIn("收官结算表", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

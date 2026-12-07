@@ -325,7 +325,14 @@ def _run_role(run: dict[str, Any]) -> str:
     return ""
 
 
-def _build_locks_payload(limit: int = 200, alert_limit: int = 30) -> dict[str, Any]:
+DEFAULT_LOCK_ALERT_MAX_AGE_SECONDS = 1800.0
+
+
+def _build_locks_payload(
+    limit: int = 200,
+    alert_limit: int = 30,
+    alert_max_age_seconds: float = DEFAULT_LOCK_ALERT_MAX_AGE_SECONDS,
+) -> dict[str, Any]:
     """从 active_runs 聚合持锁 / 等锁 / 卡死与锁超时告警。"""
     active_data = _get_active_runs(limit=max(1, int(limit)))
     runs = [r for r in (active_data.get("runs") or []) if isinstance(r, dict)]
@@ -386,12 +393,19 @@ def _build_locks_payload(limit: int = 200, alert_limit: int = 30) -> dict[str, A
                 "elapsed_seconds": elapsed,
             })
         elif status in ("stalled", "lock_timeout"):
-            ended_ts = _parse_run_ts(run.get("ended_ts") or run.get("finished_ts"), 0.0)
-            if ended_ts <= 0:
-                ended_ts = _parse_run_ts(
-                    run.get("ended_at") or run.get("finished_at"),
-                    started_ts if started_ts > 0 else now_ts,
-                )
+            ended_ts = (
+                _parse_run_ts(run.get("ended_ts"))
+                or _parse_run_ts(run.get("finished_ts"))
+                or _parse_run_ts(run.get("ended_at"))
+                or _parse_run_ts(run.get("finished_at"))
+                or started_ts
+            )
+            if (
+                alert_max_age_seconds > 0
+                and ended_ts > 0
+                and now_ts - ended_ts > alert_max_age_seconds
+            ):
+                continue
             alert_elapsed = (
                 max(0.0, round(ended_ts - started_ts, 1))
                 if started_ts > 0 and ended_ts > 0

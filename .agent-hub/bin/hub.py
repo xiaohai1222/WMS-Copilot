@@ -275,7 +275,7 @@ def prune_runs(mode: str = "stale") -> dict:
         # 清理一切非活跃状态（running / waiting_lock 由 _remove_inactive_runs 保护）
         removed = _remove_inactive_runs(lambda _run: True)
     else:
-        statuses = {"abandoned", "lock_timeout"}
+        statuses = {"abandoned", "lock_timeout", "stalled"}
         removed = _remove_inactive_runs(
             lambda run: run.get("status") in statuses
             or str(run.get("run_id") or "").startswith(prefixes)
@@ -1003,6 +1003,12 @@ def compute_plan(host: str | None = None) -> dict[str, Any]:
         aid for aid, info in agents.items()
         if aid != active_host and _is_routable(info)
     ]
+    concurrency_pool: dict[str, int] = {}
+    for aid, info in agents.items():
+        if info.get("disabled"):
+            continue
+        if aid == active_host or _is_routable(info):
+            concurrency_pool[aid] = max(1, int(info.get("max_concurrency", 2)))
 
     assignments: dict[str, Any] = {}
     for role_id, role_spec in (routing.get("roles") or {}).items():
@@ -1032,6 +1038,7 @@ def compute_plan(host: str | None = None) -> dict[str, Any]:
         "default_host": probe["default_host"],
         "host": active_host,
         "online_cli_workers": online_cli_workers,
+        "concurrency_pool": concurrency_pool,
         "external_first": external_first,
         "assignments": assignments,
     }
@@ -1088,23 +1095,47 @@ _KNOWN_DOTFILES = frozenset({
     ".agents",
 })
 _KNOWN_DOTFILES_CF = frozenset(d.casefold() for d in _KNOWN_DOTFILES)
+_KNOWN_FILE_EXTS = frozenset({
+    "py", "pyw", "pyi", "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts",
+    "html", "htm", "css", "scss", "sass", "less", "json", "jsonc", "jsonl",
+    "yaml", "yml", "toml", "ini", "cfg", "conf", "env", "md", "mdx", "txt",
+    "csv", "tsv", "sql", "sh", "bash", "zsh", "ps1", "psm1", "bat", "cmd",
+    "xml", "svg", "png", "jpg", "jpeg", "gif", "webp", "ico", "pdf", "lock",
+    "log", "go", "rs", "java", "kt", "c", "h", "cpp", "hpp", "cs", "rb", "php",
+    "vue", "svelte", "astro", "prisma", "graphql", "proto", "tf", "dockerfile",
+    "example", "sample", "bak", "tmp",
+})
+
+
+def _strip_forbidden_clauses(prompt: str) -> str:
+    action = r"(?:再去读取|读取|修改|改动|编辑|触碰|动)"
+    parenthetical_intent = rf"(?:严禁|禁止|不要|不可|切勿|勿){action}"
+    prompt = re.sub(rf"（[^（）\n]*{parenthetical_intent}[^（）\n]*）", " ", prompt)
+    prompt = re.sub(rf"\([^()\n]*{parenthetical_intent}[^()\n]*\)", " ", prompt)
+    prompt = re.sub(rf"(?:严禁|禁止|不要|不可|切勿){action}[^。；！\n]*", " ", prompt)
+    return re.sub(r"do not (?:modify|edit|touch)[^.;!\n]*", " ", prompt, flags=re.IGNORECASE)
 
 
 def _extract_prompt_paths(prompt: str, limit: int = 12) -> list[str]:
     """Extract concrete repository-relative paths in mention order."""
+    sanitized = _strip_forbidden_clauses(prompt)
     # 扩展名必须以字母开头，避免把 13px/1.45 这类比值误提为路径
     pattern = r"(?<![\w./\\:\-])(?:\w:)?(?:[\w.\-]+[/\\])*[\w.\-]*\.[a-zA-Z][\w\-]*(?![\w./\\*?])"
     found: dict[str, str] = {}
-    for match in re.finditer(pattern, prompt):
+    for match in re.finditer(pattern, sanitized):
         path = _normalize_path_pattern(match.group())
         if ":" in path or ".." in path.split("/") or not path:
             continue
-        if match.start() and prompt[match.start() - 1] in "*?":
+        if match.start() and sanitized[match.start() - 1] in "*?":
             continue
-        # 过滤纯 CSS 类名/修饰符（无 / 且以 . 开头），仅保留常见点文件
-        if "/" not in path and path.startswith("."):
-            if path.casefold() not in _KNOWN_DOTFILES_CF:
-                continue
+        if "/" not in path:
+            if path.startswith("."):
+                if path.casefold() not in _KNOWN_DOTFILES_CF:
+                    continue
+            else:
+                ext = path.rsplit(".", 1)[-1].casefold()
+                if ext not in _KNOWN_FILE_EXTS:
+                    continue
         found.setdefault(path.casefold(), path)
     return list(found.values())[:max(0, limit)]
 
