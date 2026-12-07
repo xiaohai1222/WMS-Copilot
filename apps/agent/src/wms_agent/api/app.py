@@ -27,6 +27,7 @@ from wms_agent.api.auth import (
     verify_resume_authorization,
 )
 from wms_agent.api.routes_cases import router as cases_router
+from wms_agent.api.routes_resources import resources_router
 from wms_agent.api.routes_v2 import (
     claim_or_update_user_thread,
     ensure_thread_access,
@@ -284,6 +285,7 @@ def create_app() -> FastAPI:
     # 挂载 V2.1 认证、工作区、会话元数据变更与 /api/admin/** 管理后台路由
     app.include_router(v2_router)
     app.include_router(cases_router)
+    app.include_router(resources_router)
 
     # ============================================================
     # 3. 会话历史与 Checkpointer 状态查询（支持多账号 A/B 严格隔离与断点恢复）

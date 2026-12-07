@@ -20,7 +20,9 @@ import {
   Pin,
   PinOff,
   Plus,
+  ScrollText,
   Settings2,
+  ShieldCheck,
   SquarePen,
   Trash2,
   Users,
@@ -40,6 +42,8 @@ import type { Session, SessionGroupOut } from "@/lib/types";
 const ADMIN_TABS = [
   { id: "users", label: "账号权限", href: "/admin?tab=users", icon: Users },
   { id: "workspaces", label: "工作区", href: "/admin?tab=workspaces", icon: Workflow },
+  { id: "datasources", label: "数据源与护栏", href: "/admin?tab=datasources", icon: ShieldCheck },
+  { id: "sql-audit", label: "SQL 审计", href: "/admin?tab=sql-audit", icon: ScrollText },
   { id: "kb", label: "知识库", href: "/admin?tab=kb", icon: Database },
   { id: "analytics", label: "高频统计", href: "/admin?tab=analytics", icon: BarChart3 },
   { id: "cases", label: "案例管理", href: "/admin?tab=cases", icon: BookMarked },

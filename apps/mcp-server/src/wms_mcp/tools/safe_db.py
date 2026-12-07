@@ -1,0 +1,502 @@
+"""Read-only datasource access and audit persistence."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import re
+import threading
+from collections import OrderedDict
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
+from time import monotonic
+from typing import Any, Callable
+from urllib.parse import unquote, urlsplit
+
+import anyio
+import psycopg
+import pymysql
+from psycopg.rows import dict_row
+
+from wms_mcp.db import db
+from wms_mcp.guardrails import (
+    PRIVATE_TABLES,
+    SYSTEM_SCHEMAS,
+    CheckedQuery,
+    GuardrailError,
+    check_plan,
+    check_query,
+    redact_sql,
+    resolve_dsn,
+)
+
+RESULT_LIMIT = 65_536
+POOL_WAIT = 2.0
+CACHE_TTL = 60.0
+AUDIT_SOURCES = frozenset({"mcp", "admin_dry_run"})
+DSN_WITH_PASSWORD = re.compile(r"(?i)(?:postgres(?:ql)?|mysql(?:\+pymysql)?)://[^\s]+")
+
+
+@dataclass(eq=False)
+class DatasourcePool:
+    engine: str
+    dsn: str = field(repr=False)
+    max_connections: int
+    timeout_ms: int
+    semaphore: asyncio.Semaphore = field(init=False)
+    borrowers: int = 0
+    idle: list = field(default_factory=list, repr=False)
+    lock: Any = field(default_factory=threading.Lock, repr=False)
+
+    def __post_init__(self) -> None:
+        self.semaphore = asyncio.Semaphore(self.max_connections)
+
+    def _connect(self):
+        seconds = max(2, math.ceil(self.timeout_ms / 1000))
+        if self.engine == "postgresql":
+            return psycopg.connect(self.dsn, connect_timeout=seconds, row_factory=dict_row)
+        url = urlsplit(self.dsn)
+        return pymysql.connect(
+            host=url.hostname, port=url.port or 3306, user=unquote(url.username or ""),
+            password=unquote(url.password or ""), database=unquote(url.path.strip("/")),
+            connect_timeout=seconds, read_timeout=seconds + 1, write_timeout=seconds + 1,
+            charset="utf8mb4", cursorclass=pymysql.cursors.DictCursor,
+        )
+
+    @contextmanager
+    def connection(self):
+        with self.lock:
+            conn = self.idle.pop() if self.idle else None
+        if conn is not None:
+            try:
+                if self.engine == "mysql":
+                    conn.ping(reconnect=False)
+                    alive = True
+                else:
+                    alive = not conn.closed
+            except Exception:
+                alive = False
+            if not alive:
+                with suppress(Exception):
+                    conn.close()
+                conn = None
+        if conn is None:
+            conn = self._connect()
+        try:
+            yield conn
+            conn.rollback()
+        except BaseException:
+            with suppress(Exception):
+                conn.close()
+            raise
+        else:
+            with self.lock:
+                self.idle.append(conn)
+
+    def close(self) -> None:
+        with self.lock:
+            for conn in self.idle:
+                with suppress(Exception):
+                    conn.close()
+            self.idle.clear()
+
+
+_pools: OrderedDict[tuple[asyncio.AbstractEventLoop, int, int], DatasourcePool] = OrderedDict()
+_turns: OrderedDict[tuple[int, str], tuple[float, int]] = OrderedDict()
+_cache: OrderedDict[tuple, tuple[float, dict]] = OrderedDict()
+_state_lock = threading.Lock()
+
+
+def close_datasource_pools() -> None:
+    with _state_lock:
+        for pool in _pools.values():
+            pool.close()
+        _pools.clear()
+        _turns.clear()
+        _cache.clear()
+
+
+async def _lookup(workspace_id: int, datasource_id: int) -> dict | None:
+    return await db.fetch_one(
+        "SELECT * FROM workspace_datasources WHERE workspace_id = %s AND id = %s",
+        (workspace_id, datasource_id),
+    )
+
+
+def _active(source: dict | None) -> dict:
+    if not source or not source["is_active"]:
+        raise GuardrailError("G1_DATASOURCE_UNAVAILABLE", "数据源不存在、未启用或不属于当前工作区")
+    return source
+
+
+async def _run(source: dict, operation: Callable) -> Any:
+    loop = asyncio.get_running_loop()
+    key = (loop, source["workspace_id"], source["id"])
+    engine = source["engine"]
+    dsn = resolve_dsn(source["dsn_ref"], engine)
+    size = min(5, max(1, int(source["max_connections"])))
+    timeout = int(source["query_timeout_ms"])
+    with _state_lock:
+        pool = _pools.get(key)
+        if pool is None or (pool.engine, pool.dsn, pool.max_connections, pool.timeout_ms) != (engine, dsn, size, timeout):
+            if pool is not None:
+                if pool.borrowers:
+                    raise GuardrailError("G1_POOL_SATURATED", "数据源配置已变更，连接正在释放")
+                pool.close()
+            elif len(_pools) >= 64:
+                expired = next((k for k, candidate in _pools.items() if not candidate.borrowers), None)
+                if expired is None:
+                    raise GuardrailError("G1_POOL_SATURATED", "数据源连接池已满")
+                _pools.pop(expired).close()
+            pool = _pools[key] = DatasourcePool(engine, dsn, size, timeout)
+        _pools.move_to_end(key)
+        pool.borrowers += 1
+
+    async def run_with_connection():
+        def execute():
+            with pool.connection() as conn:
+                _configure_session(conn, engine, timeout)
+                return operation(conn)
+
+        try:
+            try:
+                await asyncio.wait_for(pool.semaphore.acquire(), POOL_WAIT)
+            except TimeoutError:
+                raise GuardrailError("G1_POOL_SATURATED", "等待数据源连接超时") from None
+            try:
+                return await anyio.to_thread.run_sync(execute)
+            finally:
+                pool.semaphore.release()
+        finally:
+            with _state_lock:
+                pool.borrowers -= 1
+
+    return await run_with_connection()
+
+
+def _configure_session(conn, engine: str, timeout: int) -> None:
+    with conn.cursor() as cur:
+        if engine == "postgresql":
+            cur.execute("SET TRANSACTION READ ONLY")
+            cur.execute(f"SET LOCAL statement_timeout = {timeout}")
+            cur.execute("SET LOCAL search_path = pg_catalog, public")
+        else:
+            cur.execute("SET SESSION TRANSACTION READ ONLY")
+            try:
+                cur.execute(f"SET SESSION MAX_EXECUTION_TIME = {timeout}")
+            except (pymysql.err.OperationalError, pymysql.err.ProgrammingError) as exc:
+                if not exc.args or exc.args[0] not in {1193, 1064}:
+                    raise
+                # Older MySQL and MariaDB can rely on the driver's read_timeout.
+            cur.execute("START TRANSACTION READ ONLY")
+
+
+def _explain(cur, engine: str, sql: str) -> int:
+    if engine == "postgresql":
+        cur.execute("EXPLAIN (FORMAT JSON, VERBOSE TRUE) " + sql)
+        plan = cur.fetchone()["QUERY PLAN"]
+
+        def relation_size(node: dict) -> float:
+            cur.execute(
+                """SELECT c.reltuples FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                   WHERE n.nspname = %s AND c.relname = %s""",
+                (node.get("Schema", "public"), node.get("Relation Name")),
+            )
+            row = cur.fetchone()
+            return float(row["reltuples"]) if row else 0
+
+        return check_plan(plan, engine, relation_size)
+    try:
+        cur.execute("EXPLAIN FORMAT=JSON " + sql)
+        plan = json.loads(next(iter(cur.fetchone().values())))
+    except pymysql.err.ProgrammingError as exc:
+        if exc.args[0] not in {1064, 1235, 1791}:
+            raise
+        cur.execute("EXPLAIN " + sql)
+        plan = cur.fetchall()
+    return check_plan(plan, engine)
+
+
+def _clean_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return DSN_WITH_PASSWORD.sub("[连接串已隐藏]", value)
+    if isinstance(value, dict):
+        return {
+            key: "***" if key.casefold() in {"dsn_ref", "password", "secret", "token", "api_key"} else _clean_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_clean_value(item) for item in value]
+    return value
+
+
+def _query(conn, engine: str, query: CheckedQuery, dry_run: bool, max_rows: int) -> dict:
+    try:
+        with conn.cursor() as cur:
+            estimated = _explain(cur, engine, query.sql)
+    except GuardrailError:
+        raise
+    except (psycopg.errors.QueryCanceled, pymysql.err.OperationalError):
+        raise
+    except Exception:
+        raise GuardrailError("G3_EXPLAIN_FAILED", "无法生成或读取执行计划") from None
+    result: dict[str, Any] = {
+        "ok": True, "decision": "allowed", "estimated_rows": estimated,
+        "rows": [], "columns": [], "masked_columns": [], "returned_rows": 0, "result_bytes": 2,
+        "dry_run": dry_run, "cached": False,
+    }
+    if dry_run:
+        return result
+
+    cur = conn.cursor(name="wms_readonly") if engine == "postgresql" else conn.cursor(pymysql.cursors.SSCursor)
+    try:
+        cur.execute(query.sql)
+        if engine == "postgresql":
+            # Server cursors learn result metadata on the first FETCH.
+            first = cur.fetchone()
+        else:
+            first = None
+        names = [str(column[0]) for column in cur.description]
+        safe_names = [DSN_WITH_PASSWORD.sub("[连接串已隐藏]", name) for name in names]
+        result["columns"] = list(safe_names)
+        result["masked_columns"] = sorted({safe_names[pos] for pos in query.sensitive_positions})
+        row_count = 0
+        row = first if engine == "postgresql" else cur.fetchone()
+        while row is not None:
+            row_count += 1
+            if row_count > max_rows:
+                raise GuardrailError("G2_LIMIT_EXCEEDED", "结果行数超过上限", estimated)
+            values = [row[name] for name in names] if isinstance(row, dict) else row
+            masked = {
+                name: "***" if i in query.sensitive_positions else _clean_value(value)
+                for i, (name, value) in enumerate(zip(safe_names, values))
+            }
+            encoded = json.dumps(masked, ensure_ascii=False, default=str, allow_nan=False, separators=(",", ":"))
+            result["result_bytes"] += len(encoded.encode("utf-8")) + (row_count > 1)
+            if result["result_bytes"] > RESULT_LIMIT:
+                raise GuardrailError("G5_RESULT_TOO_LARGE", "结果 JSON 超过 64 KB", estimated)
+            result["rows"].append(json.loads(encoded))
+            row = cur.fetchone()
+        result["returned_rows"] = row_count
+        cur.close()
+    except BaseException:
+        # An unbuffered MySQL cursor would drain the rest of the result on close.
+        # The pool discards this connection on error.
+        if engine == "postgresql":
+            with suppress(Exception):
+                cur.close()
+        raise
+    return result
+
+
+def _charge_turn(workspace_id: int, thread_id: str | None) -> None:
+    if not thread_id:
+        return
+    now = monotonic()
+    key = (workspace_id, thread_id)
+    with _state_lock:
+        while _turns and next(iter(_turns.values()))[0] <= now:
+            _turns.popitem(last=False)
+        _, count = _turns.get(key, (0, 0))
+        if count >= 6 or (key not in _turns and len(_turns) >= 50_000):
+            raise GuardrailError("G6_TURN_BUDGET_EXCEEDED", "本轮只读查询额度已用完")
+        _turns[key] = (now + 86_400, count + 1)
+        _turns.move_to_end(key)
+
+
+def _blocked(error: GuardrailError) -> dict:
+    return {
+        "ok": False, "decision": "blocked", "guardrail_code": error.code,
+        "error_code": error.code, "reason": str(error), "message": str(error),
+        "estimated_rows": error.estimated_rows, "returned_rows": 0,
+        "result_bytes": 0, "cached": False, "rows": [], "columns": [], "masked_columns": [],
+        "duration_ms": 0,
+    }
+
+
+async def _write_audit(workspace_id, datasource, sql, normalized_sql, result, thread_id, actor_user_id, actor_username, source, started):
+    record = await db.execute_returning(
+        """
+        INSERT INTO db_query_audit_logs (
+            workspace_id, datasource_id, datasource_name, engine, actor_user_id, actor_username,
+            thread_id, source, raw_sql, normalized_sql, decision, guardrail_code, reason,
+            estimated_rows, returned_rows, result_bytes, duration_ms, cached
+        ) VALUES (
+            (SELECT id FROM workspaces WHERE id = %s),
+            (SELECT id FROM workspace_datasources WHERE workspace_id = %s AND id = %s),
+            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+        ) RETURNING id
+        """,
+        (
+            workspace_id, workspace_id, datasource.get("id"), datasource.get("name", ""),
+            datasource.get("engine", "postgresql"), actor_user_id, actor_username,
+            thread_id, source, sql, normalized_sql, result["decision"],
+            result.get("guardrail_code"), result.get("reason", ""),
+            result.get("estimated_rows"), result["returned_rows"], result["result_bytes"],
+            int((monotonic() - started) * 1000), result["cached"],
+        ),
+    )
+    return record["id"]
+
+
+async def safe_readonly_query(
+    workspace_id: int, datasource_id: int, sql: str, thread_id: str | None = None,
+    dry_run: bool = False, actor_user_id: int | None = None, actor_username: str = "system",
+    source: str = "mcp",
+) -> dict:
+    started = monotonic()
+    # 仅允许白名单来源写入审计；dry_run 且未显式指定来源时沿用历史行为记为 admin_dry_run。
+    if source not in AUDIT_SOURCES:
+        source = "mcp"
+    if dry_run and source == "mcp":
+        source = "admin_dry_run"
+    datasource: dict = {}
+    normalized = ""
+    cache_key = None
+    try:
+        datasource = await _lookup(workspace_id, datasource_id) or {}
+        _active(datasource)
+        engine = datasource["engine"]
+        max_rows = min(50, int(datasource["max_rows"]))
+        query = check_query(sql, engine, max_rows, datasource["sharding_rules"], datasource["sensitive_columns"])
+        normalized = query.audit_sql
+        _charge_turn(workspace_id, thread_id)
+        if not dry_run:
+            cache_key = (workspace_id, datasource_id, query.sql, datasource["updated_at"])
+        with _state_lock:
+            entry = _cache.get(cache_key)
+        if entry and entry[0] > monotonic():
+            result = {**entry[1], "cached": True}
+        else:
+            result = await _run(datasource, lambda conn: _query(conn, engine, query, dry_run, max_rows))
+    except GuardrailError as exc:
+        result = _blocked(exc)
+    except psycopg.errors.QueryCanceled:
+        result = _blocked(GuardrailError("G5_QUERY_TIMEOUT", "查询超过数据源执行时限"))
+    except pymysql.err.OperationalError as exc:
+        timed_out = exc.args[0] in {1317, 2013, 3024}
+        result = _blocked(GuardrailError(
+            "G5_QUERY_TIMEOUT" if timed_out else "G1_CONNECTION_FAILED",
+            "查询超过数据源执行时限或连接中断" if timed_out else "无法连接数据源",
+        ))
+    except Exception:
+        result = _blocked(GuardrailError("G5_QUERY_FAILED", "数据库查询失败"))
+
+    try:
+        audit_log_id = await _write_audit(
+            workspace_id, datasource, redact_sql(sql, datasource.get("engine", "postgresql")),
+            normalized, result, thread_id, actor_user_id, actor_username, source, started,
+        )
+    except Exception:
+        return {
+            **_blocked(GuardrailError("G8_AUDIT_UNAVAILABLE", "查询审计写入失败")),
+            "audit_log_id": None, "duration_ms": int((monotonic() - started) * 1000),
+        }
+
+    if cache_key is not None and result["ok"] and not result["cached"]:
+        with _state_lock:
+            _cache[cache_key] = (monotonic() + CACHE_TTL, result)
+            _cache.move_to_end(cache_key)
+            while len(_cache) > 256:
+                _cache.popitem(last=False)
+    return {
+        **result, "audit_log_id": audit_log_id,
+        "duration_ms": int((monotonic() - started) * 1000),
+    }
+
+
+def _table_scope(engine: str) -> str:
+    if engine == "postgresql":
+        return "table_schema NOT IN ('pg_catalog', 'information_schema') AND table_schema NOT LIKE 'pg_%'"
+    return "table_schema = DATABASE()"
+
+
+def _probe(conn, engine: str) -> dict:
+    with conn.cursor() as cur:
+        cur.execute("SELECT COUNT(*) AS table_count FROM information_schema.tables WHERE " + _table_scope(engine))
+        count = int(cur.fetchone()["table_count"])
+        if engine == "postgresql":
+            cur.execute("""
+                SELECT
+                    EXISTS (SELECT 1 FROM pg_roles WHERE rolname = current_user
+                            AND (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication))
+                    OR has_database_privilege(current_database(), 'CREATE,TEMP')
+                    OR EXISTS (SELECT 1 FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg_%'
+                                AND has_schema_privilege(n.oid, 'CREATE'))
+                    OR EXISTS (
+                        SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+                          AND n.nspname NOT LIKE 'pg_%'
+                          AND (
+                            (c.relkind IN ('r', 'p', 'v', 'm', 'f') AND (
+                                has_table_privilege(c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+                                OR has_any_column_privilege(c.oid, 'INSERT,UPDATE')
+                            ))
+                            OR (c.relkind = 'S' AND has_sequence_privilege(c.oid, 'USAGE,UPDATE'))
+                          )
+                    ) AS writable
+            """)
+            writable = bool(cur.fetchone()["writable"])
+        else:
+            cur.execute("SHOW GRANTS FOR CURRENT_USER")
+            grants = [str(next(iter(row.values()))) for row in cur.fetchall()]
+            writable = not grants
+            for grant in grants:
+                grant = grant.upper()
+                privileges = re.sub(r"\bSELECT\s*\((?:`(?:``|[^`])*`|[^`)])*\)", "SELECT", grant)
+                match = re.match(r"GRANT (.+?) ON ", privileges)
+                if (
+                    not match
+                    or not {privilege.strip() for privilege in match[1].split(",")}.issubset(
+                        {"SELECT", "SHOW VIEW", "SHOW DATABASES", "USAGE"}
+                    )
+                    or "WITH GRANT OPTION" in grant
+                ):
+                    writable = True
+                    break
+    warnings = ["账号具备写权限，或无法确认权限仅限读取"] if writable else []
+    return {"ok": True, "readonly_verified": not writable, "table_count": count, "warnings": warnings}
+
+
+async def test_datasource_readonly(workspace_id: int, datasource_id: int) -> dict:
+    started = monotonic()
+    try:
+        source = await _lookup(workspace_id, datasource_id)
+        if source is None:
+            raise GuardrailError("G1_DATASOURCE_UNAVAILABLE", "数据源不存在")
+        result = await _run(source, lambda conn: _probe(conn, source["engine"]))
+    except GuardrailError as exc:
+        result = _blocked(exc)
+    except Exception:
+        result = _blocked(GuardrailError("G7_PROBE_FAILED", "数据源连通性或权限检查失败"))
+    return {
+        "readonly_verified": False, "table_count": 0, "warnings": [],
+        **result, "duration_ms": int((monotonic() - started) * 1000),
+    }
+
+
+async def inspect_datasource_schema(workspace_id: int, datasource_id: int) -> dict:
+    try:
+        source = _active(await _lookup(workspace_id, datasource_id))
+        engine = source["engine"]
+
+        def inspect(conn):
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT table_schema, table_name, column_name, data_type "
+                    "FROM information_schema.columns WHERE " + _table_scope(engine) +
+                    " ORDER BY table_schema, table_name, ordinal_position LIMIT 501"
+                )
+                return cur.fetchall()
+
+        rows = await _run(source, inspect)
+        columns = [
+            row for row in rows[:500]
+            if row["table_name"].casefold() not in PRIVATE_TABLES and row["table_schema"].casefold() not in SYSTEM_SCHEMAS
+        ]
+        return {"ok": True, "columns": columns, "truncated": len(rows) > 500}
+    except GuardrailError as exc:
+        return _blocked(exc)
+    except Exception:
+        return _blocked(GuardrailError("G7_SCHEMA_FAILED", "数据源结构读取失败"))

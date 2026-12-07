@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 from wms_agent.security import validate_password_strength
 
@@ -270,3 +271,122 @@ class CaseFeedbackRequest(BaseModel):
 
     action: CaseFeedbackActionLiteral
     query_log_id: int | None = None
+
+
+DatasourceEngine = Literal["postgresql", "mysql"]
+DbQueryDecision = Literal["allowed", "blocked"]
+DbQueryDecisionFilter = Literal["all", "allowed", "blocked"]
+
+
+class WorkspaceDatasourceUpdateIn(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    engine: DatasourceEngine | None = None
+    dsn: SecretStr | None = None
+    dsn_ref: SecretStr | None = None
+    is_enabled: bool | None = Field(
+        default=None, validation_alias=AliasChoices("is_enabled", "is_active"),
+    )
+    pool_max: int | None = Field(
+        default=None, ge=1, le=5, validation_alias=AliasChoices("pool_max", "max_connections"),
+    )
+    timeout_ms: int | None = Field(
+        default=None, ge=500, le=10000, validation_alias=AliasChoices("timeout_ms", "query_timeout_ms"),
+    )
+    max_rows: int | None = Field(default=None, ge=1, le=50)
+    shard_rule: dict[str, Any] | None = Field(
+        default=None, validation_alias=AliasChoices("shard_rule", "sharding_rules"),
+    )
+    sensitive_columns: list[str] | None = None
+
+
+class WorkspaceDatasourceCreateIn(WorkspaceDatasourceUpdateIn):
+    name: str = Field(min_length=1, max_length=100)
+    engine: DatasourceEngine
+
+
+class WorkspaceDatasourceOut(BaseModel):
+    id: int
+    workspace_id: int
+    name: str
+    engine: DatasourceEngine
+    dsn_masked: str
+    uses_env: bool
+    is_enabled: bool
+    pool_max: int
+    timeout_ms: int
+    max_rows: int
+    shard_rule: dict[str, Any] | None
+    sensitive_columns: list[str] | None
+    health_status: Literal["ok", "failed", "unknown"]
+    health_message: str | None
+    last_checked_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class WorkspaceDatasourceListOut(BaseModel):
+    datasources: list[WorkspaceDatasourceOut]
+
+
+class DatasourceHealthCheckOut(BaseModel):
+    ok: bool
+    datasource_id: int
+    read_only: bool
+    latency_ms: int
+    server_version: str | None = None
+    message: str
+    warnings: list[str] = Field(default_factory=list)
+    table_count: int | None = None
+    checked_at: datetime
+
+
+class SqlDryRunIn(BaseModel):
+    sql: str = Field(min_length=1)
+
+
+class SqlDryRunOut(BaseModel):
+    allowed: bool
+    guard_codes: list[str] = Field(default_factory=list)
+    reason: str | None = None
+    explain_rows: int | None = None
+    elapsed_ms: int | None = None
+    cache_hit: bool = False
+    masked_columns: list[str] = Field(default_factory=list)
+    columns: list[str] = Field(default_factory=list)
+    rows: list[dict[str, Any] | list[Any]] = Field(default_factory=list)
+    row_count: int = 0
+    truncated: bool = False
+    audit_log_id: int | None = None
+
+
+class DbQueryAuditLogOut(BaseModel):
+    id: int
+    created_at: datetime
+    workspace_id: int | None
+    workspace_name: str | None
+    datasource_id: int | None
+    datasource_name: str
+    actor: str
+    source: str
+    decision: DbQueryDecision
+    guard_codes: list[str]
+    block_reason: str | None
+    sql_text: str
+    explain_rows: int | None
+    row_count: int
+    elapsed_ms: int
+    cache_hit: bool
+
+
+class DbQueryAuditSummaryOut(BaseModel):
+    total: int
+    allowed: int
+    blocked: int
+    top_guard: str | None
+    top_guard_count: int
+
+
+class DbQueryAuditListOut(BaseModel):
+    items: list[DbQueryAuditLogOut]
+    total: int
+    summary: DbQueryAuditSummaryOut

@@ -7,12 +7,18 @@ import type {
   CaseNoteOut,
   CaseNoteType,
   CaseOut,
+  DatasourceHealthCheckOut,
+  DbQueryAuditListOut,
   KbDocMeta,
   SessionGroupOut,
+  SqlDryRunOut,
   ThreadMetaOut,
   ThreadStateMessage,
   UserOut,
   UserRole,
+  WorkspaceDatasourceCreateIn,
+  WorkspaceDatasourceOut,
+  WorkspaceDatasourceUpdateIn,
   WorkspaceOut,
 } from "@/lib/types";
 
@@ -545,4 +551,106 @@ export async function fetchAnalyticsOverview(options?: {
   );
   if (!response.ok) throw new Error(await readErrorMessage(response, "统计概览拉取失败"));
   return (await response.json()) as AnalyticsOverviewOut;
+}
+
+/* ---------- Phase 2.3：数据源与 SQL 护栏 ---------- */
+
+function datasourceBase(workspaceId: number): string {
+  return `${AGENT_API_URL}/api/admin/workspaces/${workspaceId}/datasources`;
+}
+
+export async function adminListDatasources(
+  workspaceId: number,
+  signal?: AbortSignal,
+): Promise<WorkspaceDatasourceOut[]> {
+  const response = await authFetch(datasourceBase(workspaceId), { method: "GET", signal });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "数据源列表拉取失败"));
+  const body = (await response.json()) as { datasources?: WorkspaceDatasourceOut[] };
+  return body.datasources ?? [];
+}
+
+export async function adminCreateDatasource(
+  workspaceId: number,
+  payload: WorkspaceDatasourceCreateIn,
+): Promise<WorkspaceDatasourceOut> {
+  const response = await authFetch(datasourceBase(workspaceId), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "创建数据源失败"));
+  return (await response.json()) as WorkspaceDatasourceOut;
+}
+
+export async function adminPatchDatasource(
+  workspaceId: number,
+  datasourceId: number,
+  payload: WorkspaceDatasourceUpdateIn,
+): Promise<WorkspaceDatasourceOut> {
+  const response = await authFetch(`${datasourceBase(workspaceId)}/${datasourceId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "更新数据源失败"));
+  return (await response.json()) as WorkspaceDatasourceOut;
+}
+
+export async function adminDeleteDatasource(
+  workspaceId: number,
+  datasourceId: number,
+): Promise<{ deleted: boolean; id: number }> {
+  const response = await authFetch(`${datasourceBase(workspaceId)}/${datasourceId}`, {
+    method: "DELETE",
+  });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "删除数据源失败"));
+  return (await response.json()) as { deleted: boolean; id: number };
+}
+
+export async function adminTestDatasource(
+  workspaceId: number,
+  datasourceId: number,
+): Promise<DatasourceHealthCheckOut> {
+  const response = await authFetch(`${datasourceBase(workspaceId)}/${datasourceId}/test`, {
+    method: "POST",
+  });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "数据源体检失败"));
+  return (await response.json()) as DatasourceHealthCheckOut;
+}
+
+export async function adminDryRunDatasourceSql(
+  workspaceId: number,
+  datasourceId: number,
+  sql: string,
+): Promise<SqlDryRunOut> {
+  const response = await authFetch(`${datasourceBase(workspaceId)}/${datasourceId}/dry-run`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sql }),
+  });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "护栏试跑失败"));
+  return (await response.json()) as SqlDryRunOut;
+}
+
+export async function adminListDbQueryAudit(options?: {
+  workspaceId?: number;
+  datasourceId?: number;
+  decision?: "all" | "allowed" | "blocked";
+  limit?: number;
+  offset?: number;
+  signal?: AbortSignal;
+}): Promise<DbQueryAuditListOut> {
+  const params = new URLSearchParams();
+  if (options?.workspaceId != null) params.set("workspace_id", String(options.workspaceId));
+  if (options?.datasourceId != null) params.set("datasource_id", String(options.datasourceId));
+  params.set("decision", options?.decision ?? "all");
+  params.set("limit", String(options?.limit ?? 50));
+  params.set("offset", String(options?.offset ?? 0));
+  const response = await authFetch(`${AGENT_API_URL}/api/admin/audit/db-queries?${params}`, {
+    method: "GET",
+    signal: options?.signal,
+  });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "SQL 审计拉取失败"));
+  const body = (await response.json()) as Partial<DbQueryAuditListOut>;
+  return { items: body.items ?? [], total: body.total ?? 0, summary: body.summary ?? null };
 }

@@ -128,9 +128,21 @@ def _seed_on_connection(conn: Connection[Any]) -> dict[str, Any]:
                     (ws_id,),
                 )
 
-        # 2. 仅当 DEMO_SEED_ENABLED=true 时幂等写入 4 个默认演示账号（绝不覆盖已改密码）
+        # 2. 仅当 DEMO_SEED_ENABLED=true 时幂等写入默认演示数据源与 4 个默认演示账号（绝不覆盖已改密码）
         admin_seed_pwd = settings.admin_seed_password.strip()
         if settings.demo_seed_enabled:
+            cur.execute("SELECT to_regclass('workspace_datasources') AS table_name")
+            if cur.fetchone()["table_name"] is not None:
+                cur.execute(
+                    """
+                    INSERT INTO workspace_datasources
+                        (workspace_id, name, engine, dsn_ref, max_connections, query_timeout_ms, max_rows)
+                    VALUES (%s, 'wms-demo-pg', 'postgresql', 'env:DATABASE_URL', 5, 3000, 50)
+                    ON CONFLICT (workspace_id, name) DO NOTHING
+                    """,
+                    (ws_id,),
+                )
+
             for item in DEFAULT_DEMO_USERS:
                 cur.execute(
                     "SELECT id FROM users WHERE username = %s LIMIT 1",
@@ -162,7 +174,7 @@ def _seed_on_connection(conn: Connection[Any]) -> dict[str, Any]:
                 if cur.fetchone() is not None:
                     created_users.append(item["username"])
         else:
-            logger.info("DEMO_SEED_ENABLED=false，已跳过默认演示账号写入。")
+            logger.info("DEMO_SEED_ENABLED=false，已跳过默认演示数据源与演示账号写入。")
 
         # 3. 跨机平滑升级：若配置了 ADMIN_SEED_PASSWORD 且存量 admin 仍为默认弱口令，则幂等升级并吊销旧会话
         if admin_seed_pwd:

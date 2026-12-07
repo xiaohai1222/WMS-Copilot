@@ -109,9 +109,14 @@ def serialize_thread_meta(row: dict[str, Any]) -> dict[str, Any]:
 async def list_all_workspaces() -> list[dict[str, Any]]:
     rows = await db.fetch_all(
         """
-        SELECT id, slug, name, description, is_default, created_at
-        FROM workspaces
-        ORDER BY is_default DESC, id ASC
+        SELECT w.id, w.slug, w.name, w.description, w.is_default, w.created_at,
+               COALESCE(r.total, 0) AS repo_count, COALESCE(d.total, 0) AS datasource_count
+        FROM workspaces w
+        LEFT JOIN (SELECT workspace_id, COUNT(*) AS total FROM workspace_repos GROUP BY workspace_id) r
+            ON r.workspace_id = w.id
+        LEFT JOIN (SELECT workspace_id, COUNT(*) AS total FROM workspace_datasources GROUP BY workspace_id) d
+            ON d.workspace_id = w.id
+        ORDER BY w.is_default DESC, w.id ASC
         """
     )
     return [serialize_workspace(r) for r in rows]

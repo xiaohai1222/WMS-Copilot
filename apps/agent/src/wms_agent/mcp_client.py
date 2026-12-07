@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 from time import perf_counter
 from typing import Any
@@ -22,11 +23,15 @@ READ_ONLY_TOOLS: frozenset[str] = frozenset(
         "get_logistics_tracking",
         "list_related_tickets",
         "get_operation_logs",
+        "inspect_datasource_schema",
+        "safe_readonly_query",
     }
 )
 
 # 仅允许经由 HITL 审批后由 execute_action_node 显式调用的高危写工具
 HIGH_RISK_WRITE_TOOLS: frozenset[str] = frozenset({"create_compensation_ticket"})
+DATASOURCE_READ_TOOLS = frozenset({"inspect_datasource_schema", "safe_readonly_query"})
+DATASOURCE_TOOLS = DATASOURCE_READ_TOOLS | {"test_datasource_readonly"}
 
 
 class MCPToolsetClient:
@@ -109,7 +114,7 @@ class MCPToolsetClient:
 
         schemas: list[dict[str, Any]] = []
         for tool in tools_resp.tools:
-            if tool.name not in READ_ONLY_TOOLS:
+            if tool.name not in READ_ONLY_TOOLS or tool.name in DATASOURCE_READ_TOOLS:
                 continue
             input_schema = tool.inputSchema or {"type": "object", "properties": {}}
             schemas.append(
@@ -139,6 +144,8 @@ class MCPToolsetClient:
         - allow_write=False 时只允许调用 READ_ONLY_TOOLS，任何写工具直接硬拦截抛出 PermissionError。
         - 调用高危写工具时自动注入服务端内部可信凭证（MCP_INTERNAL_AUTH_TOKEN）。
         """
+        if tool_name in DATASOURCE_TOOLS:
+            raise PermissionError("数据源工具需要通过受信任的数据源调用入口")
         if not allow_write and tool_name not in READ_ONLY_TOOLS:
             raise PermissionError(
                 f"工具 [{tool_name}] 不在只读排查白名单中，禁止在未经人工审批（HITL）的路径调用。"
@@ -150,14 +157,30 @@ class MCPToolsetClient:
         if allow_write and tool_name in HIGH_RISK_WRITE_TOOLS and self.internal_token:
             effective_args["approval_token"] = self.internal_token
 
+        return await self._call_tool(tool_name, effective_args, self._get_http_client())
+
+    async def call_datasource_tool(self, tool_name: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        if tool_name not in DATASOURCE_TOOLS:
+            raise PermissionError("工具不在数据源白名单内")
+        token = self.internal_token.strip()
+        if not token:
+            token = hmac.digest(settings.database_url.encode(), b"wms-datasource-mcp", "sha256").hex()
+        async with httpx.AsyncClient(
+            trust_env=False, timeout=httpx.Timeout(45.0, connect=5.0),
+            headers={"X-WMS-Datasource-Token": token}, follow_redirects=False,
+        ) as client:
+            return await self._call_tool(tool_name, arguments, client)
+
+    async def _call_tool(
+        self, tool_name: str, arguments: dict[str, Any], http_client: httpx.AsyncClient,
+    ) -> tuple[dict[str, Any], int]:
         started = perf_counter()
-        http_client = self._get_http_client()
         async with streamable_http_client(
             self.mcp_url, http_client=http_client
         ) as (read_stream, write_stream, _):
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
-                result = await session.call_tool(tool_name, effective_args)
+                result = await session.call_tool(tool_name, arguments)
         duration_ms = max(1, int(round((perf_counter() - started) * 1000)))
 
         if result.isError:

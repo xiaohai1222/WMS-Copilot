@@ -4,11 +4,21 @@ import Link from "next/link";
 import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
 
-export type AdminTab = "users" | "workspaces" | "kb" | "analytics" | "cases" | "settings";
+export type AdminTab =
+  | "users"
+  | "workspaces"
+  | "datasources"
+  | "sql-audit"
+  | "kb"
+  | "analytics"
+  | "cases"
+  | "settings";
 
 const TABS: { id: AdminTab; label: string }[] = [
   { id: "users", label: "账号权限" },
   { id: "workspaces", label: "工作区" },
+  { id: "datasources", label: "数据源与护栏" },
+  { id: "sql-audit", label: "SQL 审计" },
   { id: "kb", label: "知识库" },
   { id: "analytics", label: "高频统计" },
   { id: "cases", label: "案例审核" },

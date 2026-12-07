@@ -402,3 +402,118 @@ export function emptySnapshot(): OpsSnapshot {
     tickets: [],
   };
 }
+
+/* ---------- Phase 2.3：数据源与 SQL 护栏 ---------- */
+
+export type DatasourceEngine = "postgresql" | "mysql";
+
+export type DatasourceHealthStatus = "unknown" | "ok" | "failed";
+
+export interface WorkspaceDatasourceOut {
+  id: number;
+  workspace_id: number;
+  name: string;
+  engine: DatasourceEngine;
+  /** 已脱敏连接串，或形如 env:DATABASE_URL 的环境变量引用 */
+  dsn_masked: string;
+  /** 是否使用环境变量引用而非明文连接串 */
+  uses_env?: boolean;
+  is_enabled: boolean;
+  pool_max: number;
+  timeout_ms: number;
+  max_rows: number;
+  shard_rule?: Record<string, unknown> | null;
+  sensitive_columns?: string[] | null;
+  health_status?: DatasourceHealthStatus | string | null;
+  health_message?: string | null;
+  last_checked_at?: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface WorkspaceDatasourceCreateIn {
+  name: string;
+  engine: DatasourceEngine;
+  /** 推荐传 env:DATABASE_URL 这类环境变量引用 */
+  dsn: string;
+  is_enabled?: boolean;
+  pool_max?: number;
+  timeout_ms?: number;
+  max_rows?: number;
+  shard_rule?: Record<string, unknown> | null;
+  sensitive_columns?: string[];
+}
+
+export interface WorkspaceDatasourceUpdateIn {
+  name?: string;
+  engine?: DatasourceEngine;
+  /** 留空表示不修改连接串 */
+  dsn?: string;
+  is_enabled?: boolean;
+  pool_max?: number;
+  timeout_ms?: number;
+  max_rows?: number;
+  shard_rule?: Record<string, unknown> | null;
+  sensitive_columns?: string[];
+}
+
+export interface DatasourceHealthCheckOut {
+  ok: boolean;
+  datasource_id?: number;
+  /** 只读体检：是否确认连接账号无写权限 */
+  read_only?: boolean | null;
+  latency_ms?: number | null;
+  server_version?: string | null;
+  message?: string | null;
+  checked_at?: string | null;
+}
+
+export interface SqlDryRunOut {
+  /** 是否放行 */
+  allowed: boolean;
+  /** 触发的护栏编号，G1~G8 */
+  guard_codes?: string[];
+  /** 拦截或放行原因（中文） */
+  reason?: string | null;
+  explain_rows?: number | null;
+  elapsed_ms?: number | null;
+  cache_hit?: boolean;
+  masked_columns?: string[];
+  columns?: string[];
+  rows?: Array<Record<string, unknown> | unknown[]>;
+  row_count?: number | null;
+  truncated?: boolean;
+}
+
+export interface DbQueryAuditLogOut {
+  id: number;
+  created_at: string;
+  workspace_id?: number | null;
+  workspace_name?: string | null;
+  datasource_id?: number | null;
+  datasource_name?: string | null;
+  /** 执行者，如用户名或 agent */
+  actor?: string | null;
+  /** 来源，如 agent / dry_run / mcp */
+  source?: string | null;
+  decision: "allowed" | "blocked" | string;
+  guard_codes?: string[];
+  block_reason?: string | null;
+  sql_text: string;
+  explain_rows?: number | null;
+  row_count?: number | null;
+  elapsed_ms?: number | null;
+  cache_hit?: boolean;
+}
+
+export interface DbQueryAuditListOut {
+  items: DbQueryAuditLogOut[];
+  total: number;
+  summary?: {
+    total?: number;
+    allowed?: number;
+    blocked?: number;
+    top_guard?: string | null;
+    top_guard_count?: number | null;
+  } | null;
+}

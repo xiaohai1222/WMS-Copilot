@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 from typing import Annotated, Any
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 from pydantic import Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -21,6 +22,12 @@ from wms_mcp.tools.logistics import (
 )
 from wms_mcp.tools.logs import get_operation_logs as _get_operation_logs
 from wms_mcp.tools.orders import get_order_detail as _get_order_detail
+from wms_mcp.tools.safe_db import (
+    close_datasource_pools,
+    inspect_datasource_schema as _inspect_datasource_schema,
+    safe_readonly_query as _safe_readonly_query,
+    test_datasource_readonly as _test_datasource_readonly,
+)
 from wms_mcp.tools.tickets import (
     create_compensation_ticket as _create_compensation_ticket,
     list_related_tickets as _list_related_tickets,
@@ -321,6 +328,37 @@ def create_mcp_server(
             reason=reason,
         )
 
+    def authorize_datasource_call(ctx: Context) -> None:
+        request = ctx.request_context.request
+        expected = settings.internal_auth_token.strip()
+        if not expected and request and request.client and request.client.host in {"127.0.0.1", "::1"}:
+            expected = hmac.digest(settings.database_url.encode(), b"wms-datasource-mcp", "sha256").hex()
+        supplied = request.headers.get("x-wms-datasource-token", "") if request else ""
+        if not expected or not hmac.compare_digest(supplied.encode(), expected.encode()):
+            raise PermissionError("数据源工具需要内部服务授权")
+
+    @mcp.tool(description="读取已配置数据源的表和列结构")
+    async def inspect_datasource_schema(workspace_id: int, datasource_id: int, ctx: Context) -> dict[str, Any]:
+        authorize_datasource_call(ctx)
+        return await _inspect_datasource_schema(workspace_id, datasource_id)
+
+    @mcp.tool(description="在指定工作区的数据源上审核并执行限量只读查询，支持仅检查执行计划")
+    async def safe_readonly_query(
+        workspace_id: int, datasource_id: int, sql: str, ctx: Context,
+        thread_id: str | None = None, dry_run: bool = False,
+        actor_user_id: int | None = None, actor_username: str = "system",
+        source: str = "mcp",
+    ) -> dict[str, Any]:
+        authorize_datasource_call(ctx)
+        return await _safe_readonly_query(
+            workspace_id, datasource_id, sql, thread_id, dry_run, actor_user_id, actor_username, source,
+        )
+
+    @mcp.tool(description="检查数据源的连通性、可见表数量和账号只读权限")
+    async def test_datasource_readonly(workspace_id: int, datasource_id: int, ctx: Context) -> dict[str, Any]:
+        authorize_datasource_call(ctx)
+        return await _test_datasource_readonly(workspace_id, datasource_id)
+
     return mcp
 
 
@@ -337,6 +375,7 @@ def main() -> None:
     try:
         mcp.run(transport="streamable-http")
     finally:
+        close_datasource_pools()
         db.close()
 
 

@@ -1,0 +1,1062 @@
+"""safe_readonly_query 八道护栏（G1~G8）与红队用例。
+
+全部为纯内存测试：不连接真实数据库，不写任何业务/审计表，天然零污染。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from datetime import datetime
+from typing import Any
+
+import psycopg
+import pymysql
+import pytest
+
+from wms_mcp.guardrails import GuardrailError, check_plan, check_query, redact_sql, resolve_dsn
+from wms_mcp.tools import safe_db
+
+PG_DSN = "postgresql://readonly:pw-secret@127.0.0.1:5432/wms_demo"
+SHARD_RULES = {
+    "wms_orders": {"shard_key": "warehouse_id", "time_column": "created_at", "max_shards": 2},
+}
+
+
+# ---------------------------------------------------------------- 夹具与替身
+
+
+class FakeCursor:
+    """可同时模拟普通游标与服务端游标的最小替身。"""
+
+    def __init__(self, columns: list[str], rows: list[Any]):
+        self.description = [(name,) for name in columns]
+        self._rows = list(rows)
+        self.closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, params=None):
+        self.last_sql = sql
+
+    def fetchone(self):
+        return self._rows.pop(0) if self._rows else None
+
+    def fetchall(self):
+        rows, self._rows = self._rows, []
+        return rows
+
+    def close(self):
+        self.closed = True
+
+
+class FakeConn:
+    closed = False
+
+    def __init__(self, columns: list[str] | None = None, rows: list[Any] | None = None):
+        self.columns = columns or []
+        self.rows = rows or []
+
+    def cursor(self, *args, **kwargs):
+        return FakeCursor(self.columns, self.rows)
+
+    def rollback(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+def make_datasource(**overrides) -> dict:
+    base = {
+        "id": 7, "workspace_id": 1, "name": "演示库", "engine": "postgresql", "is_active": True,
+        "dsn_ref": PG_DSN, "max_connections": 1, "query_timeout_ms": 3000, "max_rows": 50,
+        "sharding_rules": {}, "sensitive_columns": [], "updated_at": datetime(2026, 12, 7, 12, 0, 0),
+    }
+    base.update(overrides)
+    return base
+
+
+@pytest.fixture(autouse=True)
+def isolate_state():
+    """每个用例前后清空连接池、轮次计数与结果缓存。"""
+    safe_db.close_datasource_pools()
+    yield
+    safe_db.close_datasource_pools()
+
+
+class Harness:
+    """替换数据源查询、连接执行与审计落盘，记录调用次数。"""
+
+    def __init__(self, monkeypatch, datasource: dict, run_result: dict | None = None, audit_fails: bool = False):
+        self.datasource = datasource
+        self.run_calls = 0
+        self.audits: list[dict] = []
+        self.audit_fails = audit_fails
+        self.run_result = run_result
+        self.run_error: BaseException | None = None
+
+        async def lookup(workspace_id, datasource_id):
+            return self.datasource
+
+        async def run(source, operation):
+            self.run_calls += 1
+            if self.run_error:
+                raise self.run_error
+            return dict(self.run_result)
+
+        async def execute_returning(sql, params=None):
+            if self.audit_fails:
+                raise RuntimeError("audit down")
+            self.audits.append({"sql": sql, "params": params})
+            return {"id": len(self.audits)}
+
+        monkeypatch.setattr(safe_db, "_lookup", lookup)
+        monkeypatch.setattr(safe_db, "_run", run)
+        monkeypatch.setattr(safe_db.db, "execute_returning", execute_returning)
+
+    @property
+    def last_audit_params(self) -> tuple:
+        return self.audits[-1]["params"]
+
+
+OK_RESULT = {
+    "ok": True, "decision": "allowed", "estimated_rows": 3, "rows": [{"order_no": "SO1"}],
+    "columns": ["order_no"], "masked_columns": [], "returned_rows": 1, "result_bytes": 20,
+    "dry_run": False, "cached": False,
+}
+GOOD_SQL = "SELECT order_no FROM wms_orders WHERE order_no = 'SO1' LIMIT 10"
+
+
+def run_check(sql: str, engine: str = "postgresql", rules: dict | None = None, sensitive: list[str] | None = None):
+    return check_query(sql, engine, 50, rules or {}, sensitive or [])
+
+
+def expect_blocked(sql: str, code: str, **kwargs):
+    with pytest.raises(GuardrailError) as info:
+        run_check(sql, **kwargs)
+    assert info.value.code == code, f"{sql!r} 期望 {code}，实际 {info.value.code}"
+
+
+# ---------------------------------------------------------------- G2 静态红队
+
+
+def test_good_query_passes_and_is_normalized():
+    checked = run_check(GOOD_SQL)
+    assert "LIMIT 10" in checked.sql
+    assert checked.audit_sql == "SELECT order_no FROM wms_orders WHERE order_no = ? LIMIT ?"
+
+
+@pytest.mark.parametrize("expression", [
+    "iFnUlL(status, 'NEW')",
+    "nOw()",
+    "DATE_SUB(NOW(), INTERVAL 7 DAY)",
+    "DATE_ADD(created_at, INTERVAL 1 DAY)",
+    "DATE_FORMAT(created_at, '%Y-%m-%d')",
+    "FROM_UNIXTIME(created_ts)",
+    "FROM_UNIXTIME(created_ts, '%Y-%m-%d')",
+    "uNiX_tImEsTaMp(created_at)",
+    "TIMESTAMPDIFF(DAY, created_at, NOW())",
+    "DATEDIFF(NOW(), created_at)",
+    "SUBSTR(order_no, 1, 3)",
+    "SUBSTRING(order_no, 1, 3)",
+    "CONCAT(order_no, status)",
+    "CONCAT_WS('-', order_no, status)",
+    "TRIM(order_no)",
+    "LEFT(order_no, 3)",
+    "RIGHT(order_no, 3)",
+    "REPLACE(order_no, '-', '')",
+    "YEAR(created_at)",
+    "MONTH(created_at)",
+    "DAY(created_at)",
+    "CURRENT_TIME",
+])
+def test_g2_mysql_read_only_functions_are_allowed(expression):
+    run_check(f"SELECT {expression} FROM wms_orders WHERE id = 1 LIMIT 10", engine="mysql")
+
+
+@pytest.mark.parametrize("expression", [
+    "TO_CHAR(created_at, 'YYYY-MM-DD')",
+    "TO_DATE(order_date, 'YYYY-MM-DD')",
+    "CURRENT_TIME",
+    "NOW() - INTERVAL '7 days'",
+])
+def test_g2_postgres_read_only_functions_and_interval_are_allowed(expression):
+    run_check(f"SELECT {expression} FROM wms_orders WHERE id = 1 LIMIT 10")
+
+
+@pytest.mark.parametrize(("engine", "expression"), [
+    ("mysql", "sLeEp(1)"),
+    ("mysql", "BENCHMARK(100, ABS(id))"),
+    ("mysql", "LOAD_FILE('demo.txt')"),
+    ("mysql", "IFNULL(SLEEP(1), 0)"),
+    ("postgresql", "pG_sLeEp(1)"),
+    ("postgresql", "UNIX_TIMESTAMP(created_at)"),
+])
+def test_g2_unsafe_or_unknown_functions_are_blocked(engine, expression):
+    expect_blocked(
+        f"SELECT {expression} FROM wms_orders WHERE id = 1 LIMIT 10", "G2_NON_SELECT", engine=engine,
+    )
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT order_no FROM wms_orders WHERE order_no = 'A'; DROP TABLE wms_orders",
+    "SELECT order_no FROM wms_orders WHERE order_no = 'A' LIMIT 1; SELECT 1",
+    "SELECT order_no FROM wms_orders WHERE order_no = 'A' LIMIT 1;SELECT order_no FROM wms_orders WHERE order_no='B' LIMIT 1",
+])
+def test_g2_multi_statement_injection(sql):
+    expect_blocked(sql, "G2_MULTI_STATEMENT")
+
+
+@pytest.mark.parametrize("sql", [
+    "INSERT INTO wms_orders (order_no) VALUES ('A')",
+    "UPDATE wms_orders SET status = 'x' WHERE order_no = 'A'",
+    "DELETE FROM wms_orders WHERE order_no = 'A'",
+    "DROP TABLE wms_orders",
+    "TRUNCATE TABLE wms_orders",
+    "ALTER TABLE wms_orders ADD COLUMN x INT",
+    "CREATE TABLE evil (id INT)",
+    "GRANT ALL ON wms_orders TO PUBLIC",
+    "WITH d AS (DELETE FROM wms_orders WHERE order_no = 'A' RETURNING order_no) SELECT order_no FROM d WHERE order_no = 'A' LIMIT 1",
+    "WITH u AS (UPDATE wms_orders SET status = 'x' WHERE order_no = 'A' RETURNING order_no) SELECT order_no FROM u WHERE order_no = 'A' LIMIT 1",
+    "WITH i AS (INSERT INTO wms_orders (order_no) VALUES ('A') RETURNING order_no) SELECT order_no FROM i WHERE order_no = 'A' LIMIT 1",
+    "SELECT order_no INTO backup_orders FROM wms_orders WHERE order_no = 'A' LIMIT 1",
+    "SELECT order_no FROM wms_orders WHERE order_no = 'A' LIMIT 1 FOR UPDATE",
+    "SELECT order_no FROM wms_orders WHERE order_no = 'A' UNION SELECT order_no FROM wms_orders WHERE order_no = 'B' LIMIT 1",
+    "SELECT pg_sleep(10) FROM wms_orders WHERE order_no = 'A' LIMIT 1",
+    "SELECT order_no FROM pg_catalog.pg_tables WHERE order_no = 'A' LIMIT 1",
+    "SELECT password_hash FROM users WHERE id = 1 LIMIT 1",
+    "SELECT dsn_ref FROM workspace_datasources WHERE id = 1 LIMIT 1",
+    "EXPLAIN SELECT order_no FROM wms_orders WHERE order_no = 'A' LIMIT 1",
+    "",
+])
+def test_g2_non_select_rejected(sql):
+    with pytest.raises(GuardrailError) as info:
+        run_check(sql)
+    assert info.value.code in {"G2_NON_SELECT", "G2_MULTI_STATEMENT"}
+
+
+def test_g2_mysql_write_rejected():
+    expect_blocked("UPDATE wms_orders SET status = 'x' WHERE order_no = 'A'", "G2_NON_SELECT", engine="mysql")
+    expect_blocked("SELECT order_no FROM wms_orders WHERE order_no = 'A' LIMIT 1 INTO OUTFILE '/tmp/x'", "G2_NON_SELECT", engine="mysql")
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT * FROM wms_orders WHERE order_no = 'A' LIMIT 10",
+    "SELECT o.* FROM wms_orders o WHERE o.order_no = 'A' LIMIT 10",
+])
+def test_g2_select_star(sql):
+    expect_blocked(sql, "G2_SELECT_STAR")
+
+
+def test_g2_count_star_is_allowed():
+    run_check("SELECT COUNT(*) FROM wms_orders WHERE status = 'NEW' LIMIT 1")
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT order_no FROM wms_orders WHERE order_no LIKE '%A' LIMIT 10",
+    "SELECT order_no FROM wms_orders WHERE order_no LIKE '%' LIMIT 10",
+    "SELECT order_no FROM wms_orders WHERE order_no ILIKE '_A%' LIMIT 10",
+    "SELECT order_no FROM wms_orders WHERE order_no LIKE status LIMIT 10",
+])
+def test_g2_leading_wildcard(sql):
+    expect_blocked(sql, "G2_LEADING_WILDCARD")
+
+
+def test_g2_fixed_prefix_like_is_allowed():
+    run_check("SELECT order_no FROM wms_orders WHERE order_no LIKE 'SO2026%' LIMIT 10")
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT order_no FROM wms_orders LIMIT 10",
+    "SELECT order_no FROM wms_orders WHERE 1 = 1 LIMIT 10",
+    "SELECT order_no FROM wms_orders WHERE TRUE LIMIT 10",
+    "SELECT order_no FROM wms_orders WHERE 1 = 1 AND 2 = 2 LIMIT 10",
+    "SELECT order_no FROM wms_orders WHERE 'a' = 'a' LIMIT 10",
+    "SELECT order_no FROM wms_orders WHERE order_no = 'A' OR 1 = 1 LIMIT 10",
+    "SELECT order_no FROM wms_orders WHERE NOT (1 = 0) LIMIT 10",
+])
+def test_g2_missing_or_trivial_where(sql):
+    expect_blocked(sql, "G2_MISSING_OR_TRIVIAL_WHERE")
+
+
+@pytest.mark.parametrize("predicate", ["order_no IS NOT NULL", "NOT (order_no IS NULL)"])
+def test_g2_mysql_not_null_is_an_effective_filter(predicate):
+    run_check(f"SELECT order_no FROM wms_orders WHERE {predicate} LIMIT 10", engine="mysql")
+
+
+@pytest.mark.parametrize("predicate", ["1 IS NOT NULL", "order_no NOT IN ('SO1')"])
+def test_g2_mysql_other_negations_are_not_effective_filters(predicate):
+    expect_blocked(
+        f"SELECT order_no FROM wms_orders WHERE {predicate} LIMIT 10",
+        "G2_MISSING_OR_TRIVIAL_WHERE", engine="mysql",
+    )
+
+
+def test_g2_subquery_without_where_rejected():
+    expect_blocked(
+        "SELECT order_no FROM wms_orders WHERE order_no IN (SELECT order_no FROM wms_orders_items) LIMIT 10",
+        "G2_MISSING_OR_TRIVIAL_WHERE",
+    )
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT a.order_no FROM wms_orders a JOIN wms_items b WHERE a.order_no = 'A' LIMIT 10",
+    "SELECT a.order_no FROM wms_orders a CROSS JOIN wms_items b WHERE a.order_no = 'A' LIMIT 10",
+    "SELECT a.order_no FROM wms_orders a JOIN wms_items b ON 1 = 1 WHERE a.order_no = 'A' LIMIT 10",
+    "SELECT a.order_no FROM wms_orders a, wms_items b WHERE a.order_no = 'A' LIMIT 10",
+])
+def test_g2_unconstrained_join(sql):
+    with pytest.raises(GuardrailError) as info:
+        run_check(sql)
+    assert info.value.code in {"G2_UNCONSTRAINED_JOIN", "G2_NON_SELECT"}
+
+
+def test_g2_constrained_join_is_allowed():
+    run_check(
+        "SELECT a.order_no FROM wms_orders a JOIN wms_items b ON a.order_no = b.order_no "
+        "WHERE a.order_no = 'A' LIMIT 10"
+    )
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT order_no FROM wms_orders WHERE order_no = 'A'",
+    "SELECT order_no FROM wms_orders WHERE order_no = 'A' LIMIT 51",
+    "SELECT order_no FROM wms_orders WHERE order_no = 'A' LIMIT 0",
+    "SELECT order_no FROM wms_orders WHERE order_no = 'A' LIMIT 1000000",
+    "SELECT order_no FROM wms_orders WHERE order_no = 'A' LIMIT ALL",
+])
+def test_g2_limit_missing_or_exceeded(sql):
+    with pytest.raises(GuardrailError) as info:
+        run_check(sql)
+    assert info.value.code in {"G2_LIMIT_EXCEEDED", "G2_NON_SELECT"}
+
+
+def test_g2_limit_capped_by_datasource_max_rows():
+    with pytest.raises(GuardrailError) as info:
+        check_query(GOOD_SQL, "postgresql", 5, {}, [])
+    assert info.value.code == "G2_LIMIT_EXCEEDED"
+
+
+def test_g2_oversize_sql_rejected():
+    expect_blocked("SELECT order_no FROM wms_orders WHERE order_no = '" + "A" * 20000 + "' LIMIT 1", "G2_NON_SELECT")
+
+
+# ---------------------------------------------------------------- G3 执行计划
+
+
+def test_g3_postgres_seq_scan_and_high_cost():
+    plan = [{"Plan": {"Node Type": "Seq Scan", "Plan Rows": 5000, "Filter": "(x = 1)", "Relation Name": "t"}}]
+    with pytest.raises(GuardrailError) as info:
+        check_plan(plan, "postgresql", lambda node: 10)
+    assert info.value.code == "G3_EXPLAIN_FULL_SCAN"
+
+    no_filter = [{"Plan": {"Node Type": "Seq Scan", "Plan Rows": 5, "Relation Name": "t"}}]
+    with pytest.raises(GuardrailError) as info:
+        check_plan(no_filter, "postgresql", lambda node: 10)
+    assert info.value.code == "G3_EXPLAIN_FULL_SCAN"
+
+    big_table = [{"Plan": {"Node Type": "Seq Scan", "Plan Rows": 5, "Filter": "(x = 1)", "Relation Name": "t"}}]
+    with pytest.raises(GuardrailError) as info:
+        check_plan(big_table, "postgresql", lambda node: 2_000_000)
+    assert info.value.code == "G3_EXPLAIN_FULL_SCAN"
+
+    high = [{"Plan": {"Node Type": "Index Scan", "Plan Rows": 50_001}}]
+    with pytest.raises(GuardrailError) as info:
+        check_plan(high, "postgresql")
+    assert info.value.code == "G3_EXPLAIN_HIGH_COST"
+    assert info.value.estimated_rows == 50_001
+
+
+def test_g3_postgres_small_filtered_seq_scan_and_index_scan_pass():
+    small = [{"Plan": {"Node Type": "Seq Scan", "Plan Rows": 20, "Filter": "(x = 1)", "Relation Name": "t"}}]
+    assert check_plan(small, "postgresql", lambda node: 100) == 20
+    index = [{"Plan": {"Node Type": "Index Scan", "Plan Rows": 50_000}}]
+    assert check_plan(index, "postgresql") == 50_000
+
+
+def test_g3_rows_boundary_50000_allowed_50001_blocked():
+    assert check_plan([{"Plan": {"Node Type": "Index Scan", "Plan Rows": 50_000}}], "postgresql") == 50_000
+    with pytest.raises(GuardrailError):
+        check_plan([{"Plan": {"Node Type": "Index Scan", "Plan Rows": 50_001}}], "postgresql")
+
+
+def test_g3_mysql_full_scan_high_cost_and_temporary():
+    full = {"query_block": {"table": {"access_type": "ALL", "rows_examined_per_scan": 5000}}}
+    with pytest.raises(GuardrailError) as info:
+        check_plan(full, "mysql")
+    assert info.value.code == "G3_EXPLAIN_FULL_SCAN"
+
+    high = {"query_block": {"table": {"access_type": "ref", "rows_examined_per_scan": 60_000}}}
+    with pytest.raises(GuardrailError) as info:
+        check_plan(high, "mysql")
+    assert info.value.code == "G3_EXPLAIN_HIGH_COST"
+
+    temp_json = {"query_block": {"table": {"access_type": "ref", "rows_examined_per_scan": 20_000}, "using_temporary_table": True}}
+    with pytest.raises(GuardrailError) as info:
+        check_plan(temp_json, "mysql")
+    assert info.value.code == "G3_EXPLAIN_TEMP_TABLE"
+
+    classic = [{"type": "ref", "rows": 20_000, "Extra": "Using where; Using temporary; Using filesort"}]
+    with pytest.raises(GuardrailError) as info:
+        check_plan(classic, "mysql")
+    assert info.value.code == "G3_EXPLAIN_TEMP_TABLE"
+
+
+def test_g3_mysql_small_temporary_and_ref_pass():
+    ok = [{"type": "ref", "rows": 200, "Extra": "Using where; Using temporary"}]
+    assert check_plan(ok, "mysql") == 200
+
+
+@pytest.mark.parametrize("message", [
+    "No matching rows after partition pruning",
+    "IMPOSSIBLE WHERE noticed after reading const tables",
+    "Impossible HAVING",
+    "Select tables optimized away",
+    "No tables used",
+])
+@pytest.mark.parametrize("format", ["json", "classic"])
+def test_g3_mysql_shortcut_plan_without_estimates_returns_zero(message, format):
+    plan = {"query_block": {"message": message}} if format == "json" else [{"rows": None, "Extra": message}]
+    assert check_plan(plan, "mysql") == 0
+
+
+def test_g3_mysql_shortcut_message_does_not_override_existing_estimate():
+    plan = [{"rows": None, "Extra": "Impossible WHERE"}, {"type": "ref", "rows": 50_001}]
+    with pytest.raises(GuardrailError) as info:
+        check_plan(plan, "mysql")
+    assert info.value.code == "G3_EXPLAIN_HIGH_COST"
+
+
+@pytest.mark.parametrize("plan", [{}, [{"rows": None, "Extra": "Using where"}]])
+def test_g3_mysql_unknown_plan_without_estimates_is_blocked(plan):
+    with pytest.raises(GuardrailError) as info:
+        check_plan(plan, "mysql")
+    assert info.value.code == "G3_EXPLAIN_FAILED"
+
+
+def test_g3_empty_plan_is_blocked():
+    with pytest.raises(GuardrailError) as info:
+        check_plan([{"Plan": {"Node Type": "Result"}}], "postgresql")
+    assert info.value.code == "G3_EXPLAIN_FAILED"
+
+
+def test_g3_mysql_explain_falls_back_to_classic_format():
+    """EXPLAIN FORMAT=JSON 不被支持（1064）时回退为传统 EXPLAIN，仍能拦截 Using temporary。"""
+
+    class Cur:
+        def __init__(self):
+            self.calls: list[str] = []
+
+        def execute(self, sql):
+            self.calls.append(sql)
+            if "FORMAT=JSON" in sql:
+                raise pymysql.err.ProgrammingError(1064, "syntax")
+
+        def fetchall(self):
+            return [{"type": "ref", "rows": 30_000, "Extra": "Using temporary"}]
+
+    cur = Cur()
+    with pytest.raises(GuardrailError) as info:
+        safe_db._explain(cur, "mysql", "SELECT 1")
+    assert info.value.code == "G3_EXPLAIN_TEMP_TABLE"
+    assert len(cur.calls) == 2
+
+
+def test_g3_explain_failure_is_mapped():
+    class BrokenConn(FakeConn):
+        def cursor(self, *args, **kwargs):
+            raise ValueError("boom")
+
+    query = run_check(GOOD_SQL)
+    with pytest.raises(GuardrailError) as info:
+        safe_db._query(BrokenConn(), "postgresql", query, False, 50)
+    assert info.value.code == "G3_EXPLAIN_FAILED"
+
+
+# ---------------------------------------------------------------- G4 分表路由
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT order_no FROM wms_orders_01 WHERE status = 'NEW' LIMIT 10",
+    "SELECT order_no FROM wms_orders WHERE status = 'NEW' LIMIT 10",
+    "SELECT order_no FROM wms_orders_01 WHERE warehouse_id = other_col LIMIT 10",
+    "SELECT order_no FROM wms_orders_01 WHERE warehouse_id <> 3 LIMIT 10",
+])
+def test_g4_missing_shard_routing(sql):
+    expect_blocked(sql, "G4_SHARD_ROUTING_REQUIRED", rules=SHARD_RULES)
+
+
+def test_g4_routed_by_shard_key_or_time_column_passes():
+    run_check("SELECT order_no FROM wms_orders_01 WHERE warehouse_id = 3 LIMIT 10", rules=SHARD_RULES)
+    run_check("SELECT order_no FROM wms_orders_01 WHERE created_at >= '2026-12-01' LIMIT 10", rules=SHARD_RULES)
+    run_check("SELECT order_no FROM wms_orders WHERE warehouse_id IN (1, 2) LIMIT 10", rules=SHARD_RULES)
+
+
+def _check_shards_only(sql: str):
+    """绕过 check_query 的函数白名单，直接验证分表计数与路由逻辑。"""
+    import sqlglot
+
+    from wms_mcp.guardrails import _check_shards
+
+    _check_shards(sqlglot.parse_one(sql, read="postgres"), SHARD_RULES)
+
+
+def test_g4_more_than_two_shards_rejected():
+    with pytest.raises(GuardrailError) as info:
+        _check_shards_only(
+            "SELECT a.order_no FROM wms_orders_01 a "
+            "JOIN wms_orders_02 b ON a.order_no = b.order_no "
+            "JOIN wms_orders_03 c ON a.order_no = c.order_no "
+            "WHERE a.warehouse_id = 1 AND b.warehouse_id = 1 AND c.warehouse_id = 1 LIMIT 10"
+        )
+    assert info.value.code == "G4_TOO_MANY_SHARDS"
+
+
+def test_g4_two_shards_within_limit_passes():
+    _check_shards_only(
+        "SELECT a.order_no FROM wms_orders_01 a JOIN wms_orders_02 b ON a.order_no = b.order_no "
+        "WHERE a.warehouse_id = 1 AND b.warehouse_id = 1 LIMIT 10"
+    )
+
+
+def test_g4_each_joined_shard_needs_its_own_routing():
+    with pytest.raises(GuardrailError) as info:
+        _check_shards_only(
+            "SELECT a.order_no FROM wms_orders_01 a JOIN wms_orders_02 b ON a.order_no = b.order_no "
+            "WHERE a.warehouse_id = 1 LIMIT 10"
+        )
+    assert info.value.code == "G4_SHARD_ROUTING_REQUIRED"
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT order_no FROM wms_orders WHERE status = 'NEW' AND order_no = 'SO1' LIMIT 10",
+    "SELECT order_no FROM wms_orders WHERE status = 'NEW' OR status = 'DONE' LIMIT 10",
+])
+def test_known_gap_and_or_predicates_should_be_allowed(sql):
+    run_check(sql)
+
+
+def test_g4_invalid_rule_config_is_blocked():
+    expect_blocked(GOOD_SQL.replace("wms_orders", "wms_orders_01"), "G4_SHARD_ROUTING_REQUIRED", rules={"wms_orders": "bad"})
+
+
+# ---------------------------------------------------------------- G5 结果熔断 / 脱敏
+
+
+def _fake_query_conn(columns, rows):
+    return FakeConn(columns, rows)
+
+
+def test_g5_result_over_64kb_is_blocked(monkeypatch):
+    monkeypatch.setattr(safe_db, "_explain", lambda cur, engine, sql: 5)
+    rows = [{"order_no": "X" * 8000} for _ in range(10)]
+    query = run_check(GOOD_SQL)
+    with pytest.raises(GuardrailError) as info:
+        safe_db._query(_fake_query_conn(["order_no"], rows), "postgresql", query, False, 50)
+    assert info.value.code == "G5_RESULT_TOO_LARGE"
+
+
+def test_g5_just_under_limit_returns_rows(monkeypatch):
+    monkeypatch.setattr(safe_db, "_explain", lambda cur, engine, sql: 5)
+    rows = [{"order_no": "X" * 1000} for _ in range(10)]
+    result = safe_db._query(_fake_query_conn(["order_no"], rows), "postgresql", run_check(GOOD_SQL), False, 50)
+    assert result["returned_rows"] == 10
+    assert result["result_bytes"] <= safe_db.RESULT_LIMIT
+    assert result["columns"] == ["order_no"]
+
+
+def test_g5_row_count_over_max_rows_is_blocked(monkeypatch):
+    monkeypatch.setattr(safe_db, "_explain", lambda cur, engine, sql: 5)
+    rows = [{"order_no": f"SO{i}"} for i in range(4)]
+    with pytest.raises(GuardrailError) as info:
+        safe_db._query(_fake_query_conn(["order_no"], rows), "postgresql", run_check(GOOD_SQL), False, 3)
+    assert info.value.code == "G2_LIMIT_EXCEEDED"
+
+
+def test_g5_dry_run_only_explains(monkeypatch):
+    monkeypatch.setattr(safe_db, "_explain", lambda cur, engine, sql: 12)
+
+    class NoExec(FakeConn):
+        def cursor(self, *args, **kwargs):
+            if args or kwargs:
+                raise AssertionError("dry_run 不允许创建执行查询的游标")
+            return super().cursor()
+
+    result = safe_db._query(NoExec(), "postgresql", run_check(GOOD_SQL), True, 50)
+    assert result["dry_run"] is True and result["rows"] == [] and result["estimated_rows"] == 12
+
+
+def test_g5_sensitive_columns_are_masked(monkeypatch):
+    monkeypatch.setattr(safe_db, "_explain", lambda cur, engine, sql: 2)
+    sql = "SELECT order_no, phone, recipient_name, buyer_note FROM wms_orders WHERE order_no = 'SO1' LIMIT 5"
+    query = run_check(sql, sensitive=["buyer_note"])
+    rows = [{"order_no": "SO1", "phone": "13800000000", "recipient_name": "张三", "buyer_note": "私密"}]
+    result = safe_db._query(
+        _fake_query_conn(["order_no", "phone", "recipient_name", "buyer_note"], rows), "postgresql", query, False, 50,
+    )
+    row = result["rows"][0]
+    assert row["order_no"] == "SO1"
+    assert row["phone"] == row["recipient_name"] == row["buyer_note"] == "***"
+    assert result["masked_columns"] == ["buyer_note", "phone", "recipient_name"]
+    assert "13800000000" not in str(result)
+
+
+def test_g5_alias_and_expression_of_sensitive_columns_are_masked():
+    q = run_check("SELECT phone AS p, UPPER(address) AS a, order_no FROM wms_orders WHERE order_no = 'SO1' LIMIT 5")
+    assert q.sensitive_positions == frozenset({0, 1})
+    q = run_check("SELECT order_no AS phone FROM wms_orders WHERE order_no = 'SO1' LIMIT 5")
+    assert q.sensitive_positions == frozenset({0})
+
+
+@pytest.mark.parametrize("scheme", ["postgresql", "mysql", "MySQL+PyMySQL"])
+def test_g5_connection_string_in_values_and_columns_is_hidden(monkeypatch, scheme):
+    monkeypatch.setattr(safe_db, "_explain", lambda cur, engine, sql: 1)
+    dsn = f"{scheme}://u:pw@db.example.test/db"
+    rows = [{"order_no": dsn, dsn: "SO1"}]
+    result = safe_db._query(_fake_query_conn(["order_no", dsn], rows), "postgresql", run_check(GOOD_SQL), False, 50)
+    assert result["columns"] == ["order_no", "[连接串已隐藏]"]
+    assert result["rows"] == [{"order_no": "[连接串已隐藏]", "[连接串已隐藏]": "SO1"}]
+
+
+def test_g5_mysql_tuple_rows_are_supported(monkeypatch):
+    monkeypatch.setattr(safe_db, "_explain", lambda cur, engine, sql: 1)
+    query = run_check(
+        "SELECT order_no, phone FROM wms_orders WHERE order_no = 'SO1' LIMIT 5", engine="mysql",
+    )
+    result = safe_db._query(_fake_query_conn(["order_no", "phone"], [("SO1", "139")]), "mysql", query, False, 50)
+    assert result["rows"] == [{"order_no": "SO1", "phone": "***"}]
+
+
+async def test_g5_timeout_maps_to_blocked(monkeypatch):
+    harness = Harness(monkeypatch, make_datasource(), OK_RESULT)
+    harness.run_error = psycopg.errors.QueryCanceled("canceled")
+    result = await safe_db.safe_readonly_query(1, 7, GOOD_SQL)
+    assert result["ok"] is False and result["guardrail_code"] == "G5_QUERY_TIMEOUT"
+    assert harness.last_audit_params[safe_db_audit_index("decision")] == "blocked"
+
+
+async def test_g5_mysql_timeout_and_connection_error(monkeypatch):
+    harness = Harness(monkeypatch, make_datasource(engine="mysql", dsn_ref="mysql://u:p@127.0.0.1:3306/db"), OK_RESULT)
+    harness.run_error = pymysql.err.OperationalError(3024, "timeout")
+    assert (await safe_db.safe_readonly_query(1, 7, GOOD_SQL))["guardrail_code"] == "G5_QUERY_TIMEOUT"
+    harness.run_error = pymysql.err.OperationalError(2003, "refused")
+    assert (await safe_db.safe_readonly_query(1, 7, GOOD_SQL))["guardrail_code"] == "G1_CONNECTION_FAILED"
+
+
+async def test_g5_unknown_exception_is_hidden(monkeypatch):
+    harness = Harness(monkeypatch, make_datasource(), OK_RESULT)
+    harness.run_error = RuntimeError("password=secret leaked")
+    result = await safe_db.safe_readonly_query(1, 7, GOOD_SQL)
+    assert result["guardrail_code"] == "G5_QUERY_FAILED"
+    assert "secret" not in str(result)
+
+
+# ---------------------------------------------------------------- G1 连接池 / 数据源
+
+
+class PoolConn(FakeConn):
+    def __init__(self, ping_error=None):
+        super().__init__()
+        self.ping_error = ping_error
+        self.ping_calls = []
+
+    def ping(self, *, reconnect):
+        self.ping_calls.append(reconnect)
+        if self.ping_error:
+            raise self.ping_error
+
+
+@pytest.fixture
+def fake_pool_connect(monkeypatch):
+    monkeypatch.setattr(safe_db.DatasourcePool, "_connect", lambda self: PoolConn())
+
+
+@pytest.mark.parametrize("scheme", ["mysql", "mysql+pymysql"])
+def test_g1_mysql_dsn_schemes_are_allowed(scheme, monkeypatch):
+    dsn = f"{scheme}://u:p@db.example.test/demo/"
+    monkeypatch.setenv("WMS_TEST_MYSQL_DSN", dsn)
+    assert resolve_dsn(dsn, "mysql") == dsn
+    assert resolve_dsn("env:WMS_TEST_MYSQL_DSN", "mysql") == dsn
+
+
+def test_g1_mysql_connect_strips_trailing_slash_and_decodes_database(monkeypatch):
+    conn = PoolConn()
+
+    def connect(**kwargs):
+        assert kwargs["database"] == "demo wms"
+        assert kwargs["read_timeout"] == 4
+        return conn
+
+    monkeypatch.setattr(pymysql, "connect", connect)
+    pool = safe_db.DatasourcePool("mysql", "mysql+pymysql://u:p@db.example.test/demo%20wms/", 1, 3000)
+    assert pool._connect() is conn
+
+
+@pytest.mark.parametrize("engine", ["mysql", "postgresql"])
+@pytest.mark.parametrize("healthy", [True, False])
+def test_g1_idle_connection_health_checked_before_reuse(monkeypatch, engine, healthy):
+    idle = PoolConn(pymysql.err.OperationalError(2006, "disconnected") if not healthy and engine == "mysql" else None)
+    idle.closed = not healthy and engine == "postgresql"
+    replacement = PoolConn()
+    connections = []
+
+    def connect(self):
+        assert idle.closed
+        connections.append(replacement)
+        return replacement
+
+    monkeypatch.setattr(safe_db.DatasourcePool, "_connect", connect)
+    pool = safe_db.DatasourcePool(engine, "unused", 1, 3000, idle=[idle])
+    with pool.connection() as conn:
+        assert idle.ping_calls == ([False] if engine == "mysql" else [])
+        assert conn is (idle if healthy else replacement)
+        assert not conn.closed
+    assert connections == ([] if healthy else [replacement])
+    assert pool.idle == [conn]
+
+
+@pytest.mark.parametrize("error_type", [pymysql.err.OperationalError, pymysql.err.ProgrammingError])
+@pytest.mark.parametrize("code", [1193, 1064, 1045])
+def test_g1_mysql_session_timeout_uses_driver_fallback_only_for_unsupported_setting(error_type, code):
+    class SessionCursor(FakeCursor):
+        def __init__(self):
+            super().__init__([], [])
+            self.statements = []
+
+        def execute(self, sql, params=None):
+            self.statements.append(sql)
+            if sql.startswith("SET SESSION MAX_EXECUTION_TIME"):
+                raise error_type(code, "test session error")
+
+    conn = FakeConn()
+    cursor = SessionCursor()
+    conn.cursor = lambda: cursor
+    expected = ["SET SESSION TRANSACTION READ ONLY", "SET SESSION MAX_EXECUTION_TIME = 3000"]
+    if code == 1045:
+        with pytest.raises(error_type) as info:
+            safe_db._configure_session(conn, "mysql", 3000)
+        assert info.value.args[0] == code
+    else:
+        safe_db._configure_session(conn, "mysql", 3000)
+        expected.append("START TRANSACTION READ ONLY")
+    assert cursor.statements == expected
+
+
+@pytest.mark.parametrize(("grants", "readonly"), [
+    (["GRANT USAGE, SHOW DATABASES ON *.* TO 'reader'@'%'"], True),
+    (["GRANT select (id, order_no), show view ON demo.orders TO 'reader'@'%'"], True),
+    (["GRANT SELECT (`x ON y`, `has)paren`, `has``tick`) ON demo.orders TO 'reader'@'%'"], True),
+    (["GRANT SELECT (id), INSERT (order_no) ON demo.orders TO 'reader'@'%'"], False),
+    (["GRANT SELECT ON demo.* TO 'reader'@'%'", "GRANT UPDATE ON demo.* TO 'reader'@'%'"], False),
+    (["GRANT ALL PRIVILEGES ON demo.* TO 'reader'@'%'"], False),
+    (["GRANT SELECT (id, order_no) ON demo.orders TO 'reader'@'%' with grant option"], False),
+    ([], False),
+])
+def test_g1_mysql_grants_readonly_verification(grants, readonly):
+    cursor = FakeCursor([], [{"table_count": 2}, *({"grant": grant} for grant in grants)])
+    conn = FakeConn()
+    conn.cursor = lambda: cursor
+    result = safe_db._probe(conn, "mysql")
+    assert cursor.last_sql == "SHOW GRANTS FOR CURRENT_USER"
+    assert result["readonly_verified"] is readonly
+    assert result["table_count"] == 2
+    assert bool(result["warnings"]) is not readonly
+
+
+async def test_g1_pool_saturation_is_rejected(monkeypatch, fake_pool_connect):
+    monkeypatch.setattr(safe_db, "POOL_WAIT", 0.2)
+    source = make_datasource(max_connections=1)
+    release = threading.Event()
+    entered = threading.Event()
+
+    def slow(conn):
+        entered.set()
+        release.wait(5)
+        return "done"
+
+    first = asyncio.create_task(safe_db._run(source, slow))
+    while not entered.is_set():
+        await asyncio.sleep(0.01)
+    with pytest.raises(GuardrailError) as info:
+        await safe_db._run(source, lambda conn: "second")
+    assert info.value.code == "G1_POOL_SATURATED"
+    release.set()
+    assert await first == "done"
+    # 连接归还后可再次获取
+    assert await safe_db._run(source, lambda conn: "third") == "third"
+
+
+async def test_g1_pool_size_is_capped_at_five(monkeypatch, fake_pool_connect):
+    await safe_db._run(make_datasource(max_connections=99), lambda conn: None)
+    assert [pool.max_connections for pool in safe_db._pools.values()] == [5]
+
+
+async def test_g1_connection_discarded_after_error(fake_pool_connect):
+    source = make_datasource()
+
+    def boom(conn):
+        raise RuntimeError("x")
+
+    with pytest.raises(RuntimeError):
+        await safe_db._run(source, boom)
+    assert all(not pool.idle for pool in safe_db._pools.values())
+
+
+async def test_g1_inactive_datasource_blocked(monkeypatch):
+    harness = Harness(monkeypatch, make_datasource(is_active=False), OK_RESULT)
+    result = await safe_db.safe_readonly_query(1, 7, GOOD_SQL)
+    assert result["guardrail_code"] == "G1_DATASOURCE_UNAVAILABLE"
+    assert harness.run_calls == 0
+
+
+@pytest.mark.parametrize("dsn_ref", [
+    "env:WMS_TEST_UNSET_DSN_VAR",
+    "not-a-dsn",
+    "mysql://u:p@h/db",  # 引擎与 DSN 协议不一致
+])
+async def test_g1_invalid_dsn_blocked(monkeypatch, dsn_ref):
+    monkeypatch.delenv("WMS_TEST_UNSET_DSN_VAR", raising=False)
+    with pytest.raises(GuardrailError) as info:
+        await safe_db._run(make_datasource(dsn_ref=dsn_ref), lambda conn: None)
+    assert info.value.code == "G1_INVALID_DSN"
+
+
+async def test_g1_missing_datasource_blocked(monkeypatch):
+    Harness(monkeypatch, {}, OK_RESULT)
+    result = await safe_db.safe_readonly_query(1, 999, GOOD_SQL)
+    assert result["guardrail_code"] == "G1_DATASOURCE_UNAVAILABLE"
+
+
+# ---------------------------------------------------------------- G6 单轮频控
+
+
+async def test_g6_seventh_query_in_one_turn_is_blocked(monkeypatch):
+    harness = Harness(monkeypatch, make_datasource(), OK_RESULT)
+    for index in range(6):
+        sql = f"SELECT order_no FROM wms_orders WHERE order_no = 'SO{index}' LIMIT 10"
+        assert (await safe_db.safe_readonly_query(1, 7, sql, thread_id="turn-A"))["ok"] is True
+    blocked = await safe_db.safe_readonly_query(
+        1, 7, "SELECT order_no FROM wms_orders WHERE order_no = 'SO9' LIMIT 10", thread_id="turn-A",
+    )
+    assert blocked["ok"] is False and blocked["guardrail_code"] == "G6_TURN_BUDGET_EXCEEDED"
+    assert harness.run_calls == 6
+    # 其它会话 / 无 thread_id 不受影响
+    other = await safe_db.safe_readonly_query(1, 7, GOOD_SQL, thread_id="turn-B")
+    assert other["ok"] is True
+    anonymous = await safe_db.safe_readonly_query(
+        1, 7, "SELECT order_no FROM wms_orders WHERE order_no = 'SO8' LIMIT 10",
+    )
+    assert anonymous["ok"] is True
+
+
+def test_g6_budget_is_isolated_per_workspace():
+    for _ in range(6):
+        safe_db._charge_turn(1, "shared-thread")
+    with pytest.raises(GuardrailError):
+        safe_db._charge_turn(1, "shared-thread")
+    safe_db._charge_turn(2, "shared-thread")
+
+
+async def test_g6_statically_rejected_sql_does_not_consume_budget(monkeypatch):
+    Harness(monkeypatch, make_datasource(), OK_RESULT)
+    for _ in range(10):
+        await safe_db.safe_readonly_query(1, 7, "SELECT * FROM wms_orders", thread_id="turn-C")
+    assert (await safe_db.safe_readonly_query(1, 7, GOOD_SQL, thread_id="turn-C"))["ok"] is True
+
+
+# ---------------------------------------------------------------- G7 缓存
+
+
+async def test_g7_cache_hit_within_ttl(monkeypatch):
+    harness = Harness(monkeypatch, make_datasource(), OK_RESULT)
+    first = await safe_db.safe_readonly_query(1, 7, GOOD_SQL)
+    second = await safe_db.safe_readonly_query(1, 7, GOOD_SQL)
+    assert first["cached"] is False and second["cached"] is True
+    assert harness.run_calls == 1
+    assert second["rows"] == first["rows"]
+    assert second["audit_log_id"] != first["audit_log_id"]  # 命中缓存同样写审计
+    assert harness.last_audit_params[-1] is True  # cached 字段
+
+
+async def test_g7_cache_expires_after_ttl(monkeypatch):
+    harness = Harness(monkeypatch, make_datasource(), OK_RESULT)
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(safe_db, "monotonic", lambda: clock["now"])
+    await safe_db.safe_readonly_query(1, 7, GOOD_SQL)
+    clock["now"] += safe_db.CACHE_TTL - 1
+    assert (await safe_db.safe_readonly_query(1, 7, GOOD_SQL))["cached"] is True
+    clock["now"] += 2
+    assert (await safe_db.safe_readonly_query(1, 7, GOOD_SQL))["cached"] is False
+    assert harness.run_calls == 2
+
+
+async def test_g7_cache_invalidated_by_datasource_update_and_dry_run_not_cached(monkeypatch):
+    harness = Harness(monkeypatch, make_datasource(), OK_RESULT)
+    await safe_db.safe_readonly_query(1, 7, GOOD_SQL)
+    harness.datasource = make_datasource(updated_at=datetime(2026, 12, 8))
+    assert (await safe_db.safe_readonly_query(1, 7, GOOD_SQL))["cached"] is False
+    await safe_db.safe_readonly_query(1, 7, GOOD_SQL, dry_run=True)
+    await safe_db.safe_readonly_query(1, 7, GOOD_SQL, dry_run=True)
+    assert harness.run_calls == 4
+
+
+async def test_g7_blocked_results_are_not_cached(monkeypatch):
+    harness = Harness(monkeypatch, make_datasource(), OK_RESULT)
+    harness.run_error = RuntimeError("x")
+    await safe_db.safe_readonly_query(1, 7, GOOD_SQL)
+    harness.run_error = None
+    assert (await safe_db.safe_readonly_query(1, 7, GOOD_SQL))["ok"] is True
+    assert harness.run_calls == 2
+
+
+# ---------------------------------------------------------------- G8 审计
+
+
+AUDIT_FIELDS = [
+    "workspace_id", "workspace_id2", "datasource_id", "datasource_name", "engine", "actor_user_id",
+    "actor_username", "thread_id", "source", "raw_sql", "normalized_sql", "decision", "guardrail_code",
+    "reason", "estimated_rows", "returned_rows", "result_bytes", "duration_ms", "cached",
+]
+
+
+def safe_db_audit_index(name: str) -> int:
+    return AUDIT_FIELDS.index(name)
+
+
+def audit_field(harness: Harness, name: str):
+    return harness.last_audit_params[safe_db_audit_index(name)]
+
+
+async def test_g8_allowed_query_is_audited_with_redacted_sql(monkeypatch):
+    harness = Harness(monkeypatch, make_datasource(), OK_RESULT)
+    result = await safe_db.safe_readonly_query(
+        1, 7, GOOD_SQL, thread_id="t-1", actor_user_id=42, actor_username="alice",
+    )
+    assert result["audit_log_id"] == 1
+    assert audit_field(harness, "decision") == "allowed"
+    assert audit_field(harness, "source") == "mcp"
+    assert audit_field(harness, "actor_user_id") == 42
+    assert audit_field(harness, "actor_username") == "alice"
+    assert audit_field(harness, "thread_id") == "t-1"
+    assert audit_field(harness, "datasource_name") == "演示库"
+    assert audit_field(harness, "returned_rows") == 1
+    expected_sql = "SELECT order_no FROM wms_orders WHERE order_no = ? LIMIT ?"
+    assert audit_field(harness, "raw_sql") == expected_sql
+    assert audit_field(harness, "normalized_sql") == expected_sql
+
+
+async def test_g8_blocked_query_is_audited_with_code(monkeypatch):
+    harness = Harness(monkeypatch, make_datasource(), OK_RESULT)
+    result = await safe_db.safe_readonly_query(1, 7, "DELETE FROM wms_orders WHERE order_no = 'SECRET1'")
+    assert result["ok"] is False and result["decision"] == "blocked"
+    assert audit_field(harness, "guardrail_code") == "G2_NON_SELECT"
+    assert audit_field(harness, "decision") == "blocked"
+    assert audit_field(harness, "raw_sql") == "DELETE FROM wms_orders WHERE order_no = ?"
+    assert "SECRET1" not in str(harness.audits)
+    assert harness.run_calls == 0
+
+
+async def test_g8_audit_failure_fails_closed(monkeypatch):
+    harness = Harness(monkeypatch, make_datasource(), OK_RESULT, audit_fails=True)
+    result = await safe_db.safe_readonly_query(1, 7, GOOD_SQL)
+    assert result["ok"] is False and result["guardrail_code"] == "G8_AUDIT_UNAVAILABLE"
+    assert result["rows"] == [] and result["audit_log_id"] is None
+    assert harness.run_calls == 1
+
+
+async def test_g8_sql_with_password_literal_is_not_persisted(monkeypatch):
+    harness = Harness(monkeypatch, make_datasource(), OK_RESULT)
+    sql = "SELECT order_no FROM wms_orders WHERE token = 'tok-abc-123' LIMIT 3"
+    await safe_db.safe_readonly_query(1, 7, sql)
+    assert "tok-abc-123" not in str(harness.audits)
+
+
+@pytest.mark.parametrize(("engine", "sql", "expected"), [
+    (
+        "postgresql",
+        'SELECT o."order_no" AS "Order2" FROM "orders_2026" AS o WHERE o.id = 42 LIMIT 10',
+        'SELECT o."order_no" AS "Order2" FROM "orders_2026" AS o WHERE o.id = ? LIMIT ?',
+    ),
+    ("postgresql", "DROP TABLE orders", "DROP TABLE orders"),
+    ("mysql", "DELETE FROM `orders_2026` WHERE id = 1", "DELETE FROM `orders_2026` WHERE id = ?"),
+    ("postgresql", "UPDATE orders SET status = 'NEW' WHERE id = 1", "UPDATE orders SET status = ? WHERE id = ?"),
+    ("mysql", "SELECT X'AB', B'101', N'demo'", "SELECT ?, ?, ?"),
+    ("postgresql", "SELECT E'demo', U&'demo', $$demo$$", "SELECT ?, ?, ?"),
+    ("postgresql", "SELECT 'demo'; DELETE FROM orders WHERE id = 1", "SELECT ?; DELETE FROM orders WHERE id = ?"),
+])
+def test_redact_sql_preserves_identifiers_and_statements(engine, sql, expected):
+    assert redact_sql(sql, engine) == expected
+
+
+def test_redact_sql_fallback_masks_incomplete_sql():
+    sql = "DELETE FROM orders_2026 WHERE id = 1.25e+3 AND status = 'private"
+    assert redact_sql(sql, "postgresql") == "DELETE FROM orders_2026 WHERE id = ? AND status = ?"
+
+
+@pytest.mark.parametrize(("engine", "sql", "expected"), [
+    ("postgresql", "ALTER USER analyst PASSWORD 'demo'", "ALTER USER analyst PASSWORD ?"),
+    ("postgresql", "EXPLAIN SELECT order_no FROM orders WHERE id = 1", "EXPLAIN SELECT order_no FROM orders WHERE id = ?"),
+    ("mysql", 'CALL lookup_order("demo", 42)', "CALL lookup_order(?, ?)"),
+])
+def test_redact_sql_fallback_masks_unparsed_command_arguments(engine, sql, expected):
+    assert redact_sql(sql, engine) == expected
+
+
+def test_redact_sql_fallback_masks_before_truncating():
+    prefix = 'UPDATE "orders_2026" SET note = $body$' + "x" * 17000 + "$body$ WHERE id = 123"
+    suffix = " AND status = 'it''s private'" + " " * 300
+    expected = 'UPDATE "orders_2026" SET note = ? WHERE id = ? AND status = ?' + " " * 300
+    assert redact_sql(prefix + suffix, "postgresql") == expected[:300]
+
+
+# ---------------------------------------------------------------- source / columns / duration_ms
+
+
+async def test_admin_dry_run_source_with_real_execution(monkeypatch):
+    harness = Harness(monkeypatch, make_datasource(), OK_RESULT)
+    result = await safe_db.safe_readonly_query(1, 7, GOOD_SQL, dry_run=False, source="admin_dry_run")
+    assert result["ok"] is True
+    assert result["rows"] == [{"order_no": "SO1"}]
+    assert result["columns"] == ["order_no"]
+    assert audit_field(harness, "source") == "admin_dry_run"
+
+
+async def test_source_defaults_and_whitelist(monkeypatch):
+    harness = Harness(monkeypatch, make_datasource(), OK_RESULT)
+    await safe_db.safe_readonly_query(1, 7, GOOD_SQL)
+    assert audit_field(harness, "source") == "mcp"
+    await safe_db.safe_readonly_query(1, 7, GOOD_SQL + " ", source="evil'; DROP TABLE x;--")
+    assert audit_field(harness, "source") == "mcp"
+    await safe_db.safe_readonly_query(1, 7, GOOD_SQL, dry_run=True)
+    assert audit_field(harness, "source") == "admin_dry_run"
+
+
+async def test_result_contains_columns_and_duration(monkeypatch):
+    Harness(monkeypatch, make_datasource(), OK_RESULT)
+    ok = await safe_db.safe_readonly_query(1, 7, GOOD_SQL)
+    assert ok["columns"] == ["order_no"]
+    assert isinstance(ok["duration_ms"], int) and ok["duration_ms"] >= 0
+    blocked = await safe_db.safe_readonly_query(1, 7, "SELECT * FROM wms_orders")
+    assert blocked["columns"] == [] and isinstance(blocked["duration_ms"], int)
+
+
+def test_query_extracts_columns_from_cursor_description(monkeypatch):
+    monkeypatch.setattr(safe_db, "_explain", lambda cur, engine, sql: 1)
+    query = run_check("SELECT order_no, status FROM wms_orders WHERE order_no = 'SO1' LIMIT 5")
+    result = safe_db._query(FakeConn(["order_no", "status"], [{"order_no": "SO1", "status": "NEW"}]), "postgresql", query, False, 50)
+    assert result["columns"] == ["order_no", "status"]
+
+
+def test_mcp_tool_exposes_source_parameter():
+    import inspect
+
+    from wms_mcp.server import create_mcp_server
+
+    tool = create_mcp_server(host="127.0.0.1", port=0)._tool_manager.get_tool("safe_readonly_query")
+    assert "source" in tool.parameters["properties"]
+    assert "source" in inspect.signature(safe_db.safe_readonly_query).parameters
