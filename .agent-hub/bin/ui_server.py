@@ -132,11 +132,13 @@ def _read_antigravity_threshold_5h() -> int:
     return _safe_nonneg_int(raw)
 
 
-def _summarize_usage_safe() -> dict[str, Any]:
+def _summarize_usage_safe(refresh: bool = False) -> dict[str, Any]:
     raw_summary: Any = None
     try:
         import usage_stats  # type: ignore
 
+        if refresh:
+            usage_stats.clear_cache()
         summarize_fn = getattr(usage_stats, "summarize_usage", None)
         if callable(summarize_fn):
             raw_summary = summarize_fn()
@@ -176,8 +178,12 @@ def _summarize_usage_safe() -> dict[str, Any]:
                 "dispatch_5h": _safe_nonneg_int(stats.get("dispatch_5h")),
                 "dispatch_24h": _safe_nonneg_int(stats.get("dispatch_24h")),
                 "duration_seconds_24h": _safe_nonneg_float(stats.get("duration_seconds_24h")),
+                "tokens_5h": _safe_nonneg_int(stats.get("tokens_5h")),
+                "tokens_24h": _safe_nonneg_int(stats.get("tokens_24h")),
+                "tokens_estimated": stats.get("tokens_estimated") is True,
             }
 
+    raw_quotas = raw_summary.get("quotas")
     return {
         "antigravity": {
             "tokens_5h": _safe_nonneg_int(raw_ag.get("tokens_5h")),
@@ -187,12 +193,13 @@ def _summarize_usage_safe() -> dict[str, Any]:
             "models": models_out,
         },
         "external": external_out,
+        "quotas": raw_quotas if isinstance(raw_quotas, dict) else {},
         "transcripts_scanned": _safe_nonneg_int(raw_summary.get("transcripts_scanned")),
     }
 
 
-def _build_usage_state() -> dict[str, Any]:
-    summary = _summarize_usage_safe()
+def _build_usage_state(refresh: bool = False) -> dict[str, Any]:
+    summary = _summarize_usage_safe(refresh=refresh)
     ag = summary["antigravity"]
     threshold_5h = _read_antigravity_threshold_5h()
     over_threshold = bool(threshold_5h > 0 and ag["tokens_5h"] > threshold_5h)
@@ -209,6 +216,7 @@ def _build_usage_state() -> dict[str, Any]:
                 "models": ag["models"],
             },
             "external": summary["external"],
+            "quotas": summary["quotas"],
             "transcripts_scanned": summary["transcripts_scanned"],
         },
     }
@@ -812,7 +820,8 @@ class HubUIHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/usage":
-                self._send_json(200, _build_usage_state())
+                refresh = qs.get("refresh", [""])[0].lower() in ("1", "true")
+                self._send_json(200, _build_usage_state(refresh=refresh))
                 return
 
             if path.startswith("/api/runs/"):

@@ -448,12 +448,14 @@ class TestAgentWeightsAndUsage(HubSchedulerTestBase):
         with mock.patch.object(hub, "load_active_runs", return_value={"runs": [active]}):
             self.assertEqual(usage_stats._summarize_external_runs(now)["codex"], {
                 "dispatch_5h": 1, "dispatch_24h": 2, "duration_seconds_24h": 3625.0,
+                "tokens_5h": 0, "tokens_24h": 0, "tokens_estimated": False,
             })
 
         self.active_runs_path.write_text('{"runs": []}', encoding="utf-8")
         recovered = usage_stats._summarize_external_runs(now)
         self.assertEqual(recovered["codex"], {
             "dispatch_5h": 1, "dispatch_24h": 2, "duration_seconds_24h": 3612.0,
+            "tokens_5h": 0, "tokens_24h": 0, "tokens_estimated": False,
         })
         self.assertEqual(recovered["cursor"]["duration_seconds_24h"], 0.0)
 
@@ -773,6 +775,30 @@ class TestActiveRunsThreadSafety(HubSchedulerTestBase):
 
         limited = hub.load_active_runs(limit=20)
         self.assertEqual(len(limited["runs"]), 20)
+
+    def test_save_json_atomic_retries_on_windows_permission_error(self) -> None:
+        target = self.tmp_dir / "atomic_retry.json"
+        real_replace = os.replace
+        calls = 0
+
+        def flaky_replace(src: Path | str, dst: Path | str) -> None:
+            nonlocal calls
+            calls += 1
+            if calls <= 2:
+                err = PermissionError(13, "Access is denied")
+                err.winerror = 5
+                raise err
+            real_replace(src, dst)
+
+        with (
+            mock.patch.object(hub.os, "replace", side_effect=flaky_replace),
+            mock.patch.object(hub.time, "sleep") as mock_sleep,
+        ):
+            hub._save_json_atomic(target, {"ok": True, "attempt": 3})
+
+        self.assertEqual(calls, 3)
+        self.assertEqual(mock_sleep.call_args_list, [mock.call(0.02), mock.call(0.04)])
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"ok": True, "attempt": 3})
 
 
 class TestQuotaCooldownAndComplexityRouting(HubSchedulerTestBase):

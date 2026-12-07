@@ -96,14 +96,16 @@ def _save_json_atomic(path: Path, data: dict[str, Any]) -> None:
         try:
             tmp_path.write_text(payload, encoding="utf-8")
             last_err: Exception | None = None
-            for attempt in range(5):
+            for attempt in range(12):
                 try:
                     os.replace(tmp_path, path)
                     last_err = None
                     break
-                except PermissionError as exc:
+                except OSError as exc:
+                    if not isinstance(exc, PermissionError) and getattr(exc, "winerror", None) not in (5, 32):
+                        raise
                     last_err = exc
-                    time.sleep(0.01 * (attempt + 1))
+                    time.sleep(min(0.25, 0.02 * (attempt + 1)))
             if last_err is not None:
                 raise last_err
         finally:
@@ -2219,11 +2221,12 @@ def execute_dispatch(
                 now = time.monotonic()
                 if now >= next_heartbeat or has_output.is_set():
                     has_output.clear()
-                    _upsert_active_run({
-                        "run_id": run_id,
-                        "heartbeat_ts": time.time(),
-                        "last_output_ts": last_output_ts,
-                    }, plan_id=plan_id)
+                    with contextlib.suppress(OSError):
+                        _upsert_active_run({
+                            "run_id": run_id,
+                            "heartbeat_ts": time.time(),
+                            "last_output_ts": last_output_ts,
+                        }, plan_id=plan_id)
                     next_heartbeat = now + 10
                 elapsed = now - execution_start
                 idle = now - last_output

@@ -22,7 +22,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, Iterator
 
 BIN_DIR = Path(__file__).resolve().parent
 if str(BIN_DIR) not in sys.path:
@@ -131,6 +131,162 @@ def _parse_nonneg_int(value: Any) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
         return value
     return None
+
+
+def _read_antigravity_quota_snapshot(
+    accounts_path: Path | str | None = None,
+) -> dict[str, Any]:
+    unavailable = {
+        "available": False, "source": "context_meter",
+        "plan_tier": "", "updated_at": None, "pools": [],
+    }
+    if accounts_path is None:
+        override = os.environ.get("AGY_ACCOUNTS_FILE", "").strip()
+        accounts_path = (
+            Path(override) if override else
+            Path(os.environ.get("LOCALAPPDATA", "")) / "AntigravityContextMeter" / "accounts_v1.json"
+        )
+    try:
+        store = json.loads(Path(accounts_path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return unavailable
+    if not isinstance(store, dict):
+        return unavailable
+
+    active_key = store.get("activeAccountEmail")
+    accounts = store.get("accounts")
+    if not isinstance(active_key, str) or not active_key or not isinstance(accounts, dict):
+        return unavailable
+    account = accounts.get(active_key)
+    snapshot = account.get("quotaSnapshot") if isinstance(account, dict) else None
+    raw_pools = snapshot.get("pools") if isinstance(snapshot, dict) else None
+    if not isinstance(raw_pools, list):
+        return unavailable
+
+    labels = {"shared_gemini_main": "Gemini", "shared_3p_pool": "Claude / GPT"}
+    pools = []
+    for pool in raw_pools:
+        pool_key = pool.get("poolKey") if isinstance(pool, dict) else None
+        if not isinstance(pool_key, str) or pool_key not in labels or pool.get("noPermission"):
+            continue
+        buckets = pool.get("buckets")
+        if not isinstance(buckets, list):
+            continue
+        entry = {
+            "pool_key": pool_key, "label": labels[pool_key],
+            "remaining_5h": None, "remaining_7d": None,
+            "resets_at_5h": None, "resets_at_7d": None,
+        }
+        for bucket in buckets:
+            window = bucket.get("windowShort") if isinstance(bucket, dict) else None
+            if window not in ("5h", "7d"):
+                continue
+            fraction = bucket.get("remainingFraction")
+            if type(fraction) not in (int, float) or not 0 <= fraction <= 1:
+                continue
+            reset_ms = _parse_nonneg_int(bucket.get("resetAtMs"))
+            entry[f"remaining_{window}"] = round(fraction * 100, 1)
+            entry[f"resets_at_{window}"] = reset_ms // 1000 if reset_ms is not None else None
+        if entry["remaining_5h"] is not None or entry["remaining_7d"] is not None:
+            pools.append(entry)
+    if not pools:
+        return unavailable
+
+    plan_status = snapshot.get("planStatus")
+    snapshot_tier = plan_status.get("tierName") if isinstance(plan_status, dict) else None
+    plan_tier = account.get("tierName") or account.get("tierId") or snapshot_tier
+    updated_ms = _parse_nonneg_int(snapshot.get("fetchedAtMs"))
+    return {
+        "available": True, "source": "context_meter",
+        "plan_tier": plan_tier if isinstance(plan_tier, str) else "",
+        "updated_at": updated_ms // 1000 if updated_ms is not None else None,
+        "pools": pools,
+    }
+
+
+def _reverse_jsonl_lines(file: BinaryIO) -> Iterator[bytes]:
+    """从文件末尾分块读取，避免每次刷新都载入完整会话。"""
+    position = file.seek(0, os.SEEK_END)
+    first_line = b""
+    while position:
+        size = min(position, 64 * 1024)
+        position -= size
+        file.seek(position)
+        first_line, *lines = (file.read(size) + first_line).split(b"\n")
+        yield from reversed(lines)
+    if first_line:
+        yield first_line
+
+
+def _read_codex_quota_snapshot(
+    sessions_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    unavailable = {
+        "available": False, "source": "codex_sessions", "plan_tier": "", "updated_at": None,
+        "remaining_5h": None, "remaining_7d": None,
+        "resets_at_5h": None, "resets_at_7d": None,
+    }
+    if sessions_dir is None:
+        override = os.environ.get("CODEX_SESSIONS_DIR", "").strip()
+        sessions_dir = Path(override) if override else Path.home() / ".codex" / "sessions"
+
+    rollouts = []
+    try:
+        for path in Path(sessions_dir).rglob("rollout-*.jsonl"):
+            try:
+                if path.is_file():
+                    rollouts.append((path.stat().st_mtime_ns, path))
+            except OSError:
+                continue
+    except OSError:
+        pass
+    rollouts.sort(reverse=True)
+
+    latest = unavailable
+    latest_ts = None
+    for _, path in rollouts[:5]:
+        try:
+            with path.open("rb") as file:
+                for line in _reverse_jsonl_lines(file):
+                    try:
+                        event = json.loads(line)
+                    except (ValueError, RecursionError):
+                        continue
+                    payload = event.get("payload") if isinstance(event, dict) else None
+                    if not isinstance(payload, dict) or payload.get("type") != "token_count":
+                        continue
+                    limits = payload.get("rate_limits")
+                    event_ts = _parse_iso_utc_ts(event.get("timestamp"))
+                    if not isinstance(limits, dict) or event_ts is None:
+                        continue
+                    if latest_ts is not None and event_ts <= latest_ts:
+                        break
+
+                    quota = unavailable.copy()
+                    for window, key in (("5h", "primary"), ("7d", "secondary")):
+                        limit = limits.get(key)
+                        if not isinstance(limit, dict):
+                            continue
+                        used = limit.get("used_percent")
+                        if type(used) not in (int, float) or used < 0:
+                            continue
+                        if isinstance(used, float) and not math.isfinite(used):
+                            continue
+                        quota[f"remaining_{window}"] = round(100.0 - min(used, 100.0), 1)
+                        quota[f"resets_at_{window}"] = _parse_nonneg_int(limit.get("resets_at"))
+                    if quota["remaining_5h"] is None and quota["remaining_7d"] is None:
+                        continue
+                    plan_type = limits.get("plan_type")
+                    quota.update(
+                        available=True,
+                        plan_tier=plan_type if isinstance(plan_type, str) else "",
+                        updated_at=int(event_ts),
+                    )
+                    latest, latest_ts = quota, event_ts
+                    break
+        except OSError:
+            continue
+    return latest
 
 
 def _parse_duration_seconds(item: dict[str, Any]) -> float:
@@ -288,18 +444,28 @@ def _summarize_external_runs(now_ts: float) -> dict[str, dict[str, Any]]:
     summary: dict[str, dict[str, Any]] = {}
     seen_logs: set[str] = set()
 
-    def add_run(agent: str, start_ts: float, duration: float) -> None:
+    def add_run(
+        agent: str, start_ts: float, duration: float,
+        tokens: int | None = None, estimated: bool = False,
+    ) -> None:
         if not agent or agent == "antigravity" or not cutoff_24h <= start_ts <= now_ts:
             return
         bucket = summary.setdefault(agent, {
             "dispatch_5h": 0,
             "dispatch_24h": 0,
             "duration_seconds_24h": 0.0,
+            "tokens_5h": 0,
+            "tokens_24h": 0,
+            "tokens_estimated": False,
         })
         bucket["dispatch_24h"] += 1
         bucket["duration_seconds_24h"] += duration
+        if tokens is not None:
+            bucket["tokens_24h"] += tokens
+            bucket["tokens_estimated"] |= estimated
         if start_ts >= cutoff_5h:
             bucket["dispatch_5h"] += 1
+            bucket["tokens_5h"] += tokens or 0
 
     try:
         active_data = hub.load_active_runs(limit=100000)
@@ -318,7 +484,12 @@ def _summarize_external_runs(now_ts: float) -> dict[str, dict[str, Any]]:
             if name in seen_logs:
                 continue
             seen_logs.add(name)
-        add_run(item["agent"].strip(), start_ts, _parse_duration_seconds(item))
+        breakdown = item.get("token_breakdown")
+        add_run(
+            item["agent"].strip(), start_ts, _parse_duration_seconds(item),
+            _parse_nonneg_int(item.get("tokens_used")),
+            isinstance(breakdown, dict) and breakdown.get("estimated") is True,
+        )
 
     for path in hub.RUNS_DIR.glob("*.log"):
         if path.name == "live.log" or path.name in seen_logs:
@@ -366,6 +537,15 @@ def summarize_usage(now: float | None = None, brain_dir: Path | None = None) -> 
     result: dict[str, Any] = {
         "antigravity": antigravity_stats,
         "external": external_stats,
+        "quotas": {
+            "antigravity": _read_antigravity_quota_snapshot(),
+            "codex": _read_codex_quota_snapshot(),
+            "cursor": {
+                "available": False,
+                "source": "token_ledger",
+                "note": "官方 CLI 未暴露剩余百分比，按精确 Token 计量",
+            },
+        },
         "transcripts_scanned": transcripts_scanned,
     }
 

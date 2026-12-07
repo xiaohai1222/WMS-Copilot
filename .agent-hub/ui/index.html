@@ -210,8 +210,23 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
 .urow:last-child{border-bottom:0}
 .urow .nm2{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .urow .r{text-align:right}
-.urow.c5{grid-template-columns:minmax(96px,140px) minmax(60px,1fr) 52px 52px 72px}
+.urow.c5{grid-template-columns:minmax(108px,176px) minmax(52px,1fr) 48px 48px 68px}
 .urow.hd2{color:var(--ink3);font-size:11px;padding-top:0}
+.urow.hd2 span{white-space:nowrap}
+.utok{font-size:11.5px;color:var(--ink3);padding:0 0 6px;border-bottom:1px solid var(--line2);margin-top:-2px}
+.utok .num{color:var(--ink2)}
+.utok + .urow{padding-top:6px}
+.qsnap{border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin-bottom:8px;display:flex;flex-direction:column;gap:6px}
+.qsnap .qh{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--ink2);flex-wrap:wrap}
+.qsnap .qh b{font-weight:600;color:var(--ink)}
+.qsnap .qh .sp{margin-left:auto;color:var(--ink3);font-size:11.5px}
+.qsnap .qp{display:flex;flex-direction:column;gap:4px}
+.qsnap .qpn{font-size:12px;color:var(--ink2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.qrow{display:grid;grid-template-columns:36px minmax(60px,1fr) 40px 76px;gap:8px;align-items:center;font-size:12px}
+.qrow .tag{color:var(--ink3);font-size:11px;text-align:center;white-space:nowrap;overflow:visible;padding:1px 4px}
+.qrow .r{text-align:right}
+.qrow .rs{color:var(--ink3);font-size:11.5px;text-align:right;white-space:nowrap}
+.qrow .num.warn{color:var(--warn)}.qrow .num.bad{color:var(--bad)}
 .sub-h{margin:0 0 8px;font-size:12px;font-weight:600;color:var(--ink2)}
 .wave{border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin-bottom:8px}
 .wave h4{margin:0 0 6px;font-size:12px;font-weight:600}
@@ -431,8 +446,9 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
         </div>
         <div id="usageExtCol">
           <div class="uh2">
-            <h3 class="sub-h">外部 CLI 派单</h3>
-            <span class="hint">每 10 分钟刷新</span>
+            <h3 class="sub-h">外部 CLI 额度与派单</h3>
+            <span class="hint">每 60 秒同步</span>
+            <button type="button" class="btn sm soft" id="usageRefreshBtn" style="margin-left:0">刷新</button>
           </div>
           <div id="usageExtBody"><div class="hint">等待数据...</div></div>
         </div>
@@ -1091,7 +1107,10 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
 
     function ensureUsageTimer() {
       if (!USAGE_POLL_TIMER) {
-        USAGE_POLL_TIMER = setInterval(() => { fetchUsage({ silent: true }); }, 600000);
+        USAGE_POLL_TIMER = setInterval(() => {
+          if (document.hidden) return;
+          fetchUsage({ silent: true });
+        }, 60000);
       }
     }
 
@@ -1108,12 +1127,111 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       }
     }
 
+    function parseQuotaTs(v) {
+      if (v === null || v === undefined || v === "") return null;
+      if (typeof v === "number" || /^\d+(\.\d+)?$/.test(String(v))) {
+        const n = Number(v);
+        if (!Number.isFinite(n) || n <= 0) return null;
+        return n < 1e12 ? n * 1000 : n;
+      }
+      const t = Date.parse(String(v));
+      return Number.isFinite(t) ? t : null;
+    }
+
+    function formatResetCountdown(v) {
+      const ts = parseQuotaTs(v);
+      if (ts === null) return "-";
+      const sec = Math.floor((ts - Date.now()) / 1000);
+      if (sec <= 0) return "已重置";
+      const d = Math.floor(sec / 86400);
+      const h = Math.floor((sec % 86400) / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      if (d > 0) return `${d}d ${h}h`;
+      if (h > 0) return `${h}h ${m}m`;
+      return `${m}m`;
+    }
+
+    function formatSyncTime(v) {
+      const ts = parseQuotaTs(v);
+      if (ts === null) return "";
+      const d = new Date(ts);
+      const p = (x) => String(x).padStart(2, "0");
+      return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+    }
+
+    function quotaRowHtmlSnap(tag, remaining, resetsAt) {
+      const n = Number(remaining);
+      if (remaining === null || remaining === undefined || remaining === "" || !Number.isFinite(n)) {
+        return `<div class="qrow"><span class="tag">${tag}</span><div class="pbar"><i style="width:0%"></i></div><span class="num r hint">-</span><span class="rs">-</span></div>`;
+      }
+      const pct = Math.max(0, Math.min(100, n));
+      const cls = pct < 5 ? "bad" : (pct < 20 ? "warn" : "");
+      return `<div class="qrow">
+        <span class="tag">${tag}</span>
+        <div class="pbar ${cls}"><i style="width:${pct.toFixed(1)}%"></i></div>
+        <span class="num r ${cls}">${pct.toFixed(0)}%</span>
+        <span class="rs" title="${escapeHtml(String(resetsAt ?? ""))}">${escapeHtml(formatResetCountdown(resetsAt))}</span>
+      </div>`;
+    }
+
+    function agQuotaSnapshotHtml(q) {
+      if (!q || typeof q !== "object" || q.available === false) return "";
+      const pools = Array.isArray(q.pools) ? q.pools.filter(p => p && typeof p === "object") : [];
+      if (!pools.length) return "";
+      const plan = q.plan_tier ? `<span class="bd plain">${escapeHtml(q.plan_tier)}</span>` : "";
+      const sync = formatSyncTime(q.synced_at || q.updated_at);
+      const poolsHtml = pools.map(p => {
+        const name = p.label || p.key || "-";
+        return `<div class="qp">
+          <div class="qpn" title="${escapeHtml(p.key || "")}">${escapeHtml(name)}</div>
+          ${quotaRowHtmlSnap("5H", p.remaining_5h, p.resets_at_5h)}
+          ${quotaRowHtmlSnap("7D", p.remaining_7d, p.resets_at_7d)}
+        </div>`;
+      }).join("");
+      return `<div class="qsnap">
+        <div class="qh"><b>账号配额快照</b>${plan}<span class="sp">${sync ? `同步 ${escapeHtml(sync)}` : ""}</span></div>
+        ${poolsHtml}
+      </div>`;
+    }
+
+    function codexQuotaHtml(q) {
+      const head = `<b>Codex 官方配额</b>`;
+      if (!q || typeof q !== "object" || q.available === false) {
+        return `<div class="qsnap"><div class="qh">${head}<span class="sp">暂无快照</span></div></div>`;
+      }
+      const plan = q.plan_tier ? `<span class="bd plain">${escapeHtml(q.plan_tier)}</span>` : "";
+      const sync = formatSyncTime(q.synced_at || q.updated_at);
+      return `<div class="qsnap">
+        <div class="qh">${head}${plan}<span class="sp">${sync ? `同步 ${escapeHtml(sync)}` : ""}</span></div>
+        ${quotaRowHtmlSnap("5H", q.remaining_5h, q.resets_at_5h)}
+        ${quotaRowHtmlSnap("7D", q.remaining_7d, q.resets_at_7d)}
+      </div>`;
+    }
+
+    function formatExtTokens(v, estimated) {
+      const n = Number(v);
+      if (v === null || v === undefined || !Number.isFinite(n)) return "-";
+      return `${estimated ? "~" : ""}${compactTokenNumber(Math.max(0, Math.floor(n)))}`;
+    }
+
+    async function refreshUsageNow() {
+      const btn = document.getElementById("usageRefreshBtn");
+      if (btn) btn.disabled = true;
+      try {
+        await fetchUsage({ refresh: true });
+      } finally {
+        const b2 = document.getElementById("usageRefreshBtn");
+        if (b2) b2.disabled = false;
+      }
+    }
+
     function renderUsagePanel() {
       const body = document.getElementById("usageBody");
       const extBody = document.getElementById("usageExtBody");
       const meta = document.getElementById("usageMeta");
       if (!body) return;
-
+      const refreshBtn = document.getElementById("usageRefreshBtn");
+      if (refreshBtn) refreshBtn.onclick = refreshUsageNow;
       if (!USAGE || !USAGE.usage) {
         if (!USAGE_ERR) {
           body.innerHTML = `<div class="hint">暂无额度消耗数据</div>`;
@@ -1156,7 +1274,13 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
           }).join("")
         : `<div class="hint">暂无按模型明细</div>`;
 
+      const quotas = (USAGE.quotas && typeof USAGE.quotas === "object")
+        ? USAGE.quotas
+        : ((u.quotas && typeof u.quotas === "object") ? u.quotas : {});
+      const agSnapHtml = agQuotaSnapshotHtml(quotas.antigravity);
+
       body.innerHTML = `
+        ${agSnapHtml}
         <div class="meter">
           <div class="mt">
             <span>近 5H</span><b class="num">${formatThousands(tokens5h)}</b>
@@ -1181,17 +1305,21 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
               const d24 = Number(r.dispatch_24h || 0);
               const d5 = Number(r.dispatch_5h || 0);
               const pc = (d24 / max24) * 100;
+              const est = !!r.tokens_estimated;
+              const tokLine = `Token 近 5H <span class="num">${escapeHtml(formatExtTokens(r.tokens_5h, est))}</span> / 24H <span class="num">${escapeHtml(formatExtTokens(r.tokens_24h, est))}</span>`
+                + (id === "cursor" ? " · Cursor 按精确 Token 计量" : "");
               return `<div class="urow c5">
                 <span class="mono nm2" title="${escapeHtml(id)}">${escapeHtml(id)}</span>
                 <div class="pbar"><i style="width:${Math.max(0, Math.min(100, pc)).toFixed(1)}%"></i></div>
                 <span class="num r">${formatThousands(d24)}</span>
                 <span class="num r" style="color:var(--ink3)">${formatThousands(d5)}</span>
                 <span class="num r">${escapeHtml(formatDurationSec(r.duration_seconds_24h))}</span>
-              </div>`;
+              </div>
+              <div class="utok">${tokLine}</div>`;
             }).join("")
           : `<div class="hint">暂无外部 CLI 消耗记录</div>`;
-        extBody.innerHTML = (extEntries.length ? head : "") + rows
-          + `<div class="hint" style="margin-top:8px;">已扫描 transcript ${formatThousands(scanned)} 条 · 每 10 分钟刷新</div>`;
+        extBody.innerHTML = codexQuotaHtml(quotas.codex) + (extEntries.length ? head : "") + rows
+          + `<div class="hint" style="margin-top:8px;">已扫描 transcript ${formatThousands(scanned)} 条 · 每 60 秒同步</div>`;
       }
 
       const saveBtn = document.getElementById("usageThresholdSaveBtn");
@@ -1201,7 +1329,7 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
     async function fetchUsage(opts) {
       const silent = !!(opts && opts.silent);
       try {
-        const res = await fetch("/api/usage");
+        const res = await fetch((opts && opts.refresh) ? "/api/usage?refresh=1" : "/api/usage");
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         if (!data || data.ok === false) {

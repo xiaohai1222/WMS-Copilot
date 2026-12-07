@@ -40,6 +40,22 @@ def _write_lines(path: Path, lines: list[str | dict]) -> None:
 class UsageStatsTests(unittest.TestCase):
     def setUp(self) -> None:
         usage_stats.clear_cache()
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        root = Path(temp_dir.name)
+        self.accounts_file = root / "accounts_v1.json"
+        self.sessions_dir = root / "sessions"
+        self.brain_dir = root / "brain"
+
+        env = mock.patch.dict(os.environ, {
+            "AGY_ACCOUNTS_FILE": str(self.accounts_file),
+            "CODEX_SESSIONS_DIR": str(self.sessions_dir),
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        runs_dir = mock.patch.object(usage_stats.hub, "RUNS_DIR", root / "runs")
+        runs_dir.start()
+        self.addCleanup(runs_dir.stop)
 
     def tearDown(self) -> None:
         usage_stats.clear_cache()
@@ -261,8 +277,14 @@ class UsageStatsTests(unittest.TestCase):
             self.assertEqual(
                 res["external"],
                 {
-                    "codex": {"dispatch_5h": 1, "dispatch_24h": 2, "duration_seconds_24h": 42.5},
-                    "cursor": {"dispatch_5h": 1, "dispatch_24h": 1, "duration_seconds_24h": 5.5},
+                    "codex": {
+                        "dispatch_5h": 1, "dispatch_24h": 2, "duration_seconds_24h": 42.5,
+                        "tokens_5h": 0, "tokens_24h": 0, "tokens_estimated": False,
+                    },
+                    "cursor": {
+                        "dispatch_5h": 1, "dispatch_24h": 1, "duration_seconds_24h": 5.5,
+                        "tokens_5h": 0, "tokens_24h": 0, "tokens_estimated": False,
+                    },
                 },
             )
 
@@ -277,6 +299,131 @@ class UsageStatsTests(unittest.TestCase):
             with mock.patch.object(usage_stats.hub, "load_active_runs", return_value={"runs": "invalid"}):
                 res_bad = usage_stats.summarize_usage(now=now_ts, brain_dir=empty_brain)
             self.assertEqual(res_bad["external"], {})
+
+    def test_antigravity_accounts_env_and_quota_privacy(self) -> None:
+        email = "active@example.invalid"
+        credential = "fake-credential-for-test"
+        self.accounts_file.write_text(json.dumps({
+            "activeAccountEmail": email,
+            "accounts": {
+                "inactive@example.invalid": {"tierName": "Inactive"},
+                email: {
+                    "email": email,
+                    "credential": credential,
+                    "tierName": "Pro",
+                    "quotaSnapshot": {
+                        "fetchedAtMs": 1796520000123,
+                        "pools": [
+                            {
+                                "poolKey": "shared_gemini_main",
+                                "buckets": [
+                                    {"windowShort": "5h", "remainingFraction": 0.625, "resetAtMs": 1796523600987},
+                                    {"windowShort": "7d", "remainingFraction": 0.8, "resetAtMs": 1796606400000},
+                                ],
+                            },
+                            {"poolKey": "shared_3p_pool", "noPermission": True, "buckets": [
+                                {"windowShort": "5h", "remainingFraction": 0.5},
+                            ]},
+                        ],
+                    },
+                },
+            },
+        }), encoding="utf-8-sig")
+
+        with mock.patch.object(usage_stats.hub, "load_active_runs", return_value={"runs": []}):
+            result = usage_stats.summarize_usage(now=1796520000.0, brain_dir=self.brain_dir)
+
+        self.assertEqual(result["quotas"]["antigravity"], {
+            "available": True,
+            "source": "context_meter",
+            "plan_tier": "Pro",
+            "updated_at": 1796520000,
+            "pools": [{
+                "pool_key": "shared_gemini_main",
+                "label": "Gemini",
+                "remaining_5h": 62.5,
+                "remaining_7d": 80.0,
+                "resets_at_5h": 1796523600,
+                "resets_at_7d": 1796606400,
+            }],
+        })
+        serialized = json.dumps(result).lower()
+        for private_text in ("email", "credential", email, credential, "inactive@example.invalid"):
+            with self.subTest(private_text=private_text):
+                self.assertNotIn(private_text, serialized)
+
+    def test_codex_sessions_env_uses_latest_valid_rollout_event(self) -> None:
+        now_ts = 1796520000.0
+        rollout = self.sessions_dir / "2026" / "12" / "06" / "rollout-fixture.jsonl"
+        _write_lines(rollout, [
+            {
+                "timestamp": _iso_utc(now_ts - 60),
+                "payload": {"type": "token_count", "rate_limits": {"primary": {"used_percent": 99}}},
+            },
+            {
+                "timestamp": _iso_utc(now_ts),
+                "payload": {
+                    "type": "token_count",
+                    "rate_limits": {
+                        "primary": {"used_percent": 12.5, "resets_at": 1796523600},
+                        "secondary": {"used_percent": 40, "resets_at": 1796606400},
+                        "plan_type": "plus",
+                    },
+                },
+            },
+            {"timestamp": _iso_utc(now_ts + 60), "payload": {"type": "message"}},
+            "{invalid json",
+        ])
+
+        with mock.patch.object(usage_stats.hub, "load_active_runs", return_value={"runs": []}):
+            result = usage_stats.summarize_usage(now=now_ts, brain_dir=self.brain_dir)
+
+        self.assertEqual(result["quotas"]["codex"], {
+            "available": True,
+            "source": "codex_sessions",
+            "plan_tier": "plus",
+            "updated_at": 1796520000,
+            "remaining_5h": 87.5,
+            "remaining_7d": 60.0,
+            "resets_at_5h": 1796523600,
+            "resets_at_7d": 1796606400,
+        })
+
+    def test_missing_and_corrupt_quota_files_are_unavailable(self) -> None:
+        now_ts = 1796520000.0
+        with mock.patch.object(usage_stats.hub, "load_active_runs", return_value={"runs": []}):
+            missing = usage_stats.summarize_usage(now=now_ts, brain_dir=self.brain_dir)
+            self.accounts_file.write_text("{invalid json", encoding="utf-8")
+            _write_lines(self.sessions_dir / "rollout-corrupt.jsonl", ["{invalid json"])
+            usage_stats.clear_cache()
+            corrupt = usage_stats.summarize_usage(now=now_ts, brain_dir=self.brain_dir)
+
+        for state, result in (("missing", missing), ("corrupt", corrupt)):
+            for provider in ("antigravity", "codex"):
+                with self.subTest(state=state, provider=provider):
+                    self.assertIs(result["quotas"][provider]["available"], False)
+        self.assertEqual(corrupt["quotas"], missing["quotas"])
+
+    def test_external_tokens_windows_and_estimated_flag(self) -> None:
+        now_ts = 1796520000.0
+        runs = [
+            {"agent": "codex", "started_ts": now_ts - 3600, "tokens_used": 120},
+            {"agent": "codex", "started_ts": now_ts - 8 * 3600, "tokens_used": 80,
+             "token_breakdown": {"estimated": True}},
+            {"agent": "codex", "started_ts": now_ts - 9 * 3600, "tokens_used": 10},
+            {"agent": "codex", "started_ts": now_ts - 25 * 3600, "tokens_used": 900},
+            {"agent": "cursor", "started_ts": now_ts - 3600, "tokens_used": 50,
+             "token_breakdown": {"estimated": False}},
+        ]
+        with mock.patch.object(usage_stats.hub, "load_active_runs", return_value={"runs": runs}):
+            external = usage_stats.summarize_usage(now=now_ts, brain_dir=self.brain_dir)["external"]
+
+        self.assertEqual(external["codex"]["tokens_5h"], 120)
+        self.assertEqual(external["codex"]["tokens_24h"], 210)
+        self.assertIs(external["codex"]["tokens_estimated"], True)
+        self.assertEqual(external["cursor"]["tokens_5h"], 50)
+        self.assertEqual(external["cursor"]["tokens_24h"], 50)
+        self.assertIs(external["cursor"]["tokens_estimated"], False)
 
     def test_memory_cache_60s_and_clear_cache(self) -> None:
         now_ts = 1796520000.0

@@ -12,13 +12,13 @@
 
 ## 二、当前进度看板
 
-- **阶段**：`Stage A 已完成（待 Stage B 看板验收或切回 WMS 业务）`
+- **阶段**：`Stage B 已完成（Agent Hub 核心优化收官，切回 WMS 业务主线）`
 - **更新**：`2026-12-07`
 
 | 阶段 | 名称 | 状态 |
 | :--- | :--- | :--- |
 | **Stage A** | 复杂度路由 + 429 熔断 + 8200 水位 | `[x] 已完成` |
-| **Stage B** | 本地 Token 账单解析与自动降档 | `[ ] 待启动` |
+| **Stage B** | 本地 Token 账单解析与自动降档 | `[x] 已完成` |
 | **Stage C** | 多主体 Hook 适配与独立抽离 | `[ ] 待规划` |
 
 ## 三、未完成任务清单
@@ -29,9 +29,9 @@
 
 ### Stage B：本地 Token 账单自动解析与自动降档
 
-- [ ] **B1**：只读扫描 Antigravity `transcript.jsonl`（近 5H/24H Token）与 `.agent-hub/runs/` 外部 CLI 统计。
-- [ ] **B2**：`local.override.json` 配置 5H 软阈值，超限自动 `green→yellow`；8200 只读展示趋势。
-- [ ] **B3**：单测覆盖 + 用户亲测验收。
+- [x] **B1**：只读扫描 Antigravity `transcript.jsonl`（近 5H/24H Token）与 `.agent-hub/runs/` 外部 CLI 统计，并接入 Antigravity / Codex 5H+7D 实时配额快照与 Cursor 精确 Token 计量。
+- [x] **B2**：`local.override.json` 配置 5H 软阈值，超限自动 `green→yellow`；8200 看板支持 60s 自动刷新与手动刷新展示。
+- [x] **B3**：单测覆盖（101/101 全绿）+ Windows 原子写重试加固 + 用户亲测验收通过。
 
 ### Stage C：多主体 Hook 适配与独立抽离（按需）
 
