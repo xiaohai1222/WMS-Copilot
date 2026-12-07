@@ -220,32 +220,48 @@ def _format_quota_summary(now: float | None = None) -> str:
     return f"各工具当前水位: {', '.join(parts)}"
 
 
+def _resolve_transcript_path(conv_id: str, brain_dir: Path | None = None) -> Path | None:
+    """Resolve transcript_full.jsonl (fallback transcript.jsonl) for a conversation ID."""
+    if not conv_id or not isinstance(conv_id, str):
+        return None
+    conv_id_clean = conv_id.strip()
+    if not conv_id_clean:
+        return None
+    if brain_dir is not None:
+        base_brain = Path(brain_dir)
+    else:
+        env_brain = str(os.environ.get("AGY_BRAIN_DIR") or "").strip()
+        base_brain = (
+            Path(env_brain)
+            if env_brain
+            else (Path.home() / ".gemini" / "antigravity" / "brain")
+        )
+    logs_dir = base_brain / conv_id_clean / ".system_generated" / "logs"
+    transcript_path = logs_dir / "transcript_full.jsonl"
+    if not transcript_path.exists():
+        transcript_path = logs_dir / "transcript.jsonl"
+    if not transcript_path.exists():
+        return None
+    return transcript_path
+
+
+def _parse_nonneg_int(val: Any) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, float, str)):
+        return 0
+    try:
+        parsed = int(val)
+    except (TypeError, ValueError):
+        return 0
+    return parsed if parsed > 0 else 0
+
+
 def _get_conversation_context_usage(conv_id: str, brain_dir: Path | None = None) -> tuple[int, int]:
     """Return (total_ctx_tokens, new_input_tokens) from conversation transcript.
     total_ctx_tokens = input_tokens + cache_read_tokens, new_input_tokens = input_tokens.
     """
-    if not conv_id or not isinstance(conv_id, str):
-        return (0, 0)
-    conv_id_clean = conv_id.strip()
-    if not conv_id_clean:
-        return (0, 0)
-
     try:
-        if brain_dir is not None:
-            base_brain = Path(brain_dir)
-        else:
-            env_brain = str(os.environ.get("AGY_BRAIN_DIR") or "").strip()
-            base_brain = (
-                Path(env_brain)
-                if env_brain
-                else (Path.home() / ".gemini" / "antigravity" / "brain")
-            )
-
-        logs_dir = base_brain / conv_id_clean / ".system_generated" / "logs"
-        transcript_path = logs_dir / "transcript_full.jsonl"
-        if not transcript_path.exists():
-            transcript_path = logs_dir / "transcript.jsonl"
-        if not transcript_path.exists():
+        transcript_path = _resolve_transcript_path(conv_id, brain_dir)
+        if transcript_path is None:
             return (0, 0)
 
         with transcript_path.open("rb") as fh:
@@ -275,15 +291,17 @@ def _get_conversation_context_usage(conv_id: str, brain_dir: Path | None = None)
                 msg = rec.get("message") or {}
                 if isinstance(msg, dict):
                     usage = msg.get("usage") or {}
+                else:
+                    usage = {}
 
-            inp = int(
+            inp = _parse_nonneg_int(
                 usage.get("input_tokens")
                 or usage.get("prompt_tokens")
                 or rec.get("input_tokens")
                 or rec.get("prompt_tokens")
                 or 0
             )
-            cache = int(
+            cache = _parse_nonneg_int(
                 usage.get("cache_read_tokens")
                 or rec.get("cache_read_tokens")
                 or 0
@@ -293,6 +311,97 @@ def _get_conversation_context_usage(conv_id: str, brain_dir: Path | None = None)
         return (0, 0)
     except Exception:
         return (0, 0)
+
+
+def _summarize_conversation_tokens(
+    conv_id: str, brain_dir: Path | None = None
+) -> tuple[int | None, dict[str, Any] | None]:
+    """Stream-read conversation transcript and accumulate total input/output/cache tokens."""
+    try:
+        transcript_path = _resolve_transcript_path(conv_id, brain_dir)
+        if transcript_path is None:
+            return (None, None)
+
+        in_tok = 0
+        out_tok = 0
+        cache_tok = 0
+        last_model = ""
+        found_usage = False
+
+        with transcript_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+
+                msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
+                usage = rec.get("usage") if isinstance(rec.get("usage"), dict) else (
+                    msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
+                )
+
+                model_raw = rec.get("model") or msg.get("model")
+                if isinstance(model_raw, str) and model_raw.strip():
+                    last_model = model_raw.strip()
+
+                line_in = _parse_nonneg_int(
+                    usage.get("input_tokens")
+                    if usage.get("input_tokens") is not None
+                    else (
+                        usage.get("prompt_tokens")
+                        if usage.get("prompt_tokens") is not None
+                        else (
+                            rec.get("input_tokens")
+                            if rec.get("input_tokens") is not None
+                            else rec.get("prompt_tokens")
+                        )
+                    )
+                )
+                line_out = _parse_nonneg_int(
+                    usage.get("output_tokens")
+                    if usage.get("output_tokens") is not None
+                    else (
+                        usage.get("completion_tokens")
+                        if usage.get("completion_tokens") is not None
+                        else (
+                            rec.get("output_tokens")
+                            if rec.get("output_tokens") is not None
+                            else rec.get("completion_tokens")
+                        )
+                    )
+                )
+                line_cache = _parse_nonneg_int(
+                    usage.get("cache_read_tokens")
+                    if usage.get("cache_read_tokens") is not None
+                    else rec.get("cache_read_tokens")
+                )
+
+                if line_in > 0 or line_out > 0 or line_cache > 0:
+                    found_usage = True
+                    in_tok += line_in
+                    out_tok += line_out
+                    cache_tok += line_cache
+
+        if not found_usage:
+            return (None, None)
+
+        total = in_tok + out_tok
+        return total, {
+            "input": in_tok,
+            "output": out_tok,
+            "cache_read": cache_tok,
+            "total": total,
+            "model": last_model,
+            "estimated": False,
+            "source": "transcript",
+        }
+    except Exception:
+        return (None, None)
 
 
 def _get_conversation_context_tokens(conv_id: str, brain_dir: Path | None = None) -> int:
@@ -852,6 +961,11 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
     stop_kwargs: dict[str, Any] = {"run_id": run_id, "status": status}
     if err:
         stop_kwargs["error"] = str(err)
+    tokens_used, token_breakdown = _summarize_conversation_tokens(conv_id)
+    if tokens_used is not None:
+        stop_kwargs["tokens_used"] = tokens_used
+    if token_breakdown is not None:
+        stop_kwargs["token_breakdown"] = token_breakdown
     _call_hub_recorder("record_subagent_stop", **stop_kwargs)
     return {}
 

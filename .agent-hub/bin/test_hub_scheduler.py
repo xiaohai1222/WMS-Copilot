@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -1717,6 +1719,327 @@ class TestGitWorktreeLifecycle(HubSchedulerTestBase):
         self.assertTrue(pruned["ok"])
         self.assertFalse(orphan.exists())
         self.assertGreaterEqual(pruned["removed_count"], 1)
+
+
+class TestCodexWrapUpAndTokenSummary(HubSchedulerTestBase):
+    """Codex 严格整行收口防误杀、Token 精确采集/~估算、record_subagent_stop 落盘与 summary CLI。"""
+
+    def test_codex_tokens_used_seen_strict_line_and_tail_only(self) -> None:
+        # 1) 源码行号/正则片段/Prompt 文本不得误触发
+        false_cases = [
+            ['1731: r"tokens used[^\\n]*\\n[^\\n]*\\d"\n1732: re.IGNORECASE\n'],
+            ["Prompt: 请检查 tokens used\n1234行代码并修复\n"],
+            ["  // tokens used: 99\n42\n"],
+            ['print("tokens used")\n100\n'],
+        ]
+        for chunks in false_cases:
+            with self.subTest(chunks=chunks):
+                self.assertFalse(hub._codex_tokens_used_seen(chunks))
+
+        # 2) 曾经出现独立行 tokens used，但后面又继续输出了大量新日志（不在尾部），不得锁死触发
+        stale_chunks = ["tokens used\n6,401\n", "继续执行下一步检查...\n" + ("x" * 600)]
+        self.assertFalse(hub._codex_tokens_used_seen(stale_chunks))
+
+        # 3) 仅尾部出现独立行 tokens used + 数字时触发
+        self.assertTrue(hub._codex_tokens_used_seen(["执行完毕\ntokens used\n6,401\n"]))
+        self.assertTrue(hub._codex_tokens_used_seen(["done\r\n  tokens used  \r\n 1,024 \r\n"]))
+
+    def test_execute_dispatch_codex_auto_wrap_up_records_label_and_tokens(self) -> None:
+        script = (
+            "import sys, time\n"
+            "sys.stdout.write('working...\\ntokens used\\n6,401\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(5)\n"
+        )
+        with (
+            mock.patch.object(hub, "_CODEX_WRAP_UP_IDLE_SECONDS", 0.2),
+            mock.patch.object(hub, "load_registry", return_value={
+                "agents": {
+                    "codex": {
+                        "weight": 20,
+                        "capabilities": ["reviewer"],
+                        "dispatch_cmd": [sys.executable, "-c", script],
+                        "stdin_prompt": False,
+                    }
+                }
+            }),
+            mock.patch.object(hub, "load_routing", return_value={
+                "project": "Test",
+                "default_timeout_seconds": 30,
+                "roles": {
+                    "reviewer": {
+                        "title": "质检",
+                        "prefer": ["codex"],
+                        "scope": ["evals/**"],
+                    }
+                },
+            }),
+            mock.patch.object(hub, "_find_binary", return_value=sys.executable),
+        ):
+            code, res = hub.execute_dispatch(
+                role="reviewer",
+                prompt="check evals/a.py",
+                host="antigravity",
+                forced_agent="codex",
+                task_id="codex_wrap_1",
+                idle_timeout=10.0,
+            )
+
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["tokens_used"], 6401)
+        self.assertEqual(res["token_breakdown"]["source"], "codex_stdout")
+        self.assertFalse(res["token_breakdown"]["estimated"])
+        log_text = Path(res["log_file"]).read_text(encoding="utf-8")
+        self.assertIn("执行完成(自动收口)", log_text)
+        self.assertIn("tokens=6,401", log_text)
+
+    def test_extract_cli_token_usage_codex_json_and_estimate(self) -> None:
+        self.assertEqual(hub._estimate_text_tokens(""), 0)
+        self.assertEqual(hub._estimate_text_tokens("abcd"), 1)
+        self.assertEqual(hub._estimate_text_tokens("中文"), 3)
+
+        # Codex 精确提取（取最后一次独立行，忽略代码片段里的假匹配）
+        codex_out = (
+            '1731: tokens used\n1732: code\n'
+            '任务完成\ntokens used\n12,345\n'
+        )
+        tok, bd = hub._extract_cli_token_usage("codex", codex_out, "忽略的prompt")
+        self.assertEqual(tok, 12345)
+        self.assertEqual(bd, {"total": 12345, "estimated": False, "source": "codex_stdout"})
+
+        # 其他 CLI 显式 usage JSON 提取
+        claude_out = 'done {"usage": {"input_tokens": 120, "output_tokens": 80}}'
+        tok2, bd2 = hub._extract_cli_token_usage("claude", claude_out, "prompt")
+        self.assertEqual(tok2, 200)
+        self.assertEqual(
+            bd2,
+            {"input": 120, "output": 80, "total": 200, "estimated": False, "source": "usage_json"},
+        )
+
+        # Cursor 无官方 usage 输出 -> 走 ~ 估算
+        tok3, bd3 = hub._extract_cli_token_usage("cursor", "完成页面改造", "请修改按钮")
+        expected_in = hub._estimate_text_tokens("请修改按钮")
+        expected_out = hub._estimate_text_tokens("完成页面改造")
+        self.assertEqual(tok3, expected_in + expected_out)
+        self.assertEqual(
+            bd3,
+            {
+                "input": expected_in,
+                "output": expected_out,
+                "total": expected_in + expected_out,
+                "estimated": True,
+                "source": "estimated",
+            },
+        )
+
+    def test_record_subagent_stop_with_tokens_and_summary_cli(self) -> None:
+        start_ts = 1_700_000_000.0
+        entry = hub.record_subagent_start(
+            run_id="conv_tok_1",
+            role="backend_worker",
+            model="flash",
+            started_ts=start_ts,
+        )
+        breakdown = {
+            "input": 2000,
+            "output": 500,
+            "cache_read": 300,
+            "total": 2500,
+            "model": "gemini-2.5-flash",
+            "estimated": False,
+            "source": "transcript",
+        }
+        stopped = hub.record_subagent_stop(
+            "conv_tok_1",
+            status="done",
+            finished_ts=start_ts + 8.5,
+            tokens_used=2500,
+            token_breakdown=breakdown,
+        )
+        self.assertIsNotNone(stopped)
+        assert stopped is not None
+        self.assertEqual(stopped["tokens_used"], 2500)
+        self.assertEqual(stopped["token_breakdown"], breakdown)
+
+        log_text = (self.runs_dir / entry["log_file"]).read_text(encoding="utf-8")
+        self.assertIn("tokens=2,500", log_text)
+        live_text = self.live_log_path.read_text(encoding="utf-8")
+        self.assertIn("tokens=2,500", live_text)
+
+        # 追加一条估算记录（模拟 cursor CLI）
+        hub._upsert_active_run(
+            {
+                "run_id": "run_cursor_est",
+                "task_id": "ui_1",
+                "title": "UI改造",
+                "agent": "cursor",
+                "status": "done",
+                "started_at": "2026-12-07 10:00:00",
+                "started_ts": start_ts + 20.0,
+                "duration_seconds": 10.25,
+                "tokens_used": 1200,
+                "token_breakdown": {
+                    "input": 800,
+                    "output": 400,
+                    "total": 1200,
+                    "estimated": True,
+                    "source": "estimated",
+                },
+            }
+        )
+
+        parser = hub.build_parser()
+        args_json = parser.parse_args(["summary", "--last", "5", "--json"])
+        buf_json = io.StringIO()
+        with contextlib.redirect_stdout(buf_json):
+            rc = args_json.func(args_json)
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf_json.getvalue())
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["count"], 2)
+        self.assertEqual(payload["total_duration_seconds"], 18.75)
+        self.assertEqual(payload["total_tokens"], 3700)
+        self.assertEqual(payload["exact_tokens"], 2500)
+        self.assertEqual(payload["estimated_tokens"], 1200)
+        self.assertTrue(payload["has_estimated"])
+        self.assertEqual(payload["total_tokens_display"], "~3,700")
+        self.assertEqual(payload["runs"][0]["tokens_display"], "~1,200")
+        self.assertEqual(payload["runs"][1]["tokens_display"], "2,500")
+
+        args_txt = parser.parse_args(["summary", "--last", "5"])
+        buf_txt = io.StringIO()
+        with contextlib.redirect_stdout(buf_txt):
+            rc_txt = args_txt.func(args_txt)
+        self.assertEqual(rc_txt, 0)
+        txt_out = buf_txt.getvalue()
+        self.assertIn("~1,200", txt_out)
+        self.assertIn("2,500", txt_out)
+        self.assertIn("总 Token ~3,700", txt_out)
+
+
+class TestCodexNetworkStallAndCursorStreamJson(HubSchedulerTestBase):
+    """Codex 断网严格尾行检测、Windows .ps1 提权包装与 Cursor stream-json 解析。"""
+
+    def test_codex_network_stalled_strict_line_and_tail_only(self) -> None:
+        false_cases = [
+            ['1745:     "ERROR: Reconnecting... waiting for network",\n'],
+            ['  msg = "ERROR: Reconnecting... waiting for network"\n'],
+            ['"ERROR: Reconnecting... 5/5 (stream disconnected)"\n'],
+            [
+                "ERROR: Reconnecting... waiting for network\n",
+                "已恢复连接，继续执行后续步骤...\n" + ("x" * 600),
+            ],
+        ]
+        for chunks in false_cases:
+            with self.subTest(chunks=chunks):
+                self.assertFalse(hub._codex_network_stalled(chunks))
+
+        self.assertTrue(
+            hub._codex_network_stalled(
+                ["running...\nERROR: Reconnecting... waiting for network\n"]
+            )
+        )
+        self.assertTrue(
+            hub._codex_network_stalled(
+                ["retrying...\r\nERROR: Reconnecting... 5/5 (stream disconnected)\r\n"]
+            )
+        )
+
+    def test_resolve_windows_ps1_command(self) -> None:
+        bin_dir = self.tmp_dir / "npm_bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        cmd_path = bin_dir / "cursor-agent.CMD"
+        ps1_path = bin_dir / "cursor-agent.ps1"
+        cmd_path.write_text("@echo off\r\n", encoding="utf-8")
+        ps1_path.write_text("Write-Output 'ok'\r\n", encoding="utf-8")
+
+        raw_cmd = [str(cmd_path), "-p", "--trust", "--force", "hello"]
+        resolved = hub._resolve_windows_ps1_command(raw_cmd, is_windows=True)
+        self.assertEqual(
+            resolved,
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(ps1_path),
+                "-p",
+                "--trust",
+                "--force",
+                "hello",
+            ],
+        )
+
+        # 非 Windows 环境原样返回
+        self.assertEqual(
+            hub._resolve_windows_ps1_command(raw_cmd, is_windows=False),
+            raw_cmd,
+        )
+
+        # 同目录无 .ps1 时原样返回
+        only_cmd_dir = self.tmp_dir / "only_cmd_bin"
+        only_cmd_dir.mkdir(parents=True, exist_ok=True)
+        only_cmd_path = only_cmd_dir / "cursor-agent.CMD"
+        only_cmd_path.write_text("@echo off\r\n", encoding="utf-8")
+        only_raw_cmd = [str(only_cmd_path), "-p", "hello"]
+        self.assertEqual(
+            hub._resolve_windows_ps1_command(only_raw_cmd, is_windows=True),
+            only_raw_cmd,
+        )
+
+    def test_cursor_stream_json_token_usage_and_result_extract(self) -> None:
+        stream_output = "\n".join(
+            [
+                json.dumps({"type": "system", "subtype": "init", "model": "Auto"}),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {"role": "assistant", "content": [{"type": "text", "text": "OK"}]},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "result",
+                        "subtype": "success",
+                        "result": "OK",
+                        "usage": {
+                            "inputTokens": 4,
+                            "outputTokens": 4,
+                            "cacheReadTokens": 8634,
+                            "cacheWriteTokens": 12766,
+                        },
+                    }
+                ),
+            ]
+        )
+
+        result_text, usage_dict, model_name = hub._extract_stream_json_result(stream_output)
+        self.assertEqual(result_text, "OK")
+        self.assertIsNotNone(usage_dict)
+        self.assertEqual(model_name, "Auto")
+
+        total, breakdown = hub._extract_cli_token_usage("cursor", stream_output, "请检查页面")
+        self.assertEqual(total, 21408)
+        self.assertIsNotNone(breakdown)
+        assert breakdown is not None
+        self.assertEqual(breakdown["total"], 21408)
+        self.assertFalse(breakdown["estimated"])
+        self.assertEqual(breakdown["source"], "cursor_stream_json")
+        self.assertEqual(breakdown["model"], "Auto")
+
+        # 无 usage 的普通文本仍走 ~ 估算
+        est_total, est_breakdown = hub._extract_cli_token_usage(
+            "cursor", "普通纯文本输出", "请修复按钮样式"
+        )
+        expected_in = hub._estimate_text_tokens("请修复按钮样式")
+        expected_out = hub._estimate_text_tokens("普通纯文本输出")
+        self.assertEqual(est_total, expected_in + expected_out)
+        self.assertIsNotNone(est_breakdown)
+        assert est_breakdown is not None
+        self.assertTrue(est_breakdown["estimated"])
+        self.assertEqual(est_breakdown["source"], "estimated")
 
 
 if __name__ == "__main__":

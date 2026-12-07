@@ -90,6 +90,8 @@
         "-p",
         "--trust",
         "--force",
+        "--output-format",
+        "stream-json",
         "{prompt}"
       ],
       "gui_fallback_commands": [

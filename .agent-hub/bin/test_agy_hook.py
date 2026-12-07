@@ -740,5 +740,119 @@ class TestAgyHook(unittest.TestCase):
                     if enabled:
                         self.assertIn("外部 CLI 高权重优先，总控子 Agent 按小权重协同分担", message)
 
+    def test_summarize_conversation_tokens_and_edge_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            brain_root = Path(tmp_dir)
+            # 1) Missing conversation -> (None, None)
+            self.assertEqual(
+                agy_hook._summarize_conversation_tokens("missing-conv", brain_dir=brain_root),
+                (None, None),
+            )
+
+            # 2) transcript_full.jsonl accumulates multiple records + skips bad lines
+            logs_full = brain_root / "conv-full" / ".system_generated" / "logs"
+            logs_full.mkdir(parents=True, exist_ok=True)
+            (logs_full / "transcript_full.jsonl").write_text(
+                "\n".join(
+                    [
+                        "{bad-json-line",
+                        json.dumps({
+                            "model": "gemini-2.5-flash",
+                            "input_tokens": 1000,
+                            "output_tokens": 200,
+                            "cache_read_tokens": 500,
+                        }),
+                        json.dumps({
+                            "message": {
+                                "model": "gemini-2.5-pro",
+                                "usage": {
+                                    "input_tokens": 400,
+                                    "output_tokens": 150,
+                                    "cache_read_tokens": 100,
+                                },
+                            }
+                        }),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            total, bd = agy_hook._summarize_conversation_tokens("conv-full", brain_dir=brain_root)
+            self.assertEqual(total, 1750)
+            self.assertEqual(
+                bd,
+                {
+                    "input": 1400,
+                    "output": 350,
+                    "cache_read": 600,
+                    "total": 1750,
+                    "model": "gemini-2.5-pro",
+                    "estimated": False,
+                    "source": "transcript",
+                },
+            )
+
+            # 3) Fallback to transcript.jsonl when transcript_full.jsonl absent
+            logs_fb = brain_root / "conv-fb" / ".system_generated" / "logs"
+            logs_fb.mkdir(parents=True, exist_ok=True)
+            (logs_fb / "transcript.jsonl").write_text(
+                json.dumps({"model": "flash_lite", "input_tokens": 50, "output_tokens": 25}) + "\n",
+                encoding="utf-8",
+            )
+            total_fb, bd_fb = agy_hook._summarize_conversation_tokens("conv-fb", brain_dir=brain_root)
+            self.assertEqual(total_fb, 75)
+            self.assertEqual(bd_fb["model"], "flash_lite")
+
+    def test_handle_stop_passes_transcript_tokens_to_record_subagent_stop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            state_file = tmp_path / ".subagent_state.json"
+            state_file.write_text(
+                json.dumps({"pending": [], "bindings": {"sub-tok-1": "subagent:tok-1"}}),
+                encoding="utf-8",
+            )
+            brain_root = tmp_path / "brain"
+            logs_dir = brain_root / "sub-tok-1" / ".system_generated" / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            (logs_dir / "transcript_full.jsonl").write_text(
+                json.dumps({
+                    "model": "gemini-2.5-flash",
+                    "input_tokens": 1200,
+                    "output_tokens": 300,
+                    "cache_read_tokens": 800,
+                })
+                + "\n",
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.dict(os.environ, {"AGY_BRAIN_DIR": str(brain_root)}),
+                mock.patch.object(agy_hook, "SUBAGENT_STATE_FILE", state_file),
+                mock.patch.object(hub, "record_subagent_stop", create=True) as mock_stop,
+            ):
+                res = agy_hook.dispatch_event(
+                    "Stop",
+                    {
+                        "hookEventName": "Stop",
+                        "conversationId": "sub-tok-1",
+                        "rootConversationId": "root-1",
+                        "terminationReason": "STOP",
+                    },
+                )
+            self.assertEqual(res, {})
+            mock_stop.assert_called_once_with(
+                run_id="subagent:tok-1",
+                status="done",
+                tokens_used=1500,
+                token_breakdown={
+                    "input": 1200,
+                    "output": 300,
+                    "cache_read": 800,
+                    "total": 1500,
+                    "model": "gemini-2.5-flash",
+                    "estimated": False,
+                    "source": "transcript",
+                },
+            )
+
 if __name__ == "__main__":
     unittest.main()

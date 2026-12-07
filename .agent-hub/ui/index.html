@@ -713,6 +713,50 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       return `${h}h ${rm}m`;
     }
 
+    function compactTokenNumber(n) {
+      if (n < 1000) return String(n);
+      const trim = (v, d) => v.toFixed(d).replace(/\.?0+$/, "");
+      const k = trim(n / 1000, 1);
+      if (n < 1000000 && Number(k) < 1000) return `${k}K`;
+      return `${trim(n / 1000000, 2)}M`;
+    }
+
+    function formatRunTokens(r) {
+      const used = Number(r && r.tokens_used);
+      const valid = Number.isFinite(used) && used > 0 && Math.floor(used) === used;
+      if (!valid) {
+        const st = String((r && r.status) || "").toLowerCase();
+        return st === "running" ? "-" : null;
+      }
+      const est = !!(r.token_breakdown && r.token_breakdown.estimated);
+      return `${est ? "~" : ""}${compactTokenNumber(used)}`;
+    }
+
+    function formatRunTokensTip(r) {
+      const b = r && r.token_breakdown;
+      const used = Number(r && r.tokens_used);
+      if (!b || typeof b !== "object") {
+        return Number.isFinite(used) && used > 0 ? `共 ${formatThousands(used)} tokens` : "暂无 Token 数据";
+      }
+      const est = !!b.estimated;
+      const p = est ? "~" : "";
+      const parts = [];
+      const add = (label, v) => {
+        const n = Number(v);
+        if (v !== null && v !== undefined && Number.isFinite(n) && n > 0) parts.push(`${label} ${p}${formatThousands(n)}`);
+      };
+      add("输入", b.input);
+      add("输出", b.output);
+      add("缓存", b.cache_read);
+      const total = Number(b.total !== undefined && b.total !== null ? b.total : used);
+      const head = est ? "按字符数估算" : "精确统计";
+      const segs = [head];
+      if (parts.length) segs.push(parts.join(" / "));
+      if (Number.isFinite(total) && total > 0) segs.push(`合计 ${p}${formatThousands(total)}`);
+      if (b.model) segs.push(String(b.model));
+      return segs.join(" · ");
+    }
+
     function formatLockScope(scope) {
       const list = Array.isArray(scope) ? scope.filter(Boolean) : [];
       if (!list.length) return `<span class="hint">未声明锁范围</span>`;
@@ -1626,6 +1670,9 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
         const durText = (r.duration_seconds !== undefined && r.duration_seconds !== null && r.duration_seconds !== "")
           ? `${Number(r.duration_seconds).toFixed(1)}s`
           : (isRunning ? "计时中..." : "-");
+        const tokenText = formatRunTokens(r);
+        const tokenTip = formatRunTokensTip(r);
+        const tokenEstimated = !!(r.token_breakdown && r.token_breakdown.estimated);
         const openState = OPEN_RUN_LOGS.get(runKey);
         const filesHtml = exclusiveFiles.length
           ? exclusiveFiles.slice(0, 2).map(f => {
@@ -1659,6 +1706,7 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
               <span>Agent <b>${escapeHtml(r.agent || "未分配")}</b>${r.agent === "antigravity_subagent" ? ` <span class="subagent-tag">内置子Agent</span>` : ""}</span>
               <span>能力 <b class="mono">${escapeHtml(r.capability || r.role || "-")}</b></span>
               <span>耗时 <b>${escapeHtml(durText)}</b></span>
+              ${tokenText !== null ? `<span title="${escapeHtml(tokenTip)}">Token <b class="num"${tokenEstimated ? ` style="color:var(--ink2);font-weight:400"` : ""}>${escapeHtml(tokenText)}</b></span>` : ""}
               ${r.pid ? `<span>PID <b class="num">${escapeHtml(r.pid)}</b></span>` : ""}
             </div>
             <div class="files">${filesHtml}</div>

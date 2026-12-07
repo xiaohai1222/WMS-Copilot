@@ -414,8 +414,10 @@ def record_subagent_stop(
     status: str = "done",
     error: str = "",
     finished_ts: float | None = None,
+    tokens_used: int | None = None,
+    token_breakdown: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """更新子 Agent 结束状态、耗时与错误信息，并在 .log 与 live.log 追加收口行。"""
+    """更新子 Agent 结束状态、耗时、Token 消耗与错误信息，并在 .log 与 live.log 追加收口行。"""
     clean_run_id = str(run_id or "").strip()
     if not clean_run_id:
         return None
@@ -451,6 +453,10 @@ def record_subagent_stop(
                 merged["finished_at"] = finished_at
                 if clean_error:
                     merged["error"] = clean_error
+                if tokens_used is not None:
+                    merged["tokens_used"] = tokens_used
+                if token_breakdown is not None:
+                    merged["token_breakdown"] = dict(token_breakdown)
                 runs[idx] = merged
                 updated_entry = dict(merged)
                 break
@@ -460,20 +466,21 @@ def record_subagent_stop(
         _write_active_runs_state(runs, plan_id=current.get("plan_id"))
 
     duration_seconds = updated_entry["duration_seconds"]
+    tok_suffix = _format_tokens_suffix(tokens_used, token_breakdown)
     err_suffix = f" | error={clean_error}" if clean_error else ""
     log_file = str(updated_entry.get("log_file") or "").strip()
     if log_file:
         footer = (
             f"\n-------------------- [{finished_at}] "
             f"{'子 Agent 执行完成' if final_status == 'done' else '子 Agent 执行失败'} "
-            f"耗时 {duration_seconds}s{err_suffix} --------------------\n"
+            f"耗时 {duration_seconds}s{tok_suffix}{err_suffix} --------------------\n"
         )
         _append_subagent_log(log_file, footer)
 
     role_label = str(updated_entry.get("task_id") or updated_entry.get("title") or "subagent")
     _append_live_log(
         f"[{finished_at}] [subagent:stop] run_id={clean_run_id} role={role_label} "
-        f"status={final_status} duration={duration_seconds}s{err_suffix}\n"
+        f"status={final_status} duration={duration_seconds}s{tok_suffix}{err_suffix}\n"
     )
     return updated_entry
 
@@ -1727,29 +1734,175 @@ def _terminate_process_tree(proc: subprocess.Popen | None) -> None:
         pass
 
 
+# 严格整行匹配：仅「独立一行 tokens used」且下一行为纯数字（可带千分位）才算结束态，
+# 避免源码行号（如 1732:）、引号、代码片段误触发。
 _CODEX_TOKENS_USED_RE = re.compile(
-    r"tokens used[^\n]*\n[^\n]*\d",
-    re.IGNORECASE,
+    r"(?m)^[ \t]*tokens used[ \t]*\r?\n[ \t]*([\d,]+)[ \t]*$"
 )
 _CODEX_WRAP_UP_IDLE_SECONDS = 15.0
 _CODEX_NETWORK_FAIL_IDLE_SECONDS = 15.0
-_CODEX_NETWORK_STALL_MARKERS = (
-    "ERROR: Reconnecting... waiting for network",
-    "ERROR: Reconnecting... 5/5",
+_CODEX_NETWORK_STALL_RE = re.compile(
+    r"(?m)^[ \t]*ERROR:\s*Reconnecting\.\.\.(?:\s*waiting for network|\s*5/5(?:\b[^\n]*)?)[ \t]*$"
 )
 
 
 def _codex_tokens_used_seen(chunks: list[str]) -> bool:
+    """仅检查尾部最近输出是否处于 Codex 结束态（独立行 tokens used + 数值）。"""
     if not chunks:
         return False
-    return bool(_CODEX_TOKENS_USED_RE.search("".join(chunks[-64:])))
+    tail = "".join(chunks[-16:])[-512:].replace("\r\n", "\n")
+    return bool(_CODEX_TOKENS_USED_RE.search(tail))
+
+
+def _extract_stream_json_result(
+    output_text: str,
+) -> tuple[str | None, dict | None, str | None]:
+    """从 stream-json 输出逐行提取 model、最终 result 文本与 usage 字典。"""
+    if not output_text:
+        return None, None, None
+    result_text: str | None = None
+    usage_dict: dict | None = None
+    model_name: str | None = None
+    for raw_line in output_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except (json.JSONDecodeError, ValueError, TypeError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if obj.get("type") == "system" and obj.get("subtype") == "init":
+            model = obj.get("model")
+            if isinstance(model, str):
+                model_name = model
+        elif obj.get("type") == "result":
+            res = obj.get("result")
+            result_text = res if isinstance(res, str) else None
+            usage = obj.get("usage")
+            usage_dict = usage if isinstance(usage, dict) else None
+    return result_text, usage_dict, model_name
+
+
+_USAGE_TOTAL_RE = re.compile(r'"total_tokens"\s*:\s*(\d+)')
+_USAGE_INPUT_RE = re.compile(r'"input_tokens"\s*:\s*(\d+)')
+_USAGE_OUTPUT_RE = re.compile(r'"output_tokens"\s*:\s*(\d+)')
+
+
+def _estimate_text_tokens(text: str) -> int:
+    """中英混排估算：非 ASCII 字符按 1.5 token/字，ASCII 按 0.25 token/字符；非空至少 1。"""
+    if not text:
+        return 0
+    non_ascii = sum(1 for ch in text if ord(ch) > 127)
+    ascii_count = len(text) - non_ascii
+    return max(1, int(math.ceil(non_ascii * 1.5 + ascii_count * 0.25)))
+
+
+def _extract_cli_token_usage(
+    agent_id: str, output_text: str, prompt_text: str = ""
+) -> tuple[int | None, dict | None]:
+    """提取单次 CLI 的 Token 消耗：Codex 精确值 > 输出 usage JSON > 中英混排估算。"""
+    output_text = output_text or ""
+    prompt_text = prompt_text or ""
+    if agent_id == "codex":
+        matches = list(_CODEX_TOKENS_USED_RE.finditer(output_text.replace("\r\n", "\n")))
+        if matches:
+            try:
+                total = int(matches[-1].group(1).replace(",", ""))
+            except ValueError:
+                total = None
+            if total is not None:
+                return total, {"total": total, "estimated": False, "source": "codex_stdout"}
+    else:
+        _, usage_dict, model_name = _extract_stream_json_result(output_text)
+        if isinstance(usage_dict, dict):
+            try:
+                inp = int(usage_dict.get("inputTokens") or usage_dict.get("input_tokens") or 0)
+                out = int(usage_dict.get("outputTokens") or usage_dict.get("output_tokens") or 0)
+                cache_read = int(
+                    usage_dict.get("cacheReadTokens") or usage_dict.get("cache_read_tokens") or 0
+                )
+                cache_write = int(
+                    usage_dict.get("cacheWriteTokens") or usage_dict.get("cache_write_tokens") or 0
+                )
+            except (TypeError, ValueError):
+                inp = out = cache_read = cache_write = 0
+            total = inp + out + cache_read + cache_write
+            if total > 0:
+                return total, {
+                    "input": inp,
+                    "output": out,
+                    "cache_read": cache_read,
+                    "cache_write": cache_write,
+                    "total": total,
+                    "estimated": False,
+                    "source": "cursor_stream_json",
+                    **({"model": model_name} if model_name else {}),
+                }
+        totals = _USAGE_TOTAL_RE.findall(output_text)
+        if totals:
+            total = int(totals[-1])
+            return total, {"total": total, "estimated": False, "source": "usage_json"}
+        ins = _USAGE_INPUT_RE.findall(output_text)
+        outs = _USAGE_OUTPUT_RE.findall(output_text)
+        if ins and outs:
+            inp, out = int(ins[-1]), int(outs[-1])
+            return inp + out, {
+                "input": inp,
+                "output": out,
+                "total": inp + out,
+                "estimated": False,
+                "source": "usage_json",
+            }
+    if prompt_text or output_text:
+        inp = _estimate_text_tokens(prompt_text)
+        out = _estimate_text_tokens(output_text)
+        return inp + out, {
+            "input": inp,
+            "output": out,
+            "total": inp + out,
+            "estimated": True,
+            "source": "estimated",
+        }
+    return None, None
+
+
+def _format_tokens_suffix(tokens_used: int | None, token_breakdown: dict | None) -> str:
+    """生成日志 footer 的 ' | tokens=6,401' 片段（估算值带 ~ 前缀）。"""
+    if tokens_used is None:
+        return ""
+    prefix = "~" if (token_breakdown or {}).get("estimated") else ""
+    return f" | tokens={prefix}{int(tokens_used):,}"
 
 
 def _codex_network_stalled(chunks: list[str]) -> bool:
     if not chunks:
         return False
-    text = "".join(chunks[-64:])
-    return any(marker in text for marker in _CODEX_NETWORK_STALL_MARKERS)
+    tail = "".join(chunks[-16:])[-512:].replace("\r\n", "\n")
+    return bool(_CODEX_NETWORK_STALL_RE.search(tail))
+
+
+def _resolve_windows_ps1_command(
+    cmd: list[str], *, is_windows: bool | None = None
+) -> list[str]:
+    """Windows 下将 cursor-agent.CMD 转为直调同目录 cursor-agent.ps1。"""
+    win = (os.name == "nt") if is_windows is None else is_windows
+    if win and cmd:
+        first = Path(cmd[0])
+        if first.name.lower() == "cursor-agent.cmd":
+            ps1_path = first.with_name("cursor-agent.ps1")
+            if ps1_path.is_file():
+                return [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(ps1_path),
+                    *cmd[1:],
+                ]
+    return cmd
 
 
 def execute_dispatch(
@@ -1849,6 +2002,7 @@ def execute_dispatch(
         ]
         if cmd and cmd[0] == target_agent and binary_path:
             cmd[0] = binary_path
+        cmd = _resolve_windows_ps1_command(cmd)
         return use_stdin_prompt, cmd
 
     eff_timeout = timeout or int(routing.get("default_timeout_seconds", 600))
@@ -1933,12 +2087,15 @@ def execute_dispatch(
     output_chunks: list[str] = []
     timed_out = False
     stalled = False
+    codex_network_stalled = False
     codex_wrapped_up = False
     proc = None
     out_of_scope_files: list[str] = []
     returncode = -1
     duration = 0.0
     spawn_error: str | None = None
+    tokens_used: int | None = None
+    token_breakdown: dict | None = None
     last_output_ts = None
     wt_path: Path | None = None
     wt_branch: str | None = None
@@ -2070,7 +2227,8 @@ def execute_dispatch(
                     next_heartbeat = now + 10
                 elapsed = now - execution_start
                 idle = now - last_output
-                if target_agent == "codex" and not codex_seen_tokens:
+                if target_agent == "codex":
+                    # 每轮动态检测尾部结束态：后续出现新输出则自然不再匹配，不永久锁死
                     codex_seen_tokens = _codex_tokens_used_seen(output_chunks)
                 codex_network_stall = (
                     target_agent == "codex" and _codex_network_stalled(output_chunks)
@@ -2095,6 +2253,7 @@ def execute_dispatch(
                     # 网络断连重连卡死：快速失败触发 Failover，无需干等 180s
                     timed_out = False
                     stalled = True
+                    codex_network_stalled = True
                     _terminate_process_tree(proc)
                     with contextlib.suppress(Exception):
                         proc.wait(timeout=5)
@@ -2125,10 +2284,15 @@ def execute_dispatch(
 
             duration = round(time.time() - started, 2)
             ended_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            tokens_used, token_breakdown = _extract_cli_token_usage(
+                target_agent, "".join(output_chunks), final_prompt
+            )
+            done_label = "执行完成(自动收口)" if codex_wrapped_up else "执行完成"
+            stalled_label = "网络断连卡死" if codex_network_stalled else "无输出卡死"
             footer = (
                 f"\n-------------------- [{ended_str}] "
-                f"{'无输出卡死' if stalled else '执行超时' if timed_out else ('执行完成' if returncode == 0 else f'执行异常(exit={returncode})')} "
-                f"耗时 {duration}s --------------------\n"
+                f"{stalled_label if stalled else '执行超时' if timed_out else (done_label if returncode == 0 else f'执行异常(exit={returncode})')} "
+                f"耗时 {duration}s{_format_tokens_suffix(tokens_used, token_breakdown)} --------------------\n"
             )
             run_fp.write(footer)
             run_fp.flush()
@@ -2152,6 +2316,11 @@ def execute_dispatch(
             "done" if returncode == 0 else "failed"
         )
         ended_now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        full_output = "".join(output_chunks)
+        if tokens_used is None and full_output:
+            tokens_used, token_breakdown = _extract_cli_token_usage(
+                target_agent, full_output, final_prompt
+            )
         wt_update: dict[str, Any] = {}
         if use_worktree and wt_path is not None and returncode == 0:
             changed_files = _worktree_changed_files(wt_path)
@@ -2184,6 +2353,8 @@ def execute_dispatch(
                 "ended_at": ended_now,
                 "duration_seconds": duration,
                 "returncode": returncode,
+                "tokens_used": tokens_used,
+                "token_breakdown": token_breakdown,
             },
         )
         _upsert_active_run(
@@ -2193,6 +2364,8 @@ def execute_dispatch(
                 "ended_at": ended_now,
                 "duration_seconds": duration,
                 "returncode": returncode,
+                "tokens_used": tokens_used,
+                "token_breakdown": token_breakdown,
                 "out_of_scope_files": out_of_scope_files,
                 "last_output_ts": last_output_ts,
                 **wt_update,
@@ -2201,7 +2374,6 @@ def execute_dispatch(
             plan_id=plan_id,
         )
 
-    full_output = "".join(output_chunks)
     if spawn_error:
         return 1, {
             "ok": False,
@@ -2214,6 +2386,8 @@ def execute_dispatch(
             "returncode": returncode,
             "error": f"进程启动失败: {spawn_error}",
             "duration_seconds": duration,
+            "tokens_used": tokens_used,
+            "token_breakdown": token_breakdown,
             "log_file": str(log_path),
             "output_tail": full_output.strip()[-2000:],
             "out_of_scope_files": out_of_scope_files,
@@ -2226,9 +2400,12 @@ def execute_dispatch(
             "ok": False, "mode": "dispatch_cli", "run_id": run_id,
             "role": role, "task_id": task_id, "plan_id": plan_id,
             "assigned_to": target_agent, "returncode": returncode,
-            "error_code": "STALLED_NO_OUTPUT",
-            "error": f"连续 {idle_timeout:g} 秒无输出",
-            "duration_seconds": duration, "log_file": str(log_path),
+            "error_code": "CODEX_NETWORK_STALL" if codex_network_stalled else "STALLED_NO_OUTPUT",
+            "error": "Codex 网络断连重连卡死" if codex_network_stalled else f"连续 {idle_timeout:g} 秒无输出",
+            "duration_seconds": duration,
+            "tokens_used": tokens_used,
+            "token_breakdown": token_breakdown,
+            "log_file": str(log_path),
             "output_tail": "".join(tail_lines).rstrip(),
             "out_of_scope_files": out_of_scope_files,
         }
@@ -2245,12 +2422,18 @@ def execute_dispatch(
             "returncode": returncode,
             "error": f"执行超时（超过 {eff_timeout} 秒）",
             "duration_seconds": duration,
+            "tokens_used": tokens_used,
+            "token_breakdown": token_breakdown,
             "log_file": str(log_path),
             "output_tail": full_output.strip()[-2000:],
             "out_of_scope_files": out_of_scope_files,
         }
 
-    tail = full_output.strip()[-2500:]
+    result_text, _, _ = _extract_stream_json_result(full_output)
+    if result_text and result_text.strip():
+        tail = result_text.strip()[-2500:]
+    else:
+        tail = full_output.strip()[-2500:]
     if returncode != 0 and is_rate_limit_error(full_output[-4000:]):
         cooldown_until = set_cooldown(target_agent)
         _append_live_log(f"[{role}->{target_agent}] 命中限流/额度错误，进入冷却至 {dt.datetime.fromtimestamp(cooldown_until):%H:%M:%S}\n")
@@ -2267,6 +2450,8 @@ def execute_dispatch(
             "cooldown_until": cooldown_until,
             "error": f"{target_agent} 触发 429/quota/rate limit，已冷却 {DEFAULT_COOLDOWN_SECONDS // 60} 分钟",
             "duration_seconds": duration,
+            "tokens_used": tokens_used,
+            "token_breakdown": token_breakdown,
             "log_file": str(log_path),
             "output_tail": tail,
             "out_of_scope_files": out_of_scope_files,
@@ -2281,6 +2466,8 @@ def execute_dispatch(
         "assigned_to": target_agent,
         "returncode": returncode,
         "duration_seconds": duration,
+        "tokens_used": tokens_used,
+        "token_breakdown": token_breakdown,
         "log_file": str(log_path),
         "output_tail": tail,
         "out_of_scope_files": out_of_scope_files,
@@ -3392,6 +3579,113 @@ def cmd_run_plan(args: argparse.Namespace) -> int:
     return code
 
 
+def summarize_runs(last: int = 10) -> dict[str, Any]:
+    """汇总最近 N 条运行记录的耗时与 Token 消耗。"""
+    eff_last = max(0, int(last))
+    data = load_active_runs(limit=eff_last)
+    items: list[dict[str, Any]] = []
+    total_duration = 0.0
+    total_tokens = 0
+    exact_tokens = 0
+    estimated_tokens = 0
+    has_estimated = False
+    has_tokens = False
+
+    for run in data.get("runs") or []:
+        dur_raw = run.get("duration_seconds")
+        dur: float | None = None
+        if isinstance(dur_raw, (int, float)) and not isinstance(dur_raw, bool):
+            dur = round(float(dur_raw), 2)
+            total_duration += dur
+
+        tok_raw = run.get("tokens_used")
+        breakdown = run.get("token_breakdown") if isinstance(run.get("token_breakdown"), dict) else None
+        tok: int | None = None
+        is_est = bool(breakdown and breakdown.get("estimated"))
+        if isinstance(tok_raw, (int, float)) and not isinstance(tok_raw, bool):
+            tok = int(tok_raw)
+            has_tokens = True
+            total_tokens += tok
+            if is_est:
+                estimated_tokens += tok
+                has_estimated = True
+            else:
+                exact_tokens += tok
+
+        model_val = str(
+            run.get("model")
+            or (breakdown.get("model") if breakdown else "")
+            or "-"
+        ).strip() or "-"
+        tok_display = (
+            f"{'~' if is_est else ''}{tok:,}"
+            if tok is not None
+            else "-"
+        )
+        items.append(
+            {
+                "run_id": run.get("run_id"),
+                "task_id": run.get("task_id"),
+                "title": run.get("title"),
+                "role": run.get("role") or run.get("capability"),
+                "agent": run.get("agent"),
+                "model": model_val,
+                "status": run.get("status"),
+                "started_at": run.get("started_at"),
+                "duration_seconds": dur,
+                "tokens_used": tok,
+                "token_breakdown": breakdown,
+                "estimated": is_est,
+                "tokens_display": tok_display,
+            }
+        )
+
+    total_tok_display = (
+        f"{'~' if has_estimated else ''}{total_tokens:,}"
+        if has_tokens
+        else "-"
+    )
+    return {
+        "ok": True,
+        "limit": eff_last,
+        "count": len(items),
+        "total_duration_seconds": round(total_duration, 2),
+        "total_tokens": total_tokens if has_tokens else None,
+        "exact_tokens": exact_tokens,
+        "estimated_tokens": estimated_tokens,
+        "has_estimated": has_estimated,
+        "total_tokens_display": total_tok_display,
+        "runs": items,
+    }
+
+
+def cmd_summary(args: argparse.Namespace) -> int:
+    res = summarize_runs(last=args.last)
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    runs = res["runs"]
+    if not runs:
+        print("（暂无执行记录）")
+        return 0
+
+    print(f"=== 最近 {len(runs)} 条执行耗时与 Token 消耗汇总 ===")
+    for idx, item in enumerate(runs, 1):
+        label = item.get("task_id") or item.get("title") or item.get("run_id") or "-"
+        dur_str = f"{item['duration_seconds']:.2f}s" if item["duration_seconds"] is not None else "-"
+        print(
+            f"  #{idx} | {item.get('agent') or '-'} | {item.get('model') or '-'} | "
+            f"{label} | status={item.get('status') or '-'} | 耗时 {dur_str} | tokens={item['tokens_display']}"
+        )
+    print(
+        f"合计: {res['count']} 条 | 总耗时 {res['total_duration_seconds']:.2f}s | "
+        f"总 Token {res['total_tokens_display']}"
+        + (f"（精确 {res['exact_tokens']:,} + 估算 ~{res['estimated_tokens']:,}）" if res["has_estimated"] else "")
+    )
+    return 0
+
+
 def cmd_handoff(args: argparse.Namespace) -> int:
     res = write_handoff(note=args.note, host=args.host)
     print(f"已写入交接快照: {res['path']}")
@@ -3499,6 +3793,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ho.add_argument("--host", default=None, help="总控主体 ID")
     p_ho.add_argument("--note", required=True, help="交接说明")
     p_ho.set_defaults(func=cmd_handoff)
+
+    p_sum = sub.add_parser("summary", help="汇总最近任务耗时与 Token 消耗")
+    p_sum.add_argument("--last", type=int, default=10, help="显示最近 N 条记录（默认 10）")
+    p_sum.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_sum.set_defaults(func=cmd_summary)
 
     return parser
 
