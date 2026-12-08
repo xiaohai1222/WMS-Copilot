@@ -1283,6 +1283,13 @@ class HubUIHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/handoff":
+                content = body.get("content")
+                if isinstance(content, str):
+                    hub.HANDOFF_PATH.parent.mkdir(parents=True, exist_ok=True)
+                    hub.HANDOFF_PATH.write_bytes(content.encode("utf-8"))
+                    self._send_json(200, {"ok": True, "content": content, "path": str(hub.HANDOFF_PATH)})
+                    return
+
                 note = str(body.get("note") or "").strip()
                 if not note:
                     self._send_json(400, {"ok": False, "error": "交接说明不能为空"})
