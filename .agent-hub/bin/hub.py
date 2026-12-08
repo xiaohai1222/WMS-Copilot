@@ -53,7 +53,84 @@ RUNS_DIR = HUB_DIR / "runs"
 LIVE_LOG_PATH = RUNS_DIR / "live.log"
 ACTIVE_RUN_PATH = RUNS_DIR / "active_run.json"
 ACTIVE_RUNS_PATH = RUNS_DIR / "active_runs.json"
+PROGRESS_DIR = RUNS_DIR / "progress"
+PROGRESS_STALE_SECONDS = 90
+AGY_BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
+AGY_LIVE_WINDOW_SECONDS = 900  # 只扫描 15 分钟内有活动的会话
+AGY_TRANSCRIPT_LIVE_SECONDS = 180  # transcript 近 3 分钟有写入才视为活跃
+AGY_TRANSCRIPT_SLICE_BYTES = 32 * 1024  # 严禁全量读大 transcript，只取首尾各 32KB
+AGY_SEND_MESSAGE_IDLE_SECONDS = 5  # send_message 后空闲超过该秒数视为已收工
+AGY_TASK_LOG_RECENT_SECONDS = 120  # 无 update_steps 时，需近 2 分钟 task 日志才算真任务
+AGY_MANUAL_STOP_IDLE_SECONDS = 45  # 无活跃 task 日志且 transcript 超此时长未更新 → 视为已停止
+AGY_PROGRESS_TITLE_MAX_CHARS = 16
+SUBAGENT_UNBOUND_IDLE_SECONDS = 120
 WORKTREES_DIR = HUB_DIR / "worktrees"
+_PROGRESS_MISSING = object()
+_PROGRESS_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+_PROGRESS_STATUSES = frozenset({"running", "done", "failed"})
+_AGY_USER_REQUEST_RE = re.compile(
+    r"<USER_REQUEST>\s*(.+?)\s*</USER_REQUEST>",
+    re.DOTALL | re.IGNORECASE,
+)
+_AGY_INVOKE_SUBAGENT_RE = re.compile(
+    r"invoke_subagent[^\"\n]{0,80}|\"name\"\s*:\s*\"invoke_subagent\"",
+    re.IGNORECASE,
+)
+_AGY_STOP_SIGNAL_RE = re.compile(
+    r"(?i)("
+    r"\bcancel(?:led|ed)?\b|\binterrupted?\b|\bstopped\b|"
+    r"user[_ -]?cancel|stop[_ -]?reason|generation[_ -]?stopped|request[_ -]?cancel(?:led|ed)?|"
+    r"手动停止|已取消|用户中断|停止生成|取消生成"
+    r")"
+)
+_AGY_LOW_LEVEL_TOOL_NAMES = frozenset(
+    {
+        "read_file",
+        "write_to_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "send_message",
+        "update_steps",
+        "update_focus",
+        "run_command",
+        "run_terminal_command",
+        "grep_search",
+        "find_by_name",
+        "list_dir",
+        "view_file",
+        "view_file_outline",
+        "search_in_file",
+        "browser_subagent",
+        "invoke_subagent",
+        "task_log",
+        "antigravity",
+        "write_to_notebook",
+        "read_terminal",
+        "command_status",
+    }
+)
+_HUMAN_TITLE_BOILERPLATE_RE = re.compile(
+    r"(?:"
+    r"你是\s*\[[^\]]*\]\s*(?:后端|前端)?工程师|"
+    r"任务目标\s*[：:]|"
+    r"请严格只在你负责的文件范围内改动\s*[：:]?|"
+    r"请严格只在以下[^，。\n]{0,40}?owned-files[^，。\n]{0,40}|"
+    r"\[Agent Hub 自动派单约束\]|"
+    r"分配角色\s*[：:]|"
+    r"允许修改的目录边界[^，。\n]{0,40}|"
+    r"本次子任务独占修改文件[^，。\n]{0,40}|"
+    r"--owned-files\b[^，。\n]{0,80}"
+    r")",
+    re.IGNORECASE,
+)
+_HUMAN_TITLE_CODEISH_RE = re.compile(
+    r"(?:"
+    r"`[^`\n]{1,120}`|"
+    r"s\*\(\.\+\?\)\\s\*|"
+    r"(?:\\\\)+[A-Za-z()[\]{}.*+?^$|\\]+|"
+    r"\\[sSdDwW.()[\]{}+*?^$|]+"
+    r")"
+)
 
 _WORKTREE_JUNCTION_RELS = (
     "apps/web/node_modules",
@@ -281,6 +358,1324 @@ def prune_runs(mode: str = "stale") -> dict:
             or str(run.get("run_id") or "").startswith(prefixes)
         )
     return {"ok": True, "mode": mode, "deleted": len(removed), "deleted_run_ids": removed}
+
+
+def sanitize_progress_id(raw_id: str) -> str:
+    """校验进度任务 ID，仅允许 [A-Za-z0-9._-] 且长度 1~80，防止路径穿越。"""
+    text = str(raw_id or "").strip()
+    if not text or not _PROGRESS_ID_RE.fullmatch(text):
+        raise ValueError(f"非法进度任务 ID: {raw_id!r}")
+    return text
+
+
+def _progress_file_path(safe_id: str) -> Path:
+    return PROGRESS_DIR / f"{safe_id}.json"
+
+
+def _coerce_progress_percent(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("percent 不能为布尔值")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"非法 percent: {value!r}") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"非法 percent: {value!r}")
+    return max(0.0, min(100.0, num))
+
+
+def _coerce_progress_eta(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("eta_seconds 不能为布尔值")
+    try:
+        num = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"非法 eta_seconds: {value!r}") from exc
+    return max(0, num)
+
+
+def _normalize_progress_log_tail(raw: Any, *, max_lines: int = 10) -> list[str]:
+    lines: list[str] = []
+    if isinstance(raw, list):
+        for item in raw:
+            text = str(item if item is not None else "").rstrip("\r\n")
+            if text:
+                lines.append(text)
+    elif raw is None:
+        lines = []
+    else:
+        text = str(raw).replace("\r\n", "\n").replace("\r", "\n")
+        lines = [ln for ln in text.split("\n") if ln]
+    if max_lines > 0 and len(lines) > max_lines:
+        return lines[-max_lines:]
+    return lines
+
+
+def _read_text_tail_lines(path: Path, max_lines: int = 5) -> list[str]:
+    if max_lines <= 0 or not path.exists() or not path.is_file():
+        return []
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    # 保留文件末尾空行语义时去掉最终因 split 产生的多余空串
+    if lines and lines[-1] == "":
+        lines = lines[:-1]
+    return lines[-max_lines:] if lines else []
+
+
+def _load_progress_payload(path: Path) -> dict[str, Any] | None:
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    return loaded
+
+
+def upsert_progress(
+    task_id: str,
+    *,
+    title: Any = _PROGRESS_MISSING,
+    executor: Any = _PROGRESS_MISSING,
+    status: Any = _PROGRESS_MISSING,
+    percent: Any = _PROGRESS_MISSING,
+    stage: Any = _PROGRESS_MISSING,
+    detail: Any = _PROGRESS_MISSING,
+    eta_seconds: Any = _PROGRESS_MISSING,
+    sub_items: Any = _PROGRESS_MISSING,
+    log_line: str | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """写入或更新 runs/progress/<id>.json（原子写）；已存在时保留原 started_at。"""
+    safe_id = sanitize_progress_id(task_id)
+    ts = float(now) if now is not None else time.time()
+    path = _progress_file_path(safe_id)
+    existing = _load_progress_payload(path) if path.exists() else None
+
+    if existing:
+        started_at = existing.get("started_at")
+        try:
+            started_at = float(started_at)
+        except (TypeError, ValueError):
+            started_at = ts
+        log_tail = _normalize_progress_log_tail(existing.get("log_tail"), max_lines=10)
+        payload: dict[str, Any] = {
+            "id": safe_id,
+            "title": str(existing.get("title") or safe_id),
+            "executor": str(existing.get("executor") or ""),
+            "source": "reported",
+            "status": str(existing.get("status") or "running"),
+            "percent": existing.get("percent", None),
+            "stage": str(existing.get("stage") or ""),
+            "detail": str(existing.get("detail") or ""),
+            "eta_seconds": existing.get("eta_seconds", None),
+            "sub_items": list(existing.get("sub_items") or [])
+            if isinstance(existing.get("sub_items"), list)
+            else [],
+            "log_tail": log_tail,
+            "started_at": started_at,
+            "updated_at": ts,
+        }
+        try:
+            payload["percent"] = _coerce_progress_percent(payload.get("percent"))
+        except ValueError:
+            payload["percent"] = None
+        try:
+            payload["eta_seconds"] = _coerce_progress_eta(payload.get("eta_seconds"))
+        except ValueError:
+            payload["eta_seconds"] = None
+        if payload["status"] not in _PROGRESS_STATUSES:
+            payload["status"] = "running"
+    else:
+        payload = {
+            "id": safe_id,
+            "title": safe_id,
+            "executor": "",
+            "source": "reported",
+            "status": "running",
+            "percent": None,
+            "stage": "",
+            "detail": "",
+            "eta_seconds": None,
+            "sub_items": [],
+            "log_tail": [],
+            "started_at": ts,
+            "updated_at": ts,
+        }
+
+    if title is not _PROGRESS_MISSING:
+        payload["title"] = str(title if title is not None else "").strip() or safe_id
+    if executor is not _PROGRESS_MISSING:
+        payload["executor"] = str(executor if executor is not None else "").strip()
+    if status is not _PROGRESS_MISSING:
+        status_text = str(status or "").strip().lower()
+        if status_text not in _PROGRESS_STATUSES:
+            raise ValueError(f"非法 status: {status!r}（仅支持 running/done/failed）")
+        payload["status"] = status_text
+    if percent is not _PROGRESS_MISSING:
+        payload["percent"] = _coerce_progress_percent(percent)
+    if stage is not _PROGRESS_MISSING:
+        payload["stage"] = str(stage if stage is not None else "").strip()
+    if detail is not _PROGRESS_MISSING:
+        payload["detail"] = str(detail if detail is not None else "").strip()
+    if eta_seconds is not _PROGRESS_MISSING:
+        payload["eta_seconds"] = _coerce_progress_eta(eta_seconds)
+    if sub_items is not _PROGRESS_MISSING:
+        if sub_items is None:
+            payload["sub_items"] = []
+        elif not isinstance(sub_items, list):
+            raise ValueError("sub_items 必须为 list")
+        else:
+            payload["sub_items"] = list(sub_items)
+    if log_line is not None:
+        line = str(log_line).rstrip("\r\n")
+        if line:
+            tail = list(payload.get("log_tail") or [])
+            tail.append(line)
+            payload["log_tail"] = _normalize_progress_log_tail(tail, max_lines=10)
+
+    payload["source"] = "reported"
+    payload["id"] = safe_id
+    payload["updated_at"] = ts
+    _save_json_atomic(path, payload)
+    return dict(payload)
+
+
+def _remove_active_run_by_id(raw_id: str) -> bool:
+    """从 active_runs.json 原子移除 run_id/id 匹配的条目。调用方勿持锁。"""
+    target = str(raw_id or "").strip()
+    if not target:
+        return False
+    with _active_runs_file_lock():
+        state = _read_active_runs_raw()
+        runs = list(state.get("runs") or [])
+        kept: list[dict[str, Any]] = []
+        found = False
+        for run in runs:
+            if not isinstance(run, dict):
+                continue
+            rid = str(run.get("run_id") or "").strip()
+            iid = str(run.get("id") or "").strip()
+            if rid == target or iid == target:
+                found = True
+                continue
+            kept.append(run)
+        if not found:
+            return False
+        _write_active_runs_state(kept, plan_id=state.get("plan_id"))
+        return True
+
+
+def clear_progress(task_id: str | None = None) -> int:
+    """删除指定进度，或清理 status 为 done/failed 的已完成项。返回删除数量。
+
+    指定 task_id 时：先删 progress/<id>.json；若 ID 含冒号或进度文件不存在，
+    再尝试从 active_runs.json 按 run_id/id 移除僵尸记录（冒号 ID 不被 sanitize 挡掉）。
+    """
+    PROGRESS_DIR.mkdir(parents=True, exist_ok=True)
+    if task_id is not None and str(task_id).strip():
+        raw = str(task_id).strip()
+        removed = 0
+        progress_missing = True
+        if ":" in raw:
+            # 含冒号的 run_id（如 subagent:call_xxx）不能走 sanitize，直接查 active_runs
+            progress_missing = True
+        else:
+            safe_id = sanitize_progress_id(raw)
+            path = _progress_file_path(safe_id)
+            if path.exists():
+                try:
+                    path.unlink()
+                    removed = 1
+                    progress_missing = False
+                except OSError:
+                    progress_missing = True
+            else:
+                progress_missing = True
+
+        if ":" in raw or progress_missing:
+            if _remove_active_run_by_id(raw):
+                return 1
+            return removed
+        return removed
+
+    removed = 0
+    for path in sorted(PROGRESS_DIR.glob("*.json")):
+        payload = _load_progress_payload(path)
+        status = str((payload or {}).get("status") or "").strip().lower()
+        if status not in {"done", "failed"}:
+            continue
+        try:
+            path.unlink()
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def _annotate_progress_item(item: dict[str, Any], now: float) -> dict[str, Any]:
+    out = dict(item)
+    try:
+        started_at = float(out.get("started_at"))
+    except (TypeError, ValueError):
+        started_at = now
+        out["started_at"] = started_at
+    try:
+        updated_at = float(out.get("updated_at"))
+    except (TypeError, ValueError):
+        updated_at = started_at
+        out["updated_at"] = updated_at
+
+    elapsed = max(0.0, now - started_at)
+    stale = max(0.0, now - updated_at)
+    status = str(out.get("status") or "").strip().lower() or "running"
+    out["status"] = status
+    out["elapsed_seconds"] = round(elapsed, 3)
+    out["stale_seconds"] = round(stale, 3)
+    out["is_stale"] = bool(status == "running" and stale >= float(PROGRESS_STALE_SECONDS))
+    out["log_tail"] = _normalize_progress_log_tail(out.get("log_tail"), max_lines=10)
+    if not isinstance(out.get("sub_items"), list):
+        out["sub_items"] = []
+    try:
+        out["percent"] = _coerce_progress_percent(out.get("percent"))
+    except ValueError:
+        out["percent"] = None
+    try:
+        out["eta_seconds"] = _coerce_progress_eta(out.get("eta_seconds"))
+    except ValueError:
+        out["eta_seconds"] = None
+    return out
+
+
+def _file_mtime(path: Path) -> float | None:
+    try:
+        return float(path.stat().st_mtime)
+    except OSError:
+        return None
+
+
+def _file_ctime_or_mtime(path: Path) -> float | None:
+    try:
+        st = path.stat()
+        # Windows 上 st_ctime 为创建时间；POSIX 为 inode change time，仍可作下限参考
+        return float(min(st.st_ctime, st.st_mtime))
+    except OSError:
+        return None
+
+
+def _read_bytes_head_tail(path: Path, max_bytes: int = AGY_TRANSCRIPT_SLICE_BYTES) -> tuple[str, str]:
+    """轻量读取文件首尾各最多 max_bytes，避免全量加载大 transcript。"""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return "", ""
+    if size <= 0:
+        return "", ""
+    try:
+        with path.open("rb") as fp:
+            head = fp.read(max_bytes)
+            if size <= max_bytes:
+                text = head.decode("utf-8", errors="replace")
+                return text, text
+            fp.seek(max(0, size - max_bytes))
+            tail = fp.read(max_bytes)
+    except OSError:
+        return "", ""
+    return head.decode("utf-8", errors="replace"), tail.decode("utf-8", errors="replace")
+
+
+def _truncate_log_line(text: str, max_chars: int = 240) -> str:
+    line = str(text or "").rstrip("\r\n")
+    if not line:
+        return ""
+    if len(line) > max_chars:
+        return line[: max_chars - 1] + "…"
+    return line
+
+
+def _normalize_agy_log_tail(raw_lines: list[str], *, max_lines: int = 10) -> list[str]:
+    out: list[str] = []
+    for item in raw_lines:
+        line = _truncate_log_line(item, 240)
+        if line:
+            out.append(line)
+    if max_lines > 0 and len(out) > max_lines:
+        return out[-max_lines:]
+    return out
+
+
+def _read_text_tail_lines_capped(path: Path, max_lines: int = 10, max_bytes: int = 64 * 1024) -> list[str]:
+    """读取文本末尾若干行（限制尾部字节，避免超大日志拖垮看板）。"""
+    if max_lines <= 0 or not path.exists() or not path.is_file():
+        return []
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return []
+    try:
+        with path.open("rb") as fp:
+            if size > max_bytes:
+                fp.seek(max(0, size - max_bytes))
+                raw = fp.read()
+            else:
+                raw = fp.read()
+    except OSError:
+        return []
+    text = raw.decode("utf-8", errors="replace")
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if lines and lines[-1] == "":
+        lines = lines[:-1]
+    # 若从中间切开，丢弃首行残片
+    if size > max_bytes and lines:
+        lines = lines[1:]
+    return _normalize_agy_log_tail(lines, max_lines=max_lines)
+
+
+def _clean_agy_title_fragment(text: str) -> str:
+    cleaned = str(text or "").replace("\\n", "\n").replace("\\r", "\n").replace("\\t", " ")
+    cleaned = cleaned.strip().split("\n", 1)[0].strip()
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" \\\"'")
+    return cleaned
+
+
+def _clean_human_title(raw: str, *, max_chars: int = 36) -> str:
+    """把 Prompt 套话/代码正则清洗成人话短标题。"""
+    text = str(raw or "")
+    if not text.strip():
+        return ""
+    text = (
+        text.replace("\\n", "\n")
+        .replace("\\r", "\n")
+        .replace("\\t", " ")
+        .replace("\r", "\n")
+    )
+    text = _HUMAN_TITLE_BOILERPLATE_RE.sub(" ", text)
+    text = _HUMAN_TITLE_CODEISH_RE.sub(" ", text)
+    # 连续反斜杠或括号正则残片
+    text = re.sub(r"(?:\\{2,}|[()[\]{}]{2,})", " ", text)
+    text = re.sub(r"\s+", " ", text.replace("\n", " ")).strip(" \t\"'`，,。.;；:")
+    if not text:
+        return ""
+    # 若整段仍是底层工具名，不直接吐给前端
+    low = text.strip().lower().replace("-", "_")
+    if low in _AGY_LOW_LEVEL_TOOL_NAMES:
+        return ""
+    limit = max(1, int(max_chars or 36))
+    if len(text) > limit:
+        text = text[:limit].rstrip(" \t\"'`，,。.;；:")
+    return text
+
+
+_PROGRESS_ROLE_LABELS = {
+    "test fixer": "修复单测",
+    "code fixer": "修复代码",
+    "diff auditor": "变更复核",
+    "unit test runner": "运行单测",
+    "codebase researcher": "代码调研",
+    "subagent": "子任务",
+    "running": "进行中",
+    "done": "已完成",
+}
+_PROGRESS_TASK_PREFIX_RE = re.compile(r"^(?:任务[：:]\s*)+")
+_PROGRESS_WAITING_RE = re.compile(r"^waiting\s+for\b[\s:：-]*", re.IGNORECASE)
+_PROGRESS_CHINESE_RE = re.compile(r"[\u3400-\u9fff]")
+
+
+def _strip_progress_task_prefix(raw: str) -> str:
+    return _PROGRESS_TASK_PREFIX_RE.sub("", str(raw or "").strip())
+
+
+def _localize_progress_label(raw: str) -> str:
+    text = _strip_progress_task_prefix(raw)
+    waiting = _PROGRESS_WAITING_RE.match(text)
+    if waiting:
+        text = _strip_progress_task_prefix(text[waiting.end():])
+        intent = _PROGRESS_CHINESE_RE.search(text)
+        if intent:
+            return text[intent.start():]
+    return _PROGRESS_ROLE_LABELS.get(" ".join(text.lower().split()), text)
+
+
+def _format_progress_task_title(raw: str) -> str:
+    """生成不带任务前缀的短标题。"""
+    cleaned = _clean_human_title(
+        _localize_progress_label(raw), max_chars=AGY_PROGRESS_TITLE_MAX_CHARS
+    )
+    return _strip_progress_task_prefix(cleaned) or "进行中"
+
+
+def _select_progress_task_title(candidates: list[str]) -> str:
+    waiting_title = ""
+    for raw in candidates:
+        title = _format_progress_task_title(raw)
+        if title == "进行中":
+            continue
+        text = _strip_progress_task_prefix(raw)
+        if _PROGRESS_WAITING_RE.match(text) and not _PROGRESS_CHINESE_RE.search(text):
+            waiting_title = waiting_title or title
+            continue
+        if waiting_title and not _PROGRESS_CHINESE_RE.search(title):
+            continue
+        return title
+    return waiting_title or "进行中"
+
+
+def _humanize_progress_stage(raw: str, *, fallback: str = "正在处理中") -> str:
+    """阶段文案人话化：过滤工具名与套话。"""
+    cleaned = _clean_human_title(_localize_progress_label(raw))
+    if not cleaned:
+        return fallback
+    low = cleaned.strip().lower().replace("-", "_")
+    if low in _AGY_LOW_LEVEL_TOOL_NAMES:
+        return fallback
+    return cleaned
+
+
+def _unwrap_agy_jsonish(value: Any) -> Any:
+    """展开 Antigravity 常见的「字符串套 JSON / 多余引号」参数。"""
+    cur: Any = value
+    for _ in range(3):
+        if isinstance(cur, str):
+            s = cur.strip()
+            if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
+                s = s[1:-1].strip()
+            if s.startswith("{") or s.startswith("["):
+                try:
+                    cur = json.loads(s)
+                    continue
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    return s
+            return s
+        break
+    return cur
+
+
+def _normalize_agy_step_status(raw: Any) -> str:
+    status = str(raw or "").strip().lower().replace("-", "_")
+    if status in {"done", "completed", "complete", "success", "finished", "skipped", "skip"}:
+        return "done"
+    if status in {"in_progress", "inprogress", "running", "active", "working"}:
+        return "running"
+    return "pending"
+
+
+def _steps_to_sub_items(steps: list[Any]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for step in steps:
+        if isinstance(step, str):
+            title = _clean_human_title(step) or step.strip()[:36]
+            if not title:
+                continue
+            items.append({"name": title, "status": "pending", "percent": 0, "detail": ""})
+            continue
+        if not isinstance(step, dict):
+            continue
+        title = _clean_human_title(
+            str(step.get("title") or step.get("name") or step.get("label") or "").strip()
+        )
+        if not title:
+            continue
+        status = _normalize_agy_step_status(step.get("status"))
+        percent: float | None
+        if status == "done":
+            percent = 100.0
+        elif status == "running":
+            percent = None
+        else:
+            percent = 0.0
+        items.append({"name": title, "status": status, "percent": percent, "detail": ""})
+    return items
+
+
+def _estimate_progress_from_sub_items(
+    sub_items: list[dict[str, Any]],
+    *,
+    elapsed_seconds: float,
+) -> tuple[float | None, int | None]:
+    """无显式 percent 时，按子步骤完成数估算 percent / ETA。"""
+    total = len(sub_items)
+    if total <= 0:
+        return None, None
+    done_count = sum(1 for item in sub_items if str(item.get("status") or "") == "done")
+    percent = round(done_count / total * 100.0, 1)
+    eta_seconds: int | None = None
+    if done_count > 0 and done_count < total and elapsed_seconds > 5:
+        eta_seconds = int(elapsed_seconds / done_count * (total - done_count))
+    return percent, eta_seconds
+
+
+def _iter_agy_transcript_objects(head_text: str, tail_text: str) -> list[dict[str, Any]]:
+    """按时间顺序尽量解析首尾切片中的 JSON 对象（去重）。"""
+    objects: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for blob in (head_text, tail_text):
+        if not blob:
+            continue
+        for raw in blob.replace("\r\n", "\n").split("\n"):
+            line = raw.strip()
+            if not line or line in seen:
+                continue
+            start = line.find("{")
+            end = line.rfind("}")
+            if start < 0 or end <= start:
+                continue
+            snippet = line[start : end + 1]
+            try:
+                obj = json.loads(snippet)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                continue
+            if not isinstance(obj, dict):
+                continue
+            seen.add(line)
+            objects.append(obj)
+    return objects
+
+
+def _parse_agy_transcript_live_signals(head_text: str, tail_text: str) -> dict[str, Any]:
+    """从 transcript 切片提取最后一次 update_steps / update_focus 与末次工具名。"""
+    last_steps: list[Any] | None = None
+    last_focus = ""
+    last_tool = ""
+    subagent_role = ""
+    for obj in _iter_agy_transcript_objects(head_text, tail_text):
+        calls = obj.get("tool_calls")
+        if not isinstance(calls, list):
+            continue
+        for call in calls:
+            if not isinstance(call, dict):
+                continue
+            name = str(call.get("name") or "").strip()
+            if not name:
+                continue
+            last_tool = name
+            args = call.get("args") if isinstance(call.get("args"), dict) else {}
+            if name == "update_steps":
+                steps_val = _unwrap_agy_jsonish(args.get("steps"))
+                if isinstance(steps_val, list):
+                    last_steps = steps_val
+                elif isinstance(steps_val, dict):
+                    nested = steps_val.get("steps")
+                    if isinstance(nested, list):
+                        last_steps = nested
+            elif name == "update_focus":
+                focus_val = _unwrap_agy_jsonish(args.get("focus"))
+                if focus_val is None:
+                    focus_val = _unwrap_agy_jsonish(args.get("message") or args.get("text"))
+                focus_text = str(focus_val or "").strip()
+                if focus_text:
+                    last_focus = focus_text
+            elif name == "invoke_subagent":
+                role_val = (
+                    args.get("role")
+                    or args.get("Role")
+                    or args.get("agent_role")
+                    or args.get("subagent_type")
+                )
+                role_text = str(_unwrap_agy_jsonish(role_val) or "").strip()
+                if role_text:
+                    subagent_role = role_text
+    return {
+        "steps": last_steps,
+        "focus": last_focus,
+        "last_tool": last_tool,
+        "has_update_steps": last_steps is not None,
+        "subagent_role": subagent_role,
+    }
+
+
+def _collect_agy_user_request_titles(blob: str) -> list[str]:
+    titles: list[str] = []
+    if not blob:
+        return titles
+    for raw_line in blob.replace("\r\n", "\n").split("\n"):
+        raw_line = raw_line.strip()
+        if not raw_line or "USER_REQUEST" not in raw_line:
+            continue
+        content = ""
+        try:
+            start = raw_line.find("{")
+            end = raw_line.rfind("}")
+            if start >= 0 and end > start:
+                obj = json.loads(raw_line[start : end + 1])
+                if isinstance(obj, dict):
+                    content = str(obj.get("content") or "")
+        except (json.JSONDecodeError, TypeError, ValueError):
+            content = raw_line
+        match = _AGY_USER_REQUEST_RE.search(content) or _AGY_USER_REQUEST_RE.search(raw_line)
+        if not match:
+            continue
+        frag = _clean_agy_title_fragment(match.group(1))
+        if frag:
+            titles.append(frag)
+    if not titles:
+        for match in _AGY_USER_REQUEST_RE.finditer(blob):
+            frag = _clean_agy_title_fragment(match.group(1))
+            if frag:
+                titles.append(frag)
+    return titles
+
+
+def _extract_latest_agy_user_title(head_text: str, tail_text: str) -> str:
+    """优先取最新一轮用户提问（先 tail 后 head 的最后一条），严禁固定抓对话开头旧题。"""
+    for blob in (tail_text, head_text):
+        titles = _collect_agy_user_request_titles(blob)
+        if titles:
+            return titles[-1]
+    return ""
+
+
+def _extract_agy_subagent_role(head_text: str, tail_text: str, signals: dict[str, Any] | None = None) -> str:
+    role = ""
+    if isinstance(signals, dict):
+        role = str(signals.get("subagent_role") or "").strip()
+    if role:
+        return role
+    for blob in (tail_text, head_text):
+        if not blob or not _AGY_INVOKE_SUBAGENT_RE.search(blob):
+            continue
+        prompt_match = re.search(
+            r'"(?:role|Role|agent_role|subagent_type)"\s*:\s*"([^"]{2,80})"',
+            blob,
+            re.IGNORECASE,
+        )
+        if prompt_match:
+            return prompt_match.group(1).strip()
+    return ""
+
+
+def _transcript_indicates_manual_stop(tail_text: str) -> bool:
+    """transcript 末尾出现取消/中断/停止记录时，视为用户已手动停止。"""
+    if not tail_text:
+        return False
+    # 只看尾部靠后的若干行，避免历史旧中断误伤
+    lines = [ln.strip() for ln in tail_text.replace("\r\n", "\n").split("\n") if ln.strip()]
+    recent = lines[-40:] if len(lines) > 40 else lines
+    recent_blob = "\n".join(recent)
+    for raw in recent:
+        try:
+            start = raw.find("{")
+            end = raw.rfind("}")
+            if start < 0 or end <= start:
+                if _AGY_STOP_SIGNAL_RE.search(raw):
+                    return True
+                continue
+            obj = json.loads(raw[start : end + 1])
+        except (json.JSONDecodeError, TypeError, ValueError):
+            if _AGY_STOP_SIGNAL_RE.search(raw):
+                return True
+            continue
+        if not isinstance(obj, dict):
+            continue
+        for key in ("type", "event", "status", "state", "reason", "stop_reason", "finish_reason"):
+            val = str(obj.get(key) or "").strip()
+            if val and _AGY_STOP_SIGNAL_RE.search(val):
+                return True
+        content = str(obj.get("content") or obj.get("message") or "")
+        if content and _AGY_STOP_SIGNAL_RE.search(content):
+            # 仅当看起来像系统/状态事件时认定，避免普通业务文案误伤
+            type_text = str(obj.get("type") or obj.get("event") or "").lower()
+            if any(token in type_text for token in ("cancel", "stop", "interrupt", "error", "system")):
+                return True
+            if obj.get("cancelled") is True or obj.get("canceled") is True or obj.get("interrupted") is True:
+                return True
+        if obj.get("cancelled") is True or obj.get("canceled") is True or obj.get("interrupted") is True:
+            return True
+    return bool(_AGY_STOP_SIGNAL_RE.search(recent_blob) and re.search(
+        r"(?i)\"(?:type|event|status|stop_reason|finish_reason)\"\s*:",
+        recent_blob,
+    ))
+
+
+def _extract_agy_title_from_slice(head_text: str, tail_text: str) -> str:
+    """从 transcript 提取本轮短标题（优先最新用户提问，不抓开头旧题）。"""
+    latest = _extract_latest_agy_user_title(head_text, tail_text)
+    if latest:
+        return latest[:80]
+    for blob in (tail_text, head_text):
+        if _AGY_INVOKE_SUBAGENT_RE.search(blob):
+            prompt_match = re.search(
+                r'"(?:prompt|task|title|description)"\s*:\s*"([^"]{4,120})"',
+                blob,
+                re.IGNORECASE,
+            )
+            if prompt_match:
+                return re.sub(r"\s+", " ", prompt_match.group(1)).strip()[:80]
+    return "子任务执行中"
+
+
+def _resolve_agy_live_title(
+    *,
+    sub_items: list[dict[str, Any]],
+    focus_text: str,
+    head_text: str,
+    tail_text: str,
+    conv_id: str,
+    signals: dict[str, Any] | None = None,
+) -> str:
+    """标题优先级：进行中步骤 / focus → 最新用户提问 → 子 Agent Role。"""
+    running_step = next(
+        (item for item in sub_items if str(item.get("status") or "") == "running"),
+        None,
+    )
+    candidates: list[str] = []
+    if running_step:
+        candidates.append(str(running_step.get("name") or ""))
+    if focus_text:
+        candidates.append(focus_text)
+    latest_user = _extract_latest_agy_user_title(head_text, tail_text)
+    if latest_user:
+        candidates.append(latest_user)
+    role = _extract_agy_subagent_role(head_text, tail_text, signals)
+    if role:
+        candidates.append(role)
+    title = _select_progress_task_title(candidates)
+    if title != "进行中":
+        return title
+    return _format_progress_task_title(_extract_agy_title_from_slice(head_text, tail_text))
+
+
+def _extract_agy_stage_detail(
+    tail_text: str,
+    latest_task_name: str | None,
+) -> tuple[str, str]:
+    """优先提取最近工具名/命令摘要，否则用最新 task 日志文件名。"""
+    tool_name = ""
+    detail = ""
+    # 从尾部 JSON 行倒序解析 tool_calls
+    for line in reversed(tail_text.replace("\r\n", "\n").split("\n")):
+        line = line.strip()
+        if not line or '"tool_calls"' not in line:
+            continue
+        try:
+            # 可能被 16KB 截断，尽量定位第一个完整 JSON 对象
+            start = line.find("{")
+            end = line.rfind("}")
+            if start < 0 or end <= start:
+                continue
+            obj = json.loads(line[start : end + 1])
+        except (json.JSONDecodeError, TypeError, ValueError):
+            # 退化：正则抓 name
+            name_match = re.search(r'"name"\s*:\s*"([A-Za-z0-9_.-]{2,64})"', line)
+            if name_match:
+                tool_name = name_match.group(1)
+                cmd_match = re.search(
+                    r'"(?:CommandLine|command|cmd)"\s*:\s*"([^"]{0,200})"',
+                    line,
+                )
+                if cmd_match:
+                    detail = cmd_match.group(1).replace("\\n", " ").replace('\\"', '"')
+                break
+            continue
+        calls = obj.get("tool_calls")
+        if not isinstance(calls, list) or not calls:
+            continue
+        last = calls[-1] if isinstance(calls[-1], dict) else None
+        if not last:
+            continue
+        tool_name = str(last.get("name") or "").strip()
+        args = last.get("args") if isinstance(last.get("args"), dict) else {}
+        for key in ("CommandLine", "command", "cmd", "prompt", "query", "path"):
+            val = args.get(key)
+            if val:
+                detail = str(val).strip()
+                break
+        if not detail:
+            summary = last.get("toolSummary") or last.get("summary")
+            if summary:
+                detail = str(summary).strip()
+        break
+
+    if tool_name:
+        return tool_name[:80], _truncate_log_line(detail, 240)
+    if latest_task_name:
+        return "task_log", latest_task_name
+    return "antigravity", ""
+
+
+def _extract_agy_log_tail_from_transcript(tail_text: str, max_lines: int = 10) -> list[str]:
+    """从 transcript 尾部提取可读摘要行。"""
+    lines_out: list[str] = []
+    for raw in tail_text.replace("\r\n", "\n").split("\n"):
+        raw = raw.strip()
+        if not raw:
+            continue
+        summary = ""
+        try:
+            start = raw.find("{")
+            end = raw.rfind("}")
+            if start >= 0 and end > start:
+                obj = json.loads(raw[start : end + 1])
+                if isinstance(obj, dict):
+                    t = str(obj.get("type") or "").strip()
+                    content = str(obj.get("content") or "").strip()
+                    thinking = str(obj.get("thinking") or "").strip()
+                    calls = obj.get("tool_calls")
+                    if isinstance(calls, list) and calls:
+                        names = [
+                            str(c.get("name") or "").strip()
+                            for c in calls
+                            if isinstance(c, dict) and c.get("name")
+                        ]
+                        if names:
+                            summary = f"tool: {', '.join(names[:3])}"
+                    elif content:
+                        first = content.split("\n", 1)[0].strip()
+                        summary = f"{t or 'event'}: {first}" if t else first
+                    elif thinking:
+                        first = thinking.split("\n", 1)[0].strip()
+                        summary = f"thinking: {first}"
+        except (json.JSONDecodeError, TypeError, ValueError):
+            summary = raw
+        if summary:
+            lines_out.append(summary)
+    return _normalize_agy_log_tail(lines_out, max_lines=max_lines)
+
+
+def _scan_antigravity_live_progress(now: float) -> list[dict[str, Any]]:
+    """扫描 Antigravity brain 下近活跃会话，生成看板进度条目（无需子 Agent 主动上报）。"""
+    root = AGY_BRAIN_DIR
+    if not root.exists() or not root.is_dir():
+        return []
+
+    items: list[dict[str, Any]] = []
+    try:
+        conv_dirs = [p for p in root.iterdir() if p.is_dir()]
+    except OSError:
+        return []
+
+    for conv_dir in conv_dirs:
+        conv_id = conv_dir.name.strip()
+        if not conv_id:
+            continue
+        tasks_dir = conv_dir / ".system_generated" / "tasks"
+        transcript_path = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
+
+        task_logs: list[tuple[Path, float]] = []
+        if tasks_dir.is_dir():
+            try:
+                for log_path in tasks_dir.glob("task-*.log"):
+                    if not log_path.is_file():
+                        continue
+                    mtime = _file_mtime(log_path)
+                    if mtime is None:
+                        continue
+                    if now - mtime <= float(AGY_LIVE_WINDOW_SECONDS):
+                        task_logs.append((log_path, mtime))
+            except OSError:
+                pass
+
+        transcript_mtime = _file_mtime(transcript_path) if transcript_path.is_file() else None
+        transcript_live = bool(
+            transcript_mtime is not None
+            and now - transcript_mtime <= float(AGY_TRANSCRIPT_LIVE_SECONDS)
+        )
+        if not task_logs and not transcript_live:
+            continue
+
+        # 会话整体也需落在 15 分钟活动窗口内
+        latest_mtime = max(
+            [mt for _, mt in task_logs]
+            + ([transcript_mtime] if transcript_mtime is not None else []),
+            default=None,
+        )
+        if latest_mtime is None or now - latest_mtime > float(AGY_LIVE_WINDOW_SECONDS):
+            continue
+
+        updated_at = latest_mtime
+
+        head_text, tail_text = ("", "")
+        if transcript_path.is_file():
+            head_text, tail_text = _read_bytes_head_tail(transcript_path, AGY_TRANSCRIPT_SLICE_BYTES)
+
+        # 同步感知手动停止：末尾取消/中断记录，或 45s 内无 task 写入且 transcript 也停更
+        if _transcript_indicates_manual_stop(tail_text):
+            continue
+        recent_task_logs_45 = [
+            (path, mt)
+            for path, mt in task_logs
+            if now - mt <= float(AGY_MANUAL_STOP_IDLE_SECONDS)
+        ]
+        transcript_fresh_45 = bool(
+            transcript_mtime is not None
+            and now - transcript_mtime <= float(AGY_MANUAL_STOP_IDLE_SECONDS)
+        )
+        if not recent_task_logs_45 and not transcript_fresh_45:
+            continue
+
+        signals = _parse_agy_transcript_live_signals(head_text, tail_text)
+        raw_steps = signals.get("steps") if isinstance(signals.get("steps"), list) else None
+        sub_items = _steps_to_sub_items(raw_steps) if raw_steps is not None else []
+        has_update_steps = bool(signals.get("has_update_steps"))
+        last_tool = str(signals.get("last_tool") or "").strip().lower()
+        focus_text = str(signals.get("focus") or "").strip()
+
+        recent_task_logs = [
+            (path, mt)
+            for path, mt in task_logs
+            if now - mt <= float(AGY_TASK_LOG_RECENT_SECONDS)
+        ]
+
+        # 精准过滤假进行中：已全部收工 / send_message 闲置 / 普通闲聊
+        if sub_items and all(str(item.get("status") or "") == "done" for item in sub_items):
+            continue
+        idle_seconds = max(0.0, now - float(updated_at))
+        if last_tool == "send_message" and idle_seconds > float(AGY_SEND_MESSAGE_IDLE_SECONDS):
+            continue
+        if not has_update_steps and not recent_task_logs:
+            continue
+
+        latest_task_path: Path | None = None
+        latest_task_mtime: float | None = None
+        if task_logs:
+            latest_task_path, latest_task_mtime = max(task_logs, key=lambda item: item[1])
+
+        # 本轮耗时：优先最新活跃 task 日志开始时间；否则用最新 update_steps 轮次对应的 transcript mtime
+        if latest_task_path is not None:
+            started_at = _file_ctime_or_mtime(latest_task_path) or float(latest_task_mtime or updated_at)
+        elif has_update_steps and transcript_mtime is not None:
+            started_at = float(transcript_mtime)
+        else:
+            started_at = float(updated_at)
+
+        title = _resolve_agy_live_title(
+            sub_items=sub_items,
+            focus_text=focus_text,
+            head_text=head_text,
+            tail_text=tail_text,
+            conv_id=conv_id,
+            signals=signals,
+        )
+
+        running_step = next(
+            (item for item in sub_items if str(item.get("status") or "") == "running"),
+            None,
+        )
+        stage_candidate = focus_text or (str(running_step.get("name") or "") if running_step else "")
+        stage = _humanize_progress_stage(stage_candidate, fallback="正在处理中")
+
+        # detail 只保留人话摘要，绝不回传底层工具名
+        detail = ""
+        if focus_text and _clean_human_title(focus_text):
+            detail = _truncate_log_line(_clean_human_title(focus_text), 240)
+        elif running_step:
+            detail = _truncate_log_line(str(running_step.get("name") or ""), 240)
+
+        elapsed_seconds = max(0.0, now - float(started_at))
+        percent: float | None = None
+        eta_seconds: int | None = None
+        if sub_items:
+            percent, eta_seconds = _estimate_progress_from_sub_items(
+                sub_items,
+                elapsed_seconds=elapsed_seconds,
+            )
+
+        if latest_task_path is not None:
+            log_tail = _read_text_tail_lines_capped(latest_task_path, max_lines=10)
+        else:
+            log_tail = _extract_agy_log_tail_from_transcript(tail_text, max_lines=10)
+
+        items.append(
+            {
+                "id": f"agy-live:{conv_id[:12]}",
+                "title": title,
+                "executor": "antigravity_subagent",
+                "source": "antigravity_live",
+                "status": "running",
+                "percent": percent,
+                "stage": stage,
+                "detail": detail,
+                "eta_seconds": eta_seconds,
+                "sub_items": sub_items,
+                "log_tail": log_tail,
+                "started_at": started_at,
+                "updated_at": updated_at,
+            }
+        )
+
+    return items
+
+
+def _active_run_started_at(run: dict[str, Any], now: float) -> float:
+    try:
+        return float(run.get("started_ts"))
+    except (TypeError, ValueError):
+        try:
+            return dt.datetime.fromisoformat(str(run.get("started_at") or "")).timestamp()
+        except (ValueError, OSError, OverflowError):
+            return now
+
+
+def _active_run_log_path(run: dict[str, Any]) -> Path | None:
+    log_name = str(run.get("log_file") or "").strip()
+    if log_name and "/" not in log_name and "\\" not in log_name and ".." not in log_name:
+        return ACTIVE_RUNS_PATH.parent / log_name
+    return None
+
+
+def _finish_idle_subagent_runs(runs: list[dict[str, Any]], now: float) -> bool:
+    running = [
+        run for run in runs
+        if run.get("status") == "running" and str(run.get("run_id") or "").startswith("subagent:")
+    ]
+    if not running:
+        return False
+
+    state_path = ACTIVE_RUNS_PATH.parent / ".subagent_state.json"
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        state = {}
+    except (OSError, ValueError):
+        return False
+    bindings = state.get("bindings", {}) if isinstance(state, dict) else None
+    if not isinstance(bindings, dict):
+        return False
+    conversation_by_run = {
+        run_id: conv_id for conv_id, run_id in bindings.items()
+        if isinstance(run_id, str) and conv_id not in {"", ".", ".."}
+        and not any(char in conv_id for char in "/\\:")
+    }
+
+    changed = False
+    for run in running:
+        conv_id = conversation_by_run.get(run["run_id"])
+        started_at = _active_run_started_at(run, now)
+        last_activity = started_at
+        ended = False
+        if conv_id:
+            generated = AGY_BRAIN_DIR / conv_id / ".system_generated"
+            transcript = generated / "logs" / "transcript.jsonl"
+            transcript_mtime = _file_mtime(transcript)
+            last_activity = max(last_activity, transcript_mtime or started_at)
+            for task_log in (generated / "tasks").glob("task-*.log"):
+                if task_log.is_file():
+                    last_activity = max(last_activity, _file_mtime(task_log) or started_at)
+            idle_limit = AGY_MANUAL_STOP_IDLE_SECONDS
+            if transcript_mtime is not None and now - last_activity <= idle_limit:
+                head, tail = _read_bytes_head_tail(transcript, AGY_TRANSCRIPT_SLICE_BYTES)
+                ended = _transcript_indicates_manual_stop(tail)
+                if not ended:
+                    steps = _parse_agy_transcript_live_signals(head, tail).get("steps")
+                    sub_items = _steps_to_sub_items(steps) if isinstance(steps, list) else []
+                    ended = bool(sub_items) and all(item["status"] == "done" for item in sub_items)
+        else:
+            log_path = _active_run_log_path(run)
+            if log_path is not None:
+                last_activity = max(last_activity, _file_mtime(log_path) or started_at)
+            idle_limit = SUBAGENT_UNBOUND_IDLE_SECONDS
+
+        if ended or now - last_activity > idle_limit:
+            run["status"] = "done"
+            run["finished_at"] = dt.datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S")
+            run["duration_seconds"] = round(max(0.0, now - started_at), 2)
+            changed = True
+    return changed
+
+
+def _active_run_to_progress_item(run: dict[str, Any], now: float) -> dict[str, Any] | None:
+    run_id = str(run.get("run_id") or "").strip()
+    if not run_id:
+        return None
+
+    started_at = _active_run_started_at(run, now)
+    updated_at = started_at
+    # 若日志存在，用 mtime 作为最近心跳近似
+    log_path = _active_run_log_path(run)
+    log_tail: list[str] = []
+    if log_path is not None and log_path.is_file():
+        updated_at = max(updated_at, _file_mtime(log_path) or started_at)
+        log_tail = _read_text_tail_lines(log_path, max_lines=5)
+
+    title = _select_progress_task_title(
+        [str(run.get(key) or "") for key in ("title", "task_id", "stage", "role")] + [run_id]
+    )
+    executor = str(run.get("agent") or run.get("executor") or "").strip()
+    raw_stage = str(run.get("stage") or run.get("role") or run.get("capability") or "").strip()
+    stage = _humanize_progress_stage(raw_stage) if raw_stage else ""
+    return {
+        "id": run_id,
+        "title": title,
+        "executor": executor,
+        "source": "active_run",
+        "status": "running",
+        "percent": None,
+        "stage": stage,
+        "detail": str(run.get("task_id") or "").strip(),
+        "eta_seconds": None,
+        "sub_items": [],
+        "log_tail": log_tail,
+        "started_at": started_at,
+        "updated_at": updated_at,
+    }
+
+
+def list_progress_items(now: float | None = None) -> dict[str, Any]:
+    """汇总主动上报进度 + active_runs 兜底 + Antigravity 实时扫描，附带 stale/elapsed 计算。"""
+    ts = float(now) if now is not None else time.time()
+    PROGRESS_DIR.mkdir(parents=True, exist_ok=True)
+
+    reported_items: list[dict[str, Any]] = []
+    reported_ids: set[str] = set()
+    for path in sorted(PROGRESS_DIR.glob("*.json")):
+        payload = _load_progress_payload(path)
+        if not payload:
+            continue
+        item_id = str(payload.get("id") or path.stem).strip()
+        try:
+            item_id = sanitize_progress_id(item_id)
+        except ValueError:
+            continue
+        payload["id"] = item_id
+        payload["source"] = "reported"
+        annotated = _annotate_progress_item(payload, ts)
+        reported_items.append(annotated)
+        reported_ids.add(item_id)
+
+    fallback_items: list[dict[str, Any]] = []
+    try:
+        with _active_runs_file_lock():
+            active_raw = _read_active_runs_raw()
+            runs = active_raw["runs"]
+            if _finish_idle_subagent_runs(runs, ts):
+                _write_active_runs_state(runs, plan_id=active_raw["plan_id"], max_history=len(runs))
+    except Exception:
+        active_raw = {"runs": []}
+
+    known_ids = set(reported_ids)
+    for run in active_raw.get("runs") or []:
+        if not isinstance(run, dict):
+            continue
+        if str(run.get("status") or "").strip().lower() != "running":
+            continue
+        converted = _active_run_to_progress_item(run, ts)
+        if not converted:
+            continue
+        if converted["id"] in known_ids:
+            continue
+        # 若上报 ID 是 run_id 的安全化变体，也视为已覆盖
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "_", converted["id"]).strip("._-")[:80]
+        if slug and slug in reported_ids:
+            continue
+        annotated_fallback = _annotate_progress_item(converted, ts)
+        fallback_items.append(annotated_fallback)
+        known_ids.add(str(annotated_fallback.get("id") or converted["id"]))
+
+    agy_items: list[dict[str, Any]] = []
+    try:
+        scanned = _scan_antigravity_live_progress(ts)
+    except Exception:
+        scanned = []
+    for raw_item in scanned:
+        item_id = str(raw_item.get("id") or "").strip()
+        if not item_id or item_id in known_ids or item_id in reported_ids:
+            continue
+        annotated_agy = _annotate_progress_item(raw_item, ts)
+        agy_items.append(annotated_agy)
+        known_ids.add(item_id)
+
+    items = reported_items + fallback_items + agy_items
+    items.sort(
+        key=lambda item: (
+            0 if str(item.get("status") or "") == "running" else 1,
+            -float(item.get("updated_at") or 0.0),
+            str(item.get("id") or ""),
+        )
+    )
+    active_count = sum(1 for item in items if str(item.get("status") or "") == "running")
+    return {
+        "ok": True,
+        "now": ts,
+        "active_count": active_count,
+        "stale_threshold_seconds": PROGRESS_STALE_SECONDS,
+        "items": items,
+    }
+
+
+def cmd_progress(args: argparse.Namespace) -> int:
+    """CLI：上报/完成/失败/清理实时任务进度。"""
+    if getattr(args, "clear", False):
+        task_id = getattr(args, "id", None)
+        try:
+            removed = clear_progress(task_id)
+        except ValueError as exc:
+            print(f"错误: {exc}", file=sys.stderr)
+            return 2
+        payload = {"ok": True, "removed": removed, "id": task_id}
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            if task_id:
+                print(f"已清理进度项: {task_id}（removed={removed}）")
+            else:
+                print(f"已清理完成/失败进度项: removed={removed}")
+        return 0
+
+    task_id = getattr(args, "id", None)
+    if not task_id:
+        print("错误: 上报进度时必须提供 --id", file=sys.stderr)
+        return 2
+
+    kwargs: dict[str, Any] = {}
+    if args.title is not None:
+        kwargs["title"] = args.title
+    if args.executor is not None:
+        kwargs["executor"] = args.executor
+    if args.stage is not None:
+        kwargs["stage"] = args.stage
+    if args.detail is not None:
+        kwargs["detail"] = args.detail
+    if args.percent is not None:
+        kwargs["percent"] = args.percent
+    if args.eta is not None:
+        kwargs["eta_seconds"] = args.eta
+    if args.status is not None:
+        kwargs["status"] = args.status
+    if args.sub_items is not None:
+        try:
+            parsed = json.loads(args.sub_items)
+        except json.JSONDecodeError as exc:
+            print(f"错误: --sub-items 不是合法 JSON: {exc}", file=sys.stderr)
+            return 2
+        if not isinstance(parsed, list):
+            print("错误: --sub-items 必须是 JSON 数组", file=sys.stderr)
+            return 2
+        kwargs["sub_items"] = parsed
+    if args.log_line is not None:
+        kwargs["log_line"] = args.log_line
+
+    if args.done and args.fail:
+        print("错误: --done 与 --fail 不能同时使用", file=sys.stderr)
+        return 2
+    if args.done:
+        kwargs["status"] = "done"
+        kwargs["percent"] = 100.0
+        kwargs["eta_seconds"] = 0
+    elif args.fail:
+        kwargs["status"] = "failed"
+
+    try:
+        result = upsert_progress(task_id, **kwargs)
+    except ValueError as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        pct = result.get("percent")
+        pct_text = "-" if pct is None else f"{pct:g}%"
+        print(
+            f"进度已更新: id={result.get('id')} status={result.get('status')} "
+            f"percent={pct_text} stage={result.get('stage') or '-'}"
+        )
+    return 0
 
 
 def _upsert_active_run(
@@ -647,8 +2042,48 @@ def set_quota_threshold(agent: str, tokens: int) -> None:
     update_local_override(_mutate)
 
 
+def get_manual_quota_level(agent: str, override: dict[str, Any] | None = None) -> str:
+    """读取人工设置的额度水位（不做自动降档）。"""
+    ov = override if override is not None else load_local_override()
+    level = str((ov.get("quota_levels") or {}).get(agent) or "green").strip().lower()
+    return level if level in QUOTA_LEVELS else "green"
+
+
+def _extract_official_remaining_pct(agent: str, usage: dict[str, Any] | None = None) -> float | None:
+    """从用量汇总中提取该 Agent 的官方 5H 剩余百分比；不可用时返回 None。"""
+    summary = usage if isinstance(usage, dict) else _get_usage_summary_cached()
+    quotas = summary.get("quotas") if isinstance(summary, dict) else None
+    mod = usage_stats
+    if mod is None:
+        mod = sys.modules.get("usage_stats")
+    extract_fn = getattr(mod, "extract_remaining_pct_5h", None) if mod is not None else None
+    if callable(extract_fn):
+        try:
+            return extract_fn(quotas, agent=agent)
+        except Exception:
+            return None
+    if not isinstance(quotas, dict):
+        return None
+    snap = quotas.get(agent)
+    if not isinstance(snap, dict) or not snap.get("available"):
+        return None
+    raw = snap.get("remaining_5h")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and 0 <= float(raw) <= 100:
+        return round(float(raw), 1)
+    pools = snap.get("pools")
+    values: list[float] = []
+    if isinstance(pools, list):
+        for pool in pools:
+            if not isinstance(pool, dict):
+                continue
+            pct = pool.get("remaining_5h")
+            if isinstance(pct, (int, float)) and not isinstance(pct, bool) and 0 <= float(pct) <= 100:
+                values.append(float(pct))
+    return round(min(values), 1) if values else None
+
+
 def get_auto_degrade_info(agent: str, override: dict[str, Any] | None = None) -> dict[str, Any]:
-    """返回软阈值自动降档评估信息：{"over_threshold": bool, "threshold": int, "tokens_5h": int}。"""
+    """返回自动降档评估信息（优先官方 5H remaining_pct，其次旧 Token 软阈值兜底）。"""
     threshold = get_quota_threshold(agent, override)
     usage = _get_usage_summary_cached()
     agent_usage = usage.get(agent) if isinstance(usage, dict) else None
@@ -660,26 +2095,73 @@ def get_auto_degrade_info(agent: str, override: dict[str, Any] | None = None) ->
                 tokens_5h = max(0, int(raw_tok or 0))
             except (TypeError, ValueError):
                 tokens_5h = 0
-    over_threshold = threshold > 0 and tokens_5h > threshold
+
+    remaining_pct = _extract_official_remaining_pct(agent, usage)
+    token_over = threshold > 0 and tokens_5h > threshold
+    triggered_level = "green"
+    mode = "token_threshold"
+    if remaining_pct is not None:
+        mode = "official_5h_pct"
+        mod = usage_stats or sys.modules.get("usage_stats")
+        level_fn = getattr(mod, "triggered_level_from_remaining_pct", None) if mod is not None else None
+        if callable(level_fn):
+            try:
+                triggered_level = str(level_fn(remaining_pct) or "green")
+            except Exception:
+                triggered_level = "green"
+        else:
+            if remaining_pct <= 10:
+                triggered_level = "red"
+            elif remaining_pct <= 25:
+                triggered_level = "yellow"
+            else:
+                triggered_level = "green"
+        over_threshold = triggered_level in {"yellow", "red"}
+    else:
+        over_threshold = token_over
+        if token_over:
+            triggered_level = "yellow"
+
     return {
         "over_threshold": over_threshold,
         "threshold": threshold,
         "tokens_5h": tokens_5h,
+        "remaining_pct": remaining_pct,
+        "mode": mode,
+        "triggered_level": triggered_level if triggered_level in QUOTA_LEVELS else "green",
     }
 
 
 def get_quota_level(agent: str, override: dict[str, Any] | None = None) -> str:
-    """读取某 Agent 的有效额度水位（人工 yellow/red 保持不变；green 且超 5H 软阈值时自动降为 yellow）。"""
+    """读取有效额度水位：人工 yellow/red 保持不变；green 时优先按官方 5H 剩余百分比自动降档。"""
     ov = override if override is not None else load_local_override()
-    level = str((ov.get("quota_levels") or {}).get(agent) or "green").strip().lower()
-    manual = level if level in QUOTA_LEVELS else "green"
+    manual = get_manual_quota_level(agent, ov)
     if manual != "green":
         return manual
+
+    info = get_auto_degrade_info(agent, ov)
+    if info.get("mode") == "official_5h_pct":
+        level = str(info.get("triggered_level") or "green").strip().lower()
+        return level if level in QUOTA_LEVELS else "green"
+
+    # 无官方百分比时，回退旧 Token 软阈值（仅降黄）
     if get_quota_threshold(agent, ov) <= 0:
         return "green"
-    if get_auto_degrade_info(agent, ov)["over_threshold"]:
+    if info.get("over_threshold"):
         return "yellow"
     return "green"
+
+
+def get_quota_level_state(agent: str, override: dict[str, Any] | None = None) -> dict[str, Any]:
+    """返回人工水位 / 有效水位 / 是否自动降档。"""
+    ov = override if override is not None else load_local_override()
+    manual = get_manual_quota_level(agent, ov)
+    effective = get_quota_level(agent, ov)
+    return {
+        "manual_level": manual,
+        "effective_level": effective,
+        "auto_downgraded": bool(effective != manual),
+    }
 
 
 def parse_cooldown_until(value: Any) -> float:
@@ -925,6 +2407,7 @@ def probe_agents(host: str | None = None) -> dict[str, Any]:
 
         default_weight = get_agent_weight(agent_id, registry, {})
         weight = get_agent_weight(agent_id, registry, override)
+        quota_state = get_quota_level_state(agent_id, override)
         info = {
             "display_name": spec.get("display_name", agent_id),
             "description": spec.get("description", ""),
@@ -942,7 +2425,10 @@ def probe_agents(host: str | None = None) -> dict[str, Any]:
             "max_concurrency": eff_conc,
             "default_max_concurrency": default_conc,
             "active_slots": active_slots,
-            "quota_level": get_quota_level(agent_id, override),
+            "quota_level": quota_state["effective_level"],
+            "manual_level": quota_state["manual_level"],
+            "effective_level": quota_state["effective_level"],
+            "auto_downgraded": quota_state["auto_downgraded"],
             "cooldown_until": get_cooldown_until(agent_id, override),
             "in_cooldown": is_in_cooldown(agent_id, now_ts, override),
             "reason": reason,
@@ -1298,15 +2784,45 @@ def acquire_file_lock(
 def _dispatch_diff_files(cwd: Path | None = None) -> set[str]:
     try:
         result = subprocess.run(
-            ["git", "diff", "--name-only", "-z"],
+            ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
             cwd=str(cwd) if cwd is not None else str(REPO_ROOT),
             capture_output=True,
             check=True,
             timeout=5,
         )
-        return set(result.stdout.decode("utf-8", errors="replace").split("\0")) - {""}
+        records = iter(result.stdout.decode("utf-8", errors="replace").split("\0"))
+        paths = set()
+        for record in records:
+            if record:
+                paths.add(record[3:])
+                if "R" in record[:2] or "C" in record[:2]:
+                    paths.add(next(records))
+        return paths
     except (OSError, subprocess.SubprocessError):
         return set()
+
+
+def _dispatch_out_of_scope_files(
+    changed_files: set[str], run_id: str, role_scope: list[str],
+    lock_scope: list[str], blocked_files: list[str], *, isolated: bool,
+) -> list[str]:
+    concurrent_files = list(blocked_files)
+    if not isolated:
+        with _active_runs_file_lock():
+            runs = _read_active_runs_raw()["runs"]
+        for run in runs:
+            if (
+                run.get("run_id") != run_id
+                and run.get("status") == "running"
+                and run.get("workspace_mode") != "worktree"
+            ):
+                concurrent_files.extend(run.get("owned_files") or [])
+                concurrent_files.extend(_run_lock_scope(run))
+    return sorted(
+        path for path in changed_files
+        if any(not _files_overlap([path], scope) for scope in (role_scope, lock_scope) if scope)
+        and not _files_overlap([path], concurrent_files)
+    )
 
 
 def _safe_slug(text: str) -> str:
@@ -1787,6 +3303,16 @@ def _codex_tokens_used_seen(chunks: list[str]) -> bool:
     return bool(_CODEX_TOKENS_USED_RE.search(tail))
 
 
+def _codex_shell_blocked(output_text: str) -> bool:
+    """识别 Windows 上 Codex 终端卡死却仍以 exit=0 收口的「任务受阻」假成功。"""
+    if not output_text:
+        return False
+    tail = output_text[-2000:]
+    if "任务受阻" not in tail:
+        return False
+    return any(marker in tail for marker in ("未返回", "未修改任何文件", "PowerShell", "cmd.exe"))
+
+
 def _extract_stream_json_result(
     output_text: str,
 ) -> tuple[str | None, dict | None, str | None]:
@@ -2122,6 +3648,7 @@ def execute_dispatch(
     stalled = False
     codex_network_stalled = False
     codex_wrapped_up = False
+    codex_shell_blocked = False
     proc = None
     out_of_scope_files: list[str] = []
     returncode = -1
@@ -2318,14 +3845,35 @@ def execute_dispatch(
 
             duration = round(time.time() - started, 2)
             ended_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            full_output_so_far = "".join(output_chunks)
             tokens_used, token_breakdown = _extract_cli_token_usage(
-                target_agent, "".join(output_chunks), final_prompt
+                target_agent, full_output_so_far, final_prompt
             )
+            if (
+                target_agent == "codex"
+                and returncode == 0
+                and not timed_out
+                and not stalled
+                and _codex_shell_blocked(full_output_so_far)
+                and not (_dispatch_diff_files(wt_path) - before_diff)
+            ):
+                returncode = 1
+                codex_shell_blocked = True
             done_label = "执行完成(自动收口)" if codex_wrapped_up else "执行完成"
             stalled_label = "网络断连卡死" if codex_network_stalled else "无输出卡死"
+            if stalled:
+                status_label = stalled_label
+            elif timed_out:
+                status_label = "执行超时"
+            elif codex_shell_blocked:
+                status_label = "终端受阻退出"
+            elif returncode == 0:
+                status_label = done_label
+            else:
+                status_label = f"执行异常(exit={returncode})"
             footer = (
                 f"\n-------------------- [{ended_str}] "
-                f"{stalled_label if stalled else '执行超时' if timed_out else (done_label if returncode == 0 else f'执行异常(exit={returncode})')} "
+                f"{status_label} "
                 f"耗时 {duration}s{_format_tokens_suffix(tokens_used, token_breakdown)} --------------------\n"
             )
             run_fp.write(footer)
@@ -2342,9 +3890,9 @@ def execute_dispatch(
             with contextlib.suppress(Exception):
                 proc.wait(timeout=5)
         if proc is not None:
-            out_of_scope_files = sorted(
-                path for path in _dispatch_diff_files(wt_path) - before_diff
-                if any(not _files_overlap([path], scope) for scope in (role_scope, lock_scope) if scope)
+            out_of_scope_files = _dispatch_out_of_scope_files(
+                _dispatch_diff_files(wt_path) - before_diff, run_id, role_scope,
+                lock_scope, blocked_files, isolated=use_worktree,
             )
         final_status = "stalled" if stalled else "timeout" if timed_out else (
             "done" if returncode == 0 else "failed"
@@ -2490,7 +4038,7 @@ def execute_dispatch(
             "output_tail": tail,
             "out_of_scope_files": out_of_scope_files,
         }
-    return (0 if returncode == 0 else returncode), {
+    result_payload = {
         "ok": returncode == 0,
         "mode": "dispatch_cli",
         "run_id": run_id,
@@ -2506,6 +4054,9 @@ def execute_dispatch(
         "output_tail": tail,
         "out_of_scope_files": out_of_scope_files,
     }
+    if codex_shell_blocked:
+        result_payload["codex_shell_blocked"] = True
+    return (0 if returncode == 0 else returncode), result_payload
 
 
 # ---------------- Dynamic DAG Parallel Scheduler ----------------
@@ -3783,7 +5334,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_disp.add_argument("--prompt", default=None, help="任务描述文本")
     p_disp.add_argument("--prompt-file", default=None, help="从文件读取任务描述")
     p_disp.add_argument("--timeout", type=int, default=None, help="超时时间（秒）")
-    p_disp.add_argument("--owned-files", action="append", default=[], help="独占文件路径，支持逗号分隔或重复传入")
+    p_disp.add_argument(
+        "--owned-files", action="extend", nargs="+", default=[],
+        help="独占文件路径，支持空格、逗号分隔或重复传入",
+    )
     p_disp.add_argument("--wait-timeout", type=float, default=60.0, help="等锁超时（秒）")
     p_disp.add_argument("--on-conflict", choices=("wait", "fail"), default="wait")
     p_disp.add_argument("--idle-timeout", type=float, default=180.0, help="无输出超时（秒）")
@@ -3832,6 +5386,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_sum.add_argument("--last", type=int, default=10, help="显示最近 N 条记录（默认 10）")
     p_sum.add_argument("--json", action="store_true", help="以 JSON 格式输出")
     p_sum.set_defaults(func=cmd_summary)
+
+    p_prog = sub.add_parser("progress", help="上报/更新/清理实时任务进度（供 8200 看板展示）")
+    p_prog.add_argument("--id", default=None, help="进度任务 ID（上报时必填；清理时可指定）")
+    p_prog.add_argument("--title", default=None, help="任务标题")
+    p_prog.add_argument("--executor", default=None, help="执行体名称")
+    p_prog.add_argument(
+        "--status",
+        default=None,
+        choices=("running", "done", "failed"),
+        help="任务状态",
+    )
+    p_prog.add_argument("--percent", type=float, default=None, help="进度百分比 0~100")
+    p_prog.add_argument("--stage", default=None, help="当前阶段")
+    p_prog.add_argument("--detail", default=None, help="详情说明")
+    p_prog.add_argument("--eta", type=int, default=None, help="预计剩余秒数")
+    p_prog.add_argument("--sub-items", default=None, help="子项 JSON 数组字符串")
+    p_prog.add_argument("--log-line", default=None, help="追加一行到 log_tail")
+    p_prog.add_argument("--done", action="store_true", help="快捷设为完成（status=done, percent=100）")
+    p_prog.add_argument("--fail", action="store_true", help="快捷设为失败（status=failed）")
+    p_prog.add_argument(
+        "--clear",
+        action="store_true",
+        help="清理进度：无 --id 时清理已完成/失败项，有 --id 时清理指定项",
+    )
+    p_prog.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_prog.set_defaults(func=cmd_progress)
 
     return parser
 

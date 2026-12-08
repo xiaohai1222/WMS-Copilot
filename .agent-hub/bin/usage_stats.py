@@ -33,6 +33,9 @@ import hub  # noqa: E402
 _SECONDS_5H = 5 * 3600.0
 _SECONDS_24H = 24 * 3600.0
 _CACHE_TTL_SECONDS = 60.0
+QUOTA_WARN_THRESHOLD_PCT = 25.0
+QUOTA_CRITICAL_THRESHOLD_PCT = 10.0
+QUOTA_GUARD_MODE = "official_5h_pct"
 
 _CACHE_LOCK = threading.RLock()
 _CACHE: dict[tuple[float | None, str], tuple[float, dict[str, Any]]] = {}
@@ -131,6 +134,99 @@ def _parse_nonneg_int(value: Any) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
         return value
     return None
+
+
+def _parse_remaining_pct(value: Any) -> float | None:
+    """解析官方剩余百分比（0~100），非法值返回 None。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+    elif isinstance(value, str):
+        raw = value.strip().rstrip("%")
+        if not raw:
+            return None
+        try:
+            num = float(raw)
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(num) or num < 0 or num > 100:
+        return None
+    return round(num, 1)
+
+
+def extract_remaining_pct_5h(quotas: Any, agent: str | None = None) -> float | None:
+    """
+    从 summarize_usage()['quotas'] 提取官方 5H 剩余百分比。
+    - antigravity：取各可用 pool 的 remaining_5h 最小值（最紧配额）
+    - codex：取顶层 remaining_5h
+    - 未指定 agent 时优先 antigravity，其次 codex
+    """
+    if not isinstance(quotas, dict):
+        return None
+    order: list[str]
+    if agent:
+        order = [str(agent).strip().lower()]
+    else:
+        order = ["antigravity", "codex"]
+
+    for aid in order:
+        snap = quotas.get(aid)
+        if not isinstance(snap, dict) or not snap.get("available"):
+            continue
+        if aid == "antigravity":
+            pools = snap.get("pools")
+            values: list[float] = []
+            if isinstance(pools, list):
+                for pool in pools:
+                    if not isinstance(pool, dict):
+                        continue
+                    pct = _parse_remaining_pct(pool.get("remaining_5h"))
+                    if pct is not None:
+                        values.append(pct)
+            top = _parse_remaining_pct(snap.get("remaining_5h"))
+            if top is not None:
+                values.append(top)
+            if values:
+                return min(values)
+            continue
+        pct = _parse_remaining_pct(snap.get("remaining_5h"))
+        if pct is not None:
+            return pct
+    return None
+
+
+def triggered_level_from_remaining_pct(remaining_pct: float | None) -> str:
+    """按官方 5H 剩余百分比映射自动降档水位。"""
+    if remaining_pct is None:
+        return "green"
+    if remaining_pct <= QUOTA_CRITICAL_THRESHOLD_PCT:
+        return "red"
+    if remaining_pct <= QUOTA_WARN_THRESHOLD_PCT:
+        return "yellow"
+    return "green"
+
+
+def build_quota_guard(
+    quotas: Any = None,
+    *,
+    remaining_pct: float | None = None,
+    agent: str | None = None,
+) -> dict[str, Any]:
+    """构造 /api/usage 使用的官方 5H 百分比护栏信息。"""
+    pct = remaining_pct
+    if pct is None:
+        pct = extract_remaining_pct_5h(quotas, agent=agent)
+    level = triggered_level_from_remaining_pct(pct)
+    return {
+        "mode": QUOTA_GUARD_MODE,
+        "remaining_pct": pct,
+        "warn_threshold_pct": int(QUOTA_WARN_THRESHOLD_PCT),
+        "critical_threshold_pct": int(QUOTA_CRITICAL_THRESHOLD_PCT),
+        "triggered_level": level,
+    }
 
 
 def _read_antigravity_quota_snapshot(

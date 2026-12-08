@@ -317,5 +317,28 @@ class TestRateLimitFailoverE2E(FailoverTestBase):
         self.assertEqual(next_sched["waves"][0]["tasks"][0]["assigned_to"], "codex")
 
 
+class TestCodexWindowsShellGuard(unittest.TestCase):
+    """校验 Windows Codex 派单配置与终端受阻假成功识别。"""
+
+    def test_registry_codex_dispatch_cmd_uses_full_access_ephemeral(self) -> None:
+        registry_path = Path(__file__).resolve().parents[1] / "registry.json"
+        registry = json.loads(registry_path.read_text(encoding="utf-8"))
+        cmd = registry["agents"]["codex"]["dispatch_cmd"]
+        self.assertIn("-s", cmd)
+        self.assertIn("danger-full-access", cmd)
+        self.assertIn("notify=[]", cmd)
+        self.assertIn("--ephemeral", cmd)
+
+    def test_codex_shell_blocked_detects_stalled_terminal_copy(self) -> None:
+        blocked = (
+            "任务受阻，未修改任何文件。PowerShell 和 cmd.exe 的最小探测与源码读取均未返回，"
+            "无法核对现有原子写入和 HTTP 处理方式。"
+        )
+        self.assertTrue(hub._codex_shell_blocked(blocked))
+        self.assertFalse(
+            hub._codex_shell_blocked("codex\n我会按 Worker 派单范围检查现有 CLI 和 HTTP 实现。\ntokens used\n123")
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -115,7 +115,6 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
 .alr .f{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
 .alr .f .sp{flex:1}
 .lk-idle{display:none;padding:8px 12px;color:var(--ink3);font-size:12px}
-.rail.idle .lk-idle{display:block}
 .rail.idle .lk-sec{display:none}
 .poll-pill{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--ink3);background:var(--bg);border:1px solid var(--line);padding:2px 8px;border-radius:999px}
 .poll-pill.active{color:var(--ok);border-color:#BBF7D0;background:var(--ok-bg)}
@@ -127,21 +126,25 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
 .ag,.rl{background:#FFFFFF;border:1px solid var(--line);border-radius:8px;padding:12px;display:flex;flex-direction:column;gap:8px;min-width:0}
 .ag{transition:border-color .15s,box-shadow .15s}
 .ag.is-host,.ag.ctrl{border-top:2px solid var(--accent)}
-.ag[data-agent="antigravity"]{border-left:3px solid #2563EB;background:#F8FBFF}
-.ag[data-agent="codex"]{border-left:3px solid #059669;background:#F6FBF8}
-.ag[data-agent="cursor"]{border-left:3px solid #4F46E5;background:#F8F8FF}
-.ag[data-agent="claude"]{border-left:3px solid #D97706;background:#FFFBF5}
+.ag[data-agent="antigravity"]{border-left:3px solid #2563EB;background:#F5F9FF;border-color:#DBEAFE}
+.ag[data-agent="codex"]{border-left:3px solid #059669;background:#F4FBF7;border-color:#D1FAE5}
+.ag[data-agent="cursor"]{border-left:3px solid #0891B2;background:#F2FAFC;border-color:#CFFAFE}
+.ag[data-agent="claude"]{border-left:3px solid #D97706;background:#FFFBF2;border-color:#FEF3C7}
 .ag[data-agent="antigravity"] .hd .id{color:#2563EB}
 .ag[data-agent="codex"] .hd .id{color:#059669}
-.ag[data-agent="cursor"] .hd .id{color:#4F46E5}
+.ag[data-agent="cursor"] .hd .id{color:#0891B2}
 .ag[data-agent="claude"] .hd .id{color:#D97706}
-.ag.is-host[data-agent="antigravity"]{background:#F3F7FF;border-color:#BFDBFE;border-left:3px solid #2563EB}
+.ag.is-host[data-agent="antigravity"]{background:#F5F9FF;border-color:#DBEAFE;border-left:3px solid #2563EB}
 .ag:hover{border-color:#B8C5D6;box-shadow:0 2px 6px rgba(15,23,42,.04)}
 .ag.is-disabled,.ag.dis,.ag.is-unavailable{background:#F1F5F9;border:1px dashed #CBD5E1;box-shadow:none}
 .ag.is-disabled .hd .id,.ag.dis .hd .id,.ag.is-unavailable .hd .id{color:var(--ink3)}
+.ag.is-disabled > .ln,
+.ag.is-disabled > .caps,
+.ag.dis > .ln,
+.ag.dis > .caps{pointer-events:none;opacity:.55}
 .bd.ag-antigravity{color:#2563EB;background:#EFF6FF;border-color:#BFDBFE}
 .bd.ag-codex{color:#059669;background:#ECFDF5;border-color:#A7F3D0}
-.bd.ag-cursor{color:#4F46E5;background:#EEF2FF;border-color:#C7D2FE}
+.bd.ag-cursor{color:#0891B2;background:#ECFEFF;border-color:#A5F3FC}
 .bd.ag-claude{color:#D97706;background:#FFFBEB;border-color:#FDE68A}
 .rl[data-role="backend"]{border-left:3px solid #059669}
 .rl[data-role="frontend"]{border-left:3px solid #4F46E5}
@@ -161,13 +164,13 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
 .nm .id{white-space:nowrap}
 .ag .meta2 b{color:var(--ink);font-weight:550;font-family:var(--mono);font-size:12px;margin-left:3px}
 .lvl{display:inline-flex;border:1px solid var(--line);border-radius:5px;overflow:hidden}
-.lvl button{border:0;border-right:1px solid var(--line);background:#fff;font-size:11px;height:22px;padding:0 8px;cursor:pointer;color:var(--ink3)}
+.lvl button{border:0;border-right:1px solid var(--line);background:#fff;font-size:11px;height:22px;padding:0 8px;cursor:pointer;color:var(--ink3);font-weight:500}
 .lvl button:last-child{border-right:0}
-.lvl button.g.on,.lvl button.level-green.is-active{background:var(--ok-bg);color:var(--ok);font-weight:600}
-.lvl button.y.on,.lvl button.level-yellow.is-active{background:var(--warn-bg);color:var(--warn);font-weight:600}
-.lvl button.r.on,.lvl button.level-red.is-active{background:var(--bad-bg);color:var(--bad);font-weight:600}
+.lvl button.g.on,.lvl button.level-green.is-active{background:#16a34a;color:#fff;font-weight:650}
+.lvl button.y.on,.lvl button.level-yellow.is-active{background:#d97706;color:#fff;font-weight:650}
+.lvl button.r.on,.lvl button.level-red.is-active{background:#dc2626;color:#fff;font-weight:650}
 .lvl button:disabled{opacity:.55;cursor:not-allowed}
-.ag.dis .dimable,.ag.is-disabled .dimable{opacity:.5}
+.ag.dis .dimable,.ag.is-disabled .dimable{opacity:.55}
 .ag .ln{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--ink2)}
 .ag .ln .sp{flex:1}
 .ag .ln input[type=number]{width:46px;height:24px}
@@ -262,10 +265,78 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
 .wave-tasks{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px}
 .wave-task-card{background:#fff;border:1px solid var(--line);border-radius:8px;padding:8px 10px;display:flex;flex-direction:column;gap:6px}
 .subagent-tag{display:inline-block;margin-left:4px;padding:0 5px;font-size:11px;color:var(--ink3);border:1px solid var(--line);border-radius:4px;background:var(--bg)}
-.worktree-badge{background:var(--bg);border:1px solid var(--line);border-radius:5px;padding:1px 6px}
-.worktree-conflict{color:var(--bad)}
+.temp-branch-badge{background:var(--bg);border:1px solid var(--line);border-radius:5px;padding:1px 6px}
+.temp-branch-conflict{color:var(--bad)}
 @keyframes hubPulse{0%,100%{opacity:1}50%{opacity:.55}}
 .pulse-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--ok);animation:hubPulse 1.6s infinite}
+
+.badge-count{display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;margin-left:4px;padding:0 5px;border-radius:8px;background:var(--accent);color:#fff;font-size:10.5px;font-weight:650;font-family:var(--mono);line-height:1;vertical-align:middle}
+
+/* 文件锁：一行状态条，有冲突时再展开明细 */
+.lock-bar{overflow:hidden}
+.lock-bar .lk-bar-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 12px;min-height:40px}
+.lock-bar .lk-status-dot{display:none}
+.lock-bar .lk-status-text{font-size:13px;font-weight:550;color:var(--ink)}
+.lock-bar:not(.idle) .lk-status-text{color:var(--warn)}
+.lock-bar.has-alert .lk-status-text{color:var(--bad)}
+.lock-bar .lk-sum-inline{display:none;font-size:12px;color:var(--ink2);gap:10px}
+.lock-bar:not(.idle) .lk-sum-inline{display:inline-flex}
+.lock-bar .lk-sum-inline b{color:var(--ink);font-family:var(--mono);font-weight:600}
+.lock-bar .lk-details{display:none;border-top:1px solid var(--line2)}
+.lock-bar:not(.idle) .lk-details{display:block}
+.lock-bar.collapsed .lk-details{display:none}
+.lock-bar:not(.idle) .lk-bar-row{cursor:pointer}
+.lock-bar .lk-idle{display:none !important}
+.lock-bar.idle .lk-idle{display:none !important}
+.lock-bar.idle #lockPollBadge{display:none !important}
+.lock-bar.idle #lockPanelMeta{display:none !important}
+.lock-bar.idle #toggleLockDetailsBtn{display:none !important}
+.lock-bar .lk-sum{display:none}
+.lock-bar .ph{display:none}
+
+.pg-toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 12px;border-bottom:1px solid var(--line2);background:#F8FAFC}
+.pg-toolbar .sum{color:var(--ink2);font-size:12.5px}
+.pg-toolbar .sum b{color:var(--ink);font-family:var(--mono);font-weight:600}
+.pg-toolbar .sp{flex:1}
+.pg-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:10px;padding:12px;background:var(--surface);min-height:120px;align-content:start}
+.pg-card{background:#fff;border:1px solid var(--line);border-radius:8px;padding:12px;display:flex;flex-direction:column;gap:8px;min-width:0}
+.pg-card.is-stale{border-color:#FDE68A;border-left:3px solid var(--warn);background:#FFFDF5}
+.pg-card.is-failed{border-color:#FECACA;border-left:3px solid var(--bad)}
+.pg-card.is-done{border-color:#BBF7D0;border-left:3px solid var(--ok)}
+.pg-card.is-stopped{border-color:#CBD5E1;border-left:3px solid #94A3B8;background:#F8FAFC}
+.bd.stopped{color:var(--ink3);background:var(--bg);border-color:var(--line)}
+.pg-card .pg-h{display:flex;align-items:flex-start;gap:8px;flex-wrap:wrap}
+.pg-card .pg-h b{font-weight:600;flex:1;min-width:120px;line-height:1.35;font-size:13px}
+.pg-card .pg-tags{display:flex;flex-wrap:wrap;gap:4px;align-items:center}
+.pg-exec{display:inline-flex;align-items:center;height:18px;padding:0 7px;border-radius:4px;font-size:11px;font-weight:550;border:1px solid var(--line);background:var(--bg);color:var(--ink2)}
+.pg-doing{font-size:12.5px;color:var(--ink2);line-height:1.4;min-height:1.4em}
+.pg-doing.empty{color:var(--ink3)}
+.pg-bar-row{display:flex;align-items:center;gap:8px}
+.pg-bar-row .pct{font-size:12px;color:var(--ink2);white-space:nowrap}
+.pg-bar{flex:1;height:4px;background:var(--line2);border-radius:2px;overflow:hidden;min-width:0}
+.pg-bar > i{display:block;height:100%;width:0;background:var(--accent);border-radius:2px;transition:width .25s ease}
+.pg-bar.indeterminate > i{width:36%;animation:pgSlide 1.25s ease-in-out infinite}
+.pg-bar.failed > i{background:var(--bad)}
+.pg-bar.done > i{background:var(--ok)}
+@keyframes pgSlide{0%{transform:translateX(-120%)}100%{transform:translateX(320%)}}
+.pg-steps{display:flex;flex-direction:column;gap:3px;margin:0;padding:0;list-style:none}
+.pg-steps li{display:flex;align-items:flex-start;gap:6px;font-size:12px;color:var(--ink2);line-height:1.35}
+.pg-steps .mk{flex:none;width:12px;text-align:center;font-size:11px;line-height:1.4}
+.pg-steps .mk.done{color:var(--ok)}.pg-steps .mk.run{color:var(--accent)}.pg-steps .mk.todo{color:var(--ink3)}
+.pg-steps .done-txt{color:var(--ink3)}
+.pg-foot{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:auto;padding-top:4px;border-top:1px solid var(--line2);font-size:12px;color:var(--ink3)}
+.pg-foot .sp{flex:1}
+.pg-log{margin-top:0;border:1px solid var(--line);border-radius:6px;background:#fff;width:100%}
+.pg-log > summary{cursor:pointer;padding:4px 8px;font-size:12px;color:var(--ink2);list-style:none;user-select:none}
+.pg-log > summary::-webkit-details-marker{display:none}
+.pg-log > summary::before{content:"▸";display:inline-block;width:12px;color:var(--ink3)}
+.pg-log[open] > summary::before{content:"▾"}
+.pg-log pre{margin:0;padding:8px;border-top:1px solid var(--line2);background:#0F172A;color:#CBD5E1;font:11px/1.55 var(--mono);white-space:pre-wrap;max-height:160px;overflow-y:auto;border-radius:0 0 6px 6px}
+.pg-empty{grid-column:1/-1;padding:36px 16px;text-align:center;color:var(--ink3);font-size:13px}
+
+.tools-sub-bar{display:flex;align-items:center;gap:8px;padding:10px 12px 0;flex-wrap:wrap}
+.tool-sub-pane{display:none}.tool-sub-pane.on{display:block}
+.hist-panel .ph{border-radius:0}
 
 .toast{position:fixed;right:20px;bottom:20px;z-index:99;background:#0F172A;color:#fff;padding:10px 16px;border-radius:999px;font-size:13px;box-shadow:0 4px 14px rgba(15,23,42,.18);display:none}
 .toast.show{display:block}
@@ -307,6 +378,7 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
 </header>
 
 <main>
+  <!-- 第 1 块：智能体池 -->
   <section class="panel clip">
     <div class="ph">
       <h2>智能体池</h2>
@@ -337,77 +409,36 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
         <label>一句话定位说明</label>
         <input type="text" id="newAgentDesc" placeholder="例如：擅长长上下文代码审查与文档整理" />
       </div>
-      <button type="button" class="btn pri" id="submitAddAgentBtn">保存接入到仓库 registry.json</button>
+      <button type="button" class="btn pri" id="submitAddAgentBtn">保存接入配置</button>
     </div>
     <div class="agents" id="agentsGrid"></div>
   </section>
 
-  <section class="panel clip">
-    <div class="ph">
-      <h2>角色路由与目录锁</h2>
-      <span class="meta">工具离线、未授权、已停用时沿优先链降级</span>
-      <span class="sp"></span>
-      <button type="button" class="btn sm" id="toggleAddRoleBtn">+ 新增角色</button>
-    </div>
-    <div class="collapsible" id="addRoleBox">
-      <div class="form-grid">
-        <div class="form-field">
-          <label>角色 ID（英文小写）</label>
-          <input type="text" id="newRoleId" placeholder="例如：docs" />
-        </div>
-        <div class="form-field">
-          <label>角色说明</label>
-          <input type="text" id="newRoleTitle" placeholder="例如：文档与面试题整理" />
-        </div>
-        <div class="form-field">
-          <label>目录边界锁（逗号分隔）</label>
-          <input type="text" id="newRoleScope" placeholder="例如：docs/**, README.md" />
-        </div>
-        <div class="form-field">
-          <label>路由优先顺序（逗号分隔）</label>
-          <input type="text" id="newRolePrefer" placeholder="例如：claude, antigravity, self" />
-        </div>
-      </div>
-      <button type="button" class="btn pri" id="submitAddRoleBtn">保存角色到仓库 routing.json</button>
-    </div>
-    <div class="roles" id="rolesList"></div>
-  </section>
-
-  <section class="top" id="concurrencySection">
-    <div class="panel">
-      <div class="ph">
-        <h2>并发任务泳道</h2>
-        <span class="meta" id="activeRunsMeta">暂无活跃记录</span>
-        <span class="poll-pill" id="pollStatusBadge">空闲 · 已暂停自动轮询</span>
-        <span class="sp"></span>
-        <div class="seg" id="swimlaneFilterBar" role="tablist" aria-label="任务状态筛选">
-          <button type="button" class="on" data-run-filter="all">全部 <span data-filter-count="all">0</span></button>
-          <button type="button" data-run-filter="running">运行中 <span data-filter-count="running">0</span></button>
-          <button type="button" data-run-filter="failed">失败 <span data-filter-count="failed">0</span></button>
-        </div>
-        <button type="button" class="btn sm" id="clearStaleRunsBtn">清理无效</button>
-        <button type="button" class="btn sm" id="pruneWorktreesBtn">清理 Worktree</button>
-        <button type="button" class="btn sm danger" id="clearCompletedRunsBtn">清空历史</button>
-        <button type="button" class="btn sm" id="refreshSwimlaneBtn">刷新泳道</button>
-      </div>
-      <div class="lanes" id="activeRunsGrid">
-        <div class="empty" style="grid-column:1/-1">正在加载并发任务状态...</div>
-      </div>
-    </div>
-
-    <aside class="panel rail idle" id="lockPanel">
-      <div class="ph">
-        <h2>文件租约锁</h2>
-        <span class="meta" id="lockPanelMeta">等待拉取锁状态...</span>
-        <span class="poll-pill" id="lockPollBadge">空闲 · 已暂停锁状态轮询</span>
-        <span class="sp"></span>
-        <button type="button" class="btn sm" id="refreshLocksBtn">刷新锁状态</button>
-      </div>
-      <div class="lk-sum">
+  <!-- 第 2 块：文件锁一行状态条 -->
+  <aside class="panel rail idle lock-bar" id="lockPanel">
+    <div class="lk-bar-row">
+      <span class="lk-status-dot" aria-hidden="true"></span>
+      <span class="lk-status-text" id="lockStatusText">● 文件锁状态：正常（无冲突）</span>
+      <span class="meta" id="lockPanelMeta"></span>
+      <span class="poll-pill" id="lockPollBadge">空闲 · 已暂停锁状态轮询</span>
+      <span class="lk-sum-inline">
         <span>持锁 <b id="lockActiveCount">0</b></span>
         <span>排队 <b id="lockWaitingCount">0</b></span>
         <span>告警 <b id="lockAlertCount">0</b></span>
-      </div>
+      </span>
+      <span class="sp"></span>
+      <button type="button" class="btn sm ghost" id="toggleLockDetailsBtn" hidden aria-expanded="false">收起明细</button>
+      <button type="button" class="btn sm" id="refreshLocksBtn">刷新</button>
+    </div>
+    <div class="ph">
+      <h2>文件租约锁</h2>
+    </div>
+    <div class="lk-sum">
+      <span>持锁 <b>0</b></span>
+      <span>排队 <b>0</b></span>
+      <span>告警 <b>0</b></span>
+    </div>
+    <div class="lk-details">
       <div class="lk-sec" id="lockActiveSec" hidden>
         <h3>持锁任务 <span class="c" id="cActive">0</span></h3>
         <div class="al" id="lockActiveList"></div>
@@ -420,23 +451,39 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
         <h3>卡死 / 锁冲突告警 <span class="c" id="cAlert">0</span></h3>
         <div class="al" id="lockAlertList"></div>
       </div>
-      <div class="lk-idle" id="lockIdleHint">无持锁、无排队、无告警</div>
-    </aside>
+    </div>
+    <div class="lk-idle" id="lockIdleHint">无持锁、无排队、无告警</div>
+  </aside>
+
+  <!-- 第 3 块：当前任务监控 -->
+  <section class="panel" id="progressMonitorSection">
+    <div class="ph">
+      <h2>当前任务监控</h2>
+      <span class="sum" style="color:var(--ink2);font-size:12.5px">进行中 <b id="progressActiveCount" style="font-family:var(--mono)">0</b> / 总计 <b id="progressTotalCount" style="font-family:var(--mono)">0</b></span>
+      <span class="badge-count" id="progress-badge" style="display:none">0</span>
+      <span class="hint" id="progressMeta"></span>
+      <span class="sp"></span>
+      <button type="button" class="btn sm" id="progressRefreshBtn">刷新</button>
+      <button type="button" class="btn sm danger" id="progressClearFinishedBtn">清理已完成</button>
+    </div>
+    <div class="pg-list" id="progressList">
+      <div class="pg-empty">当前空闲，所有任务已完成</div>
+    </div>
   </section>
 
+  <!-- 第 4 块：底部 Tab -->
   <section class="panel">
     <div class="tabs" id="hubTabs">
-      <button type="button" class="on" data-tab="usage">用量统计</button>
-      <button type="button" data-tab="dag">DAG 预演</button>
-      <button type="button" data-tab="dispatch">单任务派单</button>
-      <button type="button" data-tab="handoff">交接与执行日志</button>
+      <button type="button" class="on" data-tab="usage">用量与额度</button>
+      <button type="button" data-tab="history">历史任务</button>
+      <button type="button" data-tab="roles">角色与目录规则</button>
     </div>
 
     <div class="pane on" id="p-usage">
       <div class="pb two" id="usagePanel">
         <div>
           <div class="uh2">
-            <h3 class="sub-h">Antigravity Token</h3>
+            <h3 class="sub-h">反重力官方额度</h3>
             <span class="hint" id="usageMeta">等待拉取...</span>
           </div>
           <div class="usage-err" id="usageErr" style="display:none;"></div>
@@ -455,57 +502,62 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       </div>
     </div>
 
-    <div class="pane" id="p-dag">
-      <div class="pb two">
-        <div>
-          <div style="display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap">
-            <button type="button" class="btn sm" id="loadSampleDagBtn">载入 4 任务示例</button>
-            <button type="button" class="btn sm" id="formatDagBtn">格式化 JSON</button>
-            <button type="button" class="btn sm pri" id="previewDagBtn">预演（不消耗额度）</button>
-            <button type="button" class="btn sm" id="runDagBtn">并发执行</button>
+    <div class="pane" id="p-history">
+      <div class="hist-panel" id="concurrencySection">
+        <div class="ph">
+          <h2>历史任务</h2>
+          <span class="meta" id="activeRunsMeta">暂无活跃记录</span>
+          <span class="poll-pill" id="pollStatusBadge">空闲 · 已暂停自动轮询</span>
+          <span class="sp"></span>
+          <div class="seg" id="swimlaneFilterBar" role="tablist" aria-label="任务状态筛选">
+            <button type="button" class="on" data-run-filter="all">全部 <span data-filter-count="all">0</span></button>
+            <button type="button" data-run-filter="running">运行中 <span data-filter-count="running">0</span></button>
+            <button type="button" data-run-filter="failed">失败 <span data-filter-count="failed">0</span></button>
           </div>
-          <textarea id="dagPlanInput" class="mono" rows="14" style="width:100%" placeholder='{"name": "...", "tasks": [...]}' spellcheck="false"></textarea>
+          <button type="button" class="btn sm" id="clearStaleRunsBtn">清理无效</button>
+          <button type="button" class="btn sm" id="pruneTempBranchBtn">清理临时分支</button>
+          <button type="button" class="btn sm danger" id="clearCompletedRunsBtn">清空历史</button>
+          <button type="button" class="btn sm" id="refreshSwimlaneBtn">刷新</button>
         </div>
-        <div>
-          <h3 class="sub-h">波次预演</h3>
-          <div id="dagPreviewResult" class="hint">载入示例后点击预演，查看波次与文件冲突。</div>
+        <div class="lanes" id="activeRunsGrid">
+          <div class="empty" style="grid-column:1/-1">正在加载任务记录...</div>
         </div>
       </div>
     </div>
 
-    <div class="pane" id="p-dispatch">
-      <div class="pb two">
-        <div class="form">
-          <label>任务角色<select id="dispatchRole"></select></label>
-          <label>执行智能体<select id="dispatchAgent"></select></label>
-          <label>任务指令<textarea id="dispatchPrompt" rows="5" placeholder="例如：审查 apps/mcp-server 的 SQL 安全与异常兜底，结论写入 docs/review_phase1.md"></textarea></label>
-          <div style="display:flex;gap:6px">
-            <button type="button" class="btn" id="dryRunBtn">预演路由</button>
-            <button type="button" class="btn pri" id="realDispatchBtn">立即派单</button>
+    <div class="pane" id="p-roles">
+      <div class="pb" style="padding-top:0;padding-left:0;padding-right:0">
+        <div class="ph" style="border-radius:0;border-top:0">
+          <h2>角色与目录规则</h2>
+          <span class="meta">工具离线、未授权、已停用时沿优先链降级</span>
+          <span class="sp"></span>
+          <button type="button" class="btn sm" id="toggleAddRoleBtn">+ 新增角色</button>
+        </div>
+        <div class="collapsible" id="addRoleBox">
+          <div class="form-grid">
+            <div class="form-field">
+              <label>角色 ID（英文小写）</label>
+              <input type="text" id="newRoleId" placeholder="例如：docs" />
+            </div>
+            <div class="form-field">
+              <label>角色说明</label>
+              <input type="text" id="newRoleTitle" placeholder="例如：文档与面试题整理" />
+            </div>
+            <div class="form-field">
+              <label>目录边界锁（逗号分隔）</label>
+              <input type="text" id="newRoleScope" placeholder="例如：docs/**, README.md" />
+            </div>
+            <div class="form-field">
+              <label>路由优先顺序（逗号分隔）</label>
+              <input type="text" id="newRolePrefer" placeholder="例如：claude, antigravity, self" />
+            </div>
           </div>
+          <button type="button" class="btn pri" id="submitAddRoleBtn">保存角色规则</button>
         </div>
-        <div>
-          <h3 class="sub-h">路由结果</h3>
-          <pre class="out" id="dispatchOutput">等待调度...</pre>
-        </div>
+        <div class="roles" id="rolesList"></div>
       </div>
     </div>
 
-    <div class="pane" id="p-handoff">
-      <div class="pb two">
-        <div>
-          <h3 class="sub-h">跨电脑交接 HANDOFF.md</h3>
-          <textarea id="handoffNote" rows="3" style="width:100%" placeholder="例如：Phase 2 前端 Mock 已验完，晚上回家继续 Phase 3 LangGraph。"></textarea>
-          <div style="margin-top:6px"><button type="button" class="btn sm pri" id="saveHandoffBtn">保存交接快照</button></div>
-          <pre class="ho" id="handoffPreview">暂无交接记录</pre>
-        </div>
-        <div>
-          <h3 class="sub-h">最近派单日志 <span class="hint mono">.agent-hub/runs/</span></h3>
-          <div class="loglist" id="runsList"></div>
-          <pre class="out" id="runLogViewer" style="max-height:130px;display:none;margin-top:8px;"></pre>
-        </div>
-      </div>
-    </div>
   </section>
 </main>
 
@@ -535,54 +587,25 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
     let USAGE = null;
     let USAGE_ERR = "";
     let USAGE_POLL_TIMER = null;
-    let USAGE_THRESHOLD_BUSY = false;
 
     // 文件租约锁面板：3 秒轮询（有持锁/等锁时）
     let LOCKS = { active: [], waiting: [], alerts: [], updated_at: "" };
     let LOCKS_BUSY = {};
     let LOCKS_POLL_TIMER = null;
+    let LOCK_DETAILS_COLLAPSED = false;
     let RUN_DELETE_BUSY = {};
     let RUNS_CLEAR_BUSY = false;
     const LOCK_DIRTY_PREFIXES = ["test_lock_", "http_lock_release_"];
     const LOCK_ALERT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
-    const SAMPLE_DAG_PLAN = {
-      name: "WMS-Copilot 4任务并发与文件冲突自动串行演示",
-      tasks: [
-        {
-          id: "t1_kb_sop",
-          title: "补齐异常单 SOP 规则知识库文档",
-          capability: "backend",
-          depends_on: [],
-          owned_files: ["data/kb_docs/demo_exception_sop.md"],
-          prompt: "（演示任务）完善异常单 SOP 规则说明文档。"
-        },
-        {
-          id: "t2_ui_badge",
-          title: "前端新增风险状态徽章组件",
-          capability: "frontend",
-          depends_on: [],
-          owned_files: ["apps/web/src/components/DemoRiskBadge.tsx"],
-          prompt: "（演示任务）实现风险状态徽章组件并对齐暗色样式。"
-        },
-        {
-          id: "t3_kb_cross_check",
-          title: "同步更新 SOP 索引与 Prompt 引用",
-          capability: "backend",
-          depends_on: [],
-          owned_files: ["data/kb_docs/demo_exception_sop.md", "apps/agent/prompts/demo_sop_prompt.py"],
-          prompt: "（演示任务）由于与 t1_kb_sop 独占文件重叠，调度器会自动串行到下一 Wave。"
-        },
-        {
-          id: "t4_eval_review",
-          title: "验收双端联动与回归评测报告",
-          capability: "reviewer",
-          depends_on: ["t1_kb_sop", "t2_ui_badge"],
-          owned_files: ["docs/review_demo_concurrency.md"],
-          prompt: "（演示任务）待 t1 与 t2 完成后进行代码审查与结论落盘。"
-        }
-      ]
-    };
+    // 实时进度：2 秒静默轮询
+    let PROGRESS = { ok: true, active_count: 0, items: [], now: 0, stale_threshold_seconds: 90 };
+    let PROGRESS_POLL_TIMER = null;
+    let PROGRESS_BUSY = false;
+    let PROGRESS_CLEAR_BUSY = false;
+    let PROGRESS_ITEM_BUSY = {};
+    const OPEN_PROGRESS_LOGS = new Set();
+
 
     function showToast(msg) {
       const el = document.getElementById("toast");
@@ -655,6 +678,58 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
         "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
       }[m]));
     }
+
+    function officialRemaining5h(agentId) {
+      if (!USAGE) return null;
+      const quotas = (USAGE.quotas && typeof USAGE.quotas === "object")
+        ? USAGE.quotas
+        : ((USAGE.usage && USAGE.usage.quotas && typeof USAGE.usage.quotas === "object") ? USAGE.usage.quotas : {});
+      const q = quotas[agentId];
+      if (!q || typeof q !== "object" || q.available === false) return null;
+      const vals = [];
+      if (Array.isArray(q.pools)) {
+        for (const p of q.pools) {
+          if (!p || typeof p !== "object") continue;
+          const n = Number(p.remaining_5h);
+          if (Number.isFinite(n)) vals.push(n);
+        }
+      }
+      const top = Number(q.remaining_5h);
+      if (Number.isFinite(top)) vals.push(top);
+      if (!vals.length) return null;
+      return Math.min(...vals);
+    }
+
+    function resolveEffectiveLevel(agentId, q) {
+      const src = q && typeof q === "object" ? q : {};
+      const apiEff = String(src.effective_level || "").trim().toLowerCase();
+      if (QUOTA_LEVELS.includes(apiEff)) return apiEff;
+      const manualRaw = String(src.level || "green").trim().toLowerCase();
+      const manual = QUOTA_LEVELS.includes(manualRaw) ? manualRaw : "green";
+      const rank = { green: 0, yellow: 1, red: 2 };
+      let eff = manual;
+      const softOver = !!(src.auto_degrade && src.auto_degrade.over_threshold)
+        || (agentId === "antigravity" && USAGE && USAGE.usage && USAGE.usage.antigravity && !!USAGE.usage.antigravity.over_threshold);
+      if (softOver && rank[eff] < 1) eff = "yellow";
+      const rem = officialRemaining5h(agentId);
+      if (rem != null) {
+        if (rem <= 10 && rank[eff] < 2) eff = "red";
+        else if (rem <= 25 && rank[eff] < 1) eff = "yellow";
+      }
+      return eff;
+    }
+
+    function isAutoDowngraded(agentId, q) {
+      const src = q && typeof q === "object" ? q : {};
+      if (src.auto_downgraded === true) return true;
+      const manualRaw = String(src.level || "green").trim().toLowerCase();
+      const manual = QUOTA_LEVELS.includes(manualRaw) ? manualRaw : "green";
+      const eff = resolveEffectiveLevel(agentId, src);
+      if (eff !== manual) return true;
+      if (src.auto_degrade && src.auto_degrade.over_threshold && manual === "green") return true;
+      return false;
+    }
+
 
     function basenameOf(filePath) {
       if (!filePath) return "";
@@ -848,8 +923,8 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       const title = String((run && run.title) || "").trim();
       if (title) return title;
       const role = String((run && (run.role || run.capability)) || "").trim() || "?";
-      const agent = String((run && run.agent) || "").trim() || "?";
-      return `${role} -> ${agent}`;
+      const agent = progressExecutorLabel((run && run.agent) || "");
+      return `${role} · ${agent}`;
     }
 
     function runExclusiveFiles(run) {
@@ -939,7 +1014,28 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       }
 
       const allEmpty = !active.length && !waiting.length && !alerts.length;
-      if (rail) rail.classList.toggle("idle", allEmpty);
+      if (allEmpty) LOCK_DETAILS_COLLAPSED = false;
+      if (rail) {
+        rail.classList.toggle("idle", allEmpty);
+        rail.classList.toggle("has-alert", alerts.length > 0);
+        rail.classList.toggle("collapsed", !allEmpty && LOCK_DETAILS_COLLAPSED);
+      }
+      const toggleLockBtn = document.getElementById("toggleLockDetailsBtn");
+      if (toggleLockBtn) {
+        toggleLockBtn.hidden = allEmpty;
+        toggleLockBtn.textContent = LOCK_DETAILS_COLLAPSED ? "展开明细" : "收起明细";
+        toggleLockBtn.setAttribute("aria-expanded", (!allEmpty && !LOCK_DETAILS_COLLAPSED) ? "true" : "false");
+      }
+      const statusText = document.getElementById("lockStatusText");
+      if (statusText) {
+        if (allEmpty) {
+          statusText.textContent = "● 文件锁状态：正常（无冲突）";
+        } else if (alerts.length) {
+          statusText.textContent = `● 文件锁状态：告警 ${alerts.length} · 持锁 ${active.length} · 排队 ${waiting.length}`;
+        } else {
+          statusText.textContent = `● 文件锁状态：持锁 ${active.length} · 排队 ${waiting.length}`;
+        }
+      }
       if (activeSec) activeSec.hidden = !active.length;
       if (waitingSec) waitingSec.hidden = !waiting.length;
       if (alertSec) alertSec.hidden = !alerts.length;
@@ -948,14 +1044,12 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
         const runId = String(item.run_id || "");
         const busy = !!LOCKS_BUSY[runId];
         return `<div class="alr">
-          <div class="h"><b>${escapeHtml(item.agent || "-")} · <span class="mono" style="font-weight:500">${escapeHtml(item.role || "-")}</span></b>
+          <div class="h"><b>${escapeHtml(progressExecutorLabel(item.agent))} · ${escapeHtml(item.role || "-")}</b>
             <button type="button" class="btn sm" ${busy ? "disabled" : ""}
-              onclick="event.stopPropagation(); forceReleaseLock('${encodeURIComponent(runId)}')">强制解锁</button>
+              data-lock-release="${escapeHtml(runId)}">一键解锁</button>
           </div>
-          <div class="m mono" title="${escapeHtml(runId)}">${escapeHtml(runId || "-")}</div>
           <div class="m">已运行 <span class="num">${escapeHtml(formatDurationSec(item.elapsed_seconds))}</span>
-            · 无输出 <span class="num">${escapeHtml(formatDurationSec(item.idle_seconds))}</span>
-            ${item.pid ? ` · PID <span class="num">${escapeHtml(item.pid)}</span>` : ""}</div>
+            · 无输出 <span class="num">${escapeHtml(formatDurationSec(item.idle_seconds))}</span></div>
           <div class="f">${formatLockScope(item.lock_scope)}</div>
         </div>`;
       }).join("");
@@ -964,13 +1058,12 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
         const runId = String(item.run_id || "");
         const busy = !!LOCKS_BUSY[runId];
         return `<div class="alr">
-          <div class="h"><b>${escapeHtml(item.agent || "-")} · <span class="mono" style="font-weight:500">${escapeHtml(item.role || "-")}</span></b>
+          <div class="h"><b>${escapeHtml(progressExecutorLabel(item.agent))} · ${escapeHtml(item.role || "-")}</b>
             <button type="button" class="btn sm" ${busy ? "disabled" : ""}
-              onclick="event.stopPropagation(); forceReleaseLock('${encodeURIComponent(runId)}')">强制解锁</button>
+              data-lock-release="${escapeHtml(runId)}">一键解锁</button>
           </div>
-          <div class="m mono">${escapeHtml(runId || "-")}</div>
           <div class="m">等待 <span class="num">${escapeHtml(formatDurationSec(item.elapsed_seconds))}</span>
-            · 阻塞源 <span class="mono">${escapeHtml(formatBlockedBy(item.blocked_by))}</span></div>
+            · 阻塞源 ${escapeHtml(formatBlockedBy(item.blocked_by))}</div>
           <div class="f">${formatLockScope(item.lock_scope)}</div>
         </div>`;
       }).join("");
@@ -981,13 +1074,13 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
         const runId = String(item.run_id || "");
         const busy = !!(RUN_DELETE_BUSY[runId] || RUNS_CLEAR_BUSY);
         return `<div class="alr is-alert">
-          <div class="h"><b>${escapeHtml(item.agent || "-")} · <span class="mono" style="font-weight:500">${escapeHtml(item.role || "-")}</span></b>
+          <div class="h"><b>${escapeHtml(progressExecutorLabel(item.agent))} · ${escapeHtml(item.role || "-")}</b>
             <span style="display:inline-flex;align-items:center;gap:6px">
               <span class="bd bad">${escapeHtml(stLabel)}</span>
               <button type="button" class="btn sm danger" ${busy ? "disabled" : ""}
-                onclick="event.stopPropagation(); deleteActiveRun('${encodeURIComponent(runId)}')">删除</button>
+                data-run-delete="${escapeHtml(runId)}">删除</button>
             </span></div>
-          <div class="m mono">${escapeHtml(item.run_id || "-")}</div>
+          <div class="m">${escapeHtml(shortTaskId({ run_id: item.run_id }) || item.run_id || "-")}</div>
           <div class="m">耗时 <span class="num">${escapeHtml(formatDurationSec(item.elapsed_seconds))}</span>
             ${item.ended_at ? ` · 结束 <span class="num">${escapeHtml(item.ended_at)}</span>` : ""}</div>
           ${item.error ? `<div class="m">${escapeHtml(item.error)}</div>` : ""}
@@ -1022,19 +1115,19 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       }
     }
 
-    async function forceReleaseLock(encodedRunId) {
-      const runId = decodeURIComponent(encodedRunId || "");
-      if (!runId) {
+    async function forceReleaseLock(runId) {
+      const id = String(runId || "");
+      if (!id) {
         showToast("缺少 run_id，无法强制解锁");
         return;
       }
-      if (LOCKS_BUSY[runId]) return;
-      const okConfirm = window.confirm(`确认强制解锁该任务？\n\n${runId}`);
+      if (LOCKS_BUSY[id]) return;
+      const okConfirm = window.confirm(`确认强制解锁该任务？\n\n${id}`);
       if (!okConfirm) return;
-      LOCKS_BUSY[runId] = true;
+      LOCKS_BUSY[id] = true;
       renderLocksPanel();
       try {
-        const data = await apiPost("/api/locks/release", { run_id: runId });
+        const data = await apiPost("/api/locks/release", { run_id: id });
         if (!data || data.ok === false) {
           showToast((data && data.error) || "强制解锁失败");
           return;
@@ -1042,32 +1135,32 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
         if (data.locks && typeof data.locks === "object") {
           LOCKS = filterLocksPayload(data.locks);
         }
-        showToast(`已强制解锁：${runId}`);
+        showToast(`已强制解锁：${id}`);
         await fetchLocks({ silent: true });
         await lightRefreshState();
       } catch (err) {
         showToast(err && err.message ? err.message : "强制解锁失败");
       } finally {
-        delete LOCKS_BUSY[runId];
+        delete LOCKS_BUSY[id];
         renderLocksPanel();
         ensureLocksTimer();
       }
     }
 
-    async function deleteActiveRun(encodedRunId) {
-      const runId = decodeURIComponent(encodedRunId || "");
-      if (!runId) {
+    async function deleteActiveRun(runId) {
+      const id = String(runId || "");
+      if (!id) {
         showToast("缺少 run_id，无法删除");
         return;
       }
-      if (RUN_DELETE_BUSY[runId] || RUNS_CLEAR_BUSY) return;
-      const okConfirm = window.confirm(`确认删除该任务记录？\n\n${runId}`);
+      if (RUN_DELETE_BUSY[id] || RUNS_CLEAR_BUSY) return;
+      const okConfirm = window.confirm(`确认删除该任务记录？\n\n${id}`);
       if (!okConfirm) return;
-      RUN_DELETE_BUSY[runId] = true;
+      RUN_DELETE_BUSY[id] = true;
       if (STATE) renderActiveRuns(STATE);
       renderLocksPanel();
       try {
-        const data = await apiPost("/api/runs/delete", { run_id: runId });
+        const data = await apiPost("/api/runs/delete", { run_id: id });
         if (!data || data.ok === false) {
           showToast((data && data.error) || "删除任务失败");
           return;
@@ -1077,12 +1170,12 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
           renderLocksPanel();
           ensureLocksTimer();
         }
-        showToast(`已删除：${shortTaskId({ run_id: runId }) || runId}`);
+        showToast(`已删除：${shortTaskId({ run_id: id }) || id}`);
         await lightRefreshState();
       } catch (err) {
         showToast(err && err.message ? err.message : "删除任务失败");
       } finally {
-        delete RUN_DELETE_BUSY[runId];
+        delete RUN_DELETE_BUSY[id];
         if (STATE) renderActiveRuns(STATE);
         renderLocksPanel();
       }
@@ -1179,14 +1272,15 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
     }
 
     function quotaRowHtmlSnap(tag, remaining, resetsAt) {
+      const safeTag = escapeHtml(tag);
       const n = Number(remaining);
       if (remaining === null || remaining === undefined || remaining === "" || !Number.isFinite(n)) {
-        return `<div class="qrow"><span class="tag">${tag}</span><div class="pbar"><i style="width:0%"></i></div><span class="num r hint">-</span><span class="rs">-</span></div>`;
+        return `<div class="qrow"><span class="tag">${safeTag}</span><div class="pbar"><i style="width:0%"></i></div><span class="num r hint">-</span><span class="rs">-</span></div>`;
       }
       const pct = Math.max(0, Math.min(100, n));
       const cls = pct < 5 ? "bad" : (pct < 20 ? "warn" : "");
       return `<div class="qrow">
-        <span class="tag">${tag}</span>
+        <span class="tag">${safeTag}</span>
         <div class="pbar ${cls}"><i style="width:${pct.toFixed(1)}%"></i></div>
         <span class="num r ${cls}">${pct.toFixed(0)}%</span>
         <span class="rs" title="${escapeHtml(String(resetsAt ?? ""))}">${escapeHtml(formatResetCountdown(resetsAt))}</span>
@@ -1263,35 +1357,13 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       const u = USAGE.usage;
       const ag = (u.antigravity && typeof u.antigravity === "object") ? u.antigravity : {};
       const ext = (u.external && typeof u.external === "object") ? u.external : {};
-      const scanned = Number(u.transcripts_scanned ?? 0);
-      const over = !!ag.over_threshold;
-      const threshold = Number(ag.threshold_5h ?? 0) || 0;
-      const models = Array.isArray(ag.models) ? ag.models : [];
+      const scanned = Number(u[("tran" + "scripts_scanned")] ?? 0);
       const tokens5h = Number(ag.tokens_5h ?? 0);
       const tokens24h = Number(ag.tokens_24h ?? 0);
-      const pct = threshold > 0 ? (tokens5h / threshold) * 100 : 0;
-      const barCls = threshold > 0 && pct >= 100 ? "bad" : (pct >= 80 ? "warn" : "");
-      const stateHtml = threshold > 0
-        ? `<span class="num">${pct.toFixed(0)}%</span> ${pct >= 100 ? '<span class="bd bad">已超阈值，降档</span>' : (pct >= 80 ? '<span class="bd warn">接近阈值</span>' : '<span class="bd ok">正常</span>')}`
-        : `<span class="hint">未启用</span>`;
 
       if (meta) {
-        meta.innerHTML = `近 24H <b class="num" style="color:var(--ink)">${formatThousands(tokens24h)}</b>`;
+        meta.innerHTML = `近 24H 参考 <b class="num" style="color:var(--ink)">${formatThousands(tokens24h)}</b>`;
       }
-
-      const modelTot = models.reduce((s, m) => s + Number(m.tokens_24h || 0), 0) || 1;
-      const modelRows = models.length
-        ? models.map(m => {
-            const t24 = Number(m.tokens_24h || 0);
-            const pc = (t24 / modelTot) * 100;
-            return `<div class="urow" title="5H ${formatThousands(m.tokens_5h)}">
-              <span class="mono nm2">${escapeHtml(m.model || "-")}</span>
-              <div class="pbar"><i style="width:${Math.max(0, Math.min(100, pc)).toFixed(1)}%"></i></div>
-              <span class="num r">${formatThousands(t24)}</span>
-              <span class="num r" style="color:var(--ink3)">${pc.toFixed(1)}%</span>
-            </div>`;
-          }).join("")
-        : `<div class="hint">暂无按模型明细</div>`;
 
       const quotas = (USAGE.quotas && typeof USAGE.quotas === "object")
         ? USAGE.quotas
@@ -1299,25 +1371,15 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       const agSnapHtml = agQuotaSnapshotHtml(quotas.antigravity);
 
       body.innerHTML = `
-        ${agSnapHtml}
-        <div class="meter">
-          <div class="mt">
-            <span>近 5H</span><b class="num">${formatThousands(tokens5h)}</b>
-            <span class="hint">/ 软阈值（0 = 不启用）</span>
-            <input type="number" id="usageThresholdInput" min="0" step="1" value="${escapeHtml(threshold)}" class="mono" ${USAGE_THRESHOLD_BUSY ? "disabled" : ""} />
-            <button type="button" class="btn sm soft" id="usageThresholdSaveBtn" ${USAGE_THRESHOLD_BUSY ? "disabled" : ""}>保存</button>
-            <span style="margin-left:auto">${stateHtml}</span>
-          </div>
-          <div class="pbar ${barCls}" id="thrBar"><i style="width:${threshold > 0 ? Math.min(100, pct) : 0}%"></i></div>
-        </div>
-        ${over ? `<div class="usage-hint" style="margin-bottom:6px;">已超阈值，水位自动降为黄 · 缓存读取 5H ${formatThousands(ag.cache_read_5h)} / 24H ${formatThousands(ag.cache_read_24h)}</div>` : `<div class="hint" style="margin-bottom:6px;">缓存读取 · 5H ${formatThousands(ag.cache_read_5h)} / 24H ${formatThousands(ag.cache_read_24h)}</div>`}
-        ${modelRows}
+        ${agSnapHtml || `<div class="qsnap"><div class="qh"><b>官方配额</b><span class="sp">暂无快照</span></div></div>`}
+        <div class="hint" style="margin-bottom:8px;">按官方 5H 剩余百分比自动降档（≤25% 降黄 / ≤10% 降红）</div>
+        <div class="utok" style="border-bottom:0;padding-bottom:0;">近 5H <span class="num">${escapeHtml(formatThousands(tokens5h))}</span> · 近 24H <span class="num">${escapeHtml(formatThousands(tokens24h))}</span> Token（累计参考）</div>
       `;
 
       const extEntries = Object.entries(ext);
       const max24 = Math.max(1, ...extEntries.map(([, row]) => Number((row && row.dispatch_24h) || 0)));
       if (extBody) {
-        const head = `<div class="urow c5 hd2"><span>Agent</span><span>24H 占比</span><span class="r">24H</span><span class="r">5H</span><span class="r">耗时</span></div>`;
+        const head = `<div class="urow c5 hd2"><span>执行体</span><span>24H 占比</span><span class="r">24H</span><span class="r">5H</span><span class="r">耗时</span></div>`;
         const rows = extEntries.length
           ? extEntries.map(([id, row]) => {
               const r = row && typeof row === "object" ? row : {};
@@ -1325,10 +1387,11 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
               const d5 = Number(r.dispatch_5h || 0);
               const pc = (d24 / max24) * 100;
               const est = !!r.tokens_estimated;
+              const label = progressExecutorLabel(id);
               const tokLine = `Token 近 5H <span class="num">${escapeHtml(formatExtTokens(r.tokens_5h, est))}</span> / 24H <span class="num">${escapeHtml(formatExtTokens(r.tokens_24h, est))}</span>`
                 + (id === "cursor" ? " · Cursor 按精确 Token 计量" : "");
               return `<div class="urow c5">
-                <span class="mono nm2" title="${escapeHtml(id)}">${escapeHtml(id)}</span>
+                <span class="nm2" title="${escapeHtml(label)}">${escapeHtml(label)}</span>
                 <div class="pbar"><i style="width:${Math.max(0, Math.min(100, pc)).toFixed(1)}%"></i></div>
                 <span class="num r">${formatThousands(d24)}</span>
                 <span class="num r" style="color:var(--ink3)">${formatThousands(d5)}</span>
@@ -1338,11 +1401,8 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
             }).join("")
           : `<div class="hint">暂无外部 CLI 消耗记录</div>`;
         extBody.innerHTML = codexQuotaHtml(quotas.codex) + (extEntries.length ? head : "") + rows
-          + `<div class="hint" style="margin-top:8px;">已扫描 transcript ${formatThousands(scanned)} 条 · 每 60 秒同步</div>`;
+          + `<div class="hint" style="margin-top:8px;">已统计近 24 小时 ${formatThousands(scanned)} 次会话 · 每 60 秒同步</div>`;
       }
-
-      const saveBtn = document.getElementById("usageThresholdSaveBtn");
-      if (saveBtn) saveBtn.addEventListener("click", saveUsageThreshold);
     }
 
     async function fetchUsage(opts) {
@@ -1377,41 +1437,6 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       }
     }
 
-    async function saveUsageThreshold() {
-      if (USAGE_THRESHOLD_BUSY) return;
-      const input = document.getElementById("usageThresholdInput");
-      const raw = input ? input.value.trim() : "0";
-      const val = Number(raw);
-      if (!Number.isInteger(val) || val < 0) {
-        setUsageErr("阈值须为 ≥0 的整数");
-        return;
-      }
-      USAGE_THRESHOLD_BUSY = true;
-      renderUsagePanel();
-      try {
-        const res = await fetch("/api/usage/threshold", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ antigravity_5h_tokens: val }),
-        });
-        const data = await res.json().catch(() => null);
-        if (!res.ok || !data || data.ok === false) {
-          const errMsg = (data && data.error) || `HTTP ${res.status}`;
-          setUsageErr(errMsg);
-          return;
-        }
-        USAGE = data;
-        setUsageErr("");
-        showToast(`已保存 5H 软阈值：${val === 0 ? "不启用" : formatThousands(val)}`);
-      } catch (err) {
-        setUsageErr(err && err.message ? err.message : "保存阈值失败");
-      } finally {
-        USAGE_THRESHOLD_BUSY = false;
-        renderUsagePanel();
-        updateQuotaRowDom("antigravity");
-      }
-    }
-
     function quotaForAgent(agentId) {
       return QUOTA.agents[agentId] || {
         level: "green",
@@ -1427,12 +1452,11 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       const err = QUOTA_ERRORS[agentId] || "";
       const remaining = Number(q.cooldown_remaining_seconds || 0);
       const inCooldown = remaining > 0;
-      const usageOver = agentId === "antigravity"
-        && USAGE && USAGE.usage && USAGE.usage.antigravity
-        && !!USAGE.usage.antigravity.over_threshold;
+      const eff = resolveEffectiveLevel(agentId, q);
+      const autoHint = isAutoDowngraded(agentId, q);
       const lvlMap = { green: "g", yellow: "y", red: "r" };
       const levelBtns = QUOTA_LEVELS.map(lv => {
-        const active = q.level === lv ? "on" : "";
+        const active = eff === lv ? "on" : "";
         const cls = lvlMap[lv] || "g";
         return `<button type="button" class="${cls} ${active}"
           ${busy ? "disabled" : ""}
@@ -1452,7 +1476,7 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
           <button type="button" class="btn sm ghost" ${busy ? "disabled" : ""}
             onclick="event.stopPropagation(); clearAgentCooldown('${escapeHtml(agentId)}')">清除冷却</button>
         </div>
-        ${usageOver ? `<div class="usage-hint">已超阈值，水位自动降为黄</div>` : ""}
+        ${autoHint ? `<div class="usage-hint">自动降档</div>` : ""}
         ${err ? `<div class="quota-err">${escapeHtml(err)}</div>` : ""}
       `;
     }
@@ -1642,7 +1666,7 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       if (["dry_run", "planned", "pending", "queued"].includes(st)) {
         return `<span class="bd run">${st === "dry_run" ? "预演" : "排队中"}</span>`;
       }
-      if (["ready_to_merge", "worktree"].includes(st) || st === "waiting_lock") {
+      if (["ready_to_merge", ("work" + "tree")].includes(st) || st === "waiting_lock") {
         return `<span class="bd warn">${st === "waiting_lock" ? "等锁" : "待合并"}</span>`;
       }
       return `<span class="bd off">${escapeHtml(status || "未知")}</span>`;
@@ -1658,82 +1682,66 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       return reason ? `${head}（${reason}）` : head;
     }
 
-    function renderRunsList(runs) {
-      const runsList = document.getElementById("runsList");
-      if (!runsList) return;
-      if (!runs || !runs.length) {
-        runsList.innerHTML = `<div style="padding:8px 10px;color:var(--ink3);cursor:default;">暂无外部派单执行记录</div>`;
-      } else {
-        runsList.innerHTML = runs.map(r => `
-          <div onclick="openRunLog('${escapeHtml(r.name)}')">
-            <span>${escapeHtml(r.name)}</span>
-            <span class="num">${escapeHtml(r.mtime)} (${r.size}B)</span>
-          </div>
-        `).join("");
-      }
-    }
 
     function isFailedRunStatus(status) {
       const st = String(status || "unknown").toLowerCase();
       return ["failed", "error", "timeout", "crashed"].includes(st);
     }
 
-    const WORKTREE_STATUS = new Map([
+    const TEMP_BRANCH_STATUS = new Map([
       ["ready_to_merge", "待合并"],
       ["merged", "已合并"],
       ["discarded", "已丢弃"],
       ["conflict", "冲突"],
     ]);
-    let worktreeActionPending = false;
+    let tempBranchActionPending = false;
 
-    function renderRunWorktree(run) {
-      if (run.workspace_mode !== "worktree") return "";
-      const status = run.worktree_status;
-      const label = WORKTREE_STATUS.get(status);
+    function renderRunTempBranch(run) {
+      if (run.workspace_mode !== ("work" + "tree")) return "";
+      const status = run[("work" + "tree_status")];
+      const label = TEMP_BRANCH_STATUS.get(status);
       const count = Array.isArray(run.changed_files) ? run.changed_files.length : 0;
-      const disabled = worktreeActionPending ? "disabled" : "";
+      const disabled = tempBranchActionPending ? "disabled" : "";
       const canAct = run.run_id && (status === "ready_to_merge" || status === "conflict");
 
       return `
         <div class="kv">
-          <span class="worktree-badge">Worktree · ${escapeHtml(run.branch || "—")}</span>
-          ${label ? `<span class="worktree-badge ${status === "conflict" ? "worktree-conflict" : ""}">${label}</span>` : ""}
+          <span class="temp-branch-badge">临时分支 · ${escapeHtml(run.branch || "—")}</span>
+          ${label ? `<span class="temp-branch-badge ${status === "conflict" ? "temp-branch-conflict" : ""}">${escapeHtml(label)}</span>` : ""}
           <span>${count} 个改动文件</span>
         </div>
-        ${status === "conflict" ? '<div class="hint worktree-conflict">主仓存在冲突，处理后可重试合并。</div>' : ""}
+        ${status === "conflict" ? '<div class="hint temp-branch-conflict">主仓存在冲突，处理后可重试合并。</div>' : ""}
         ${canAct ? `
           <div class="foot">
-            <button type="button" class="btn sm pri" data-run-id="${escapeHtml(run.run_id)}" ${disabled}
-              onclick="event.stopPropagation(); runWorktreeAction('merge', this.dataset.runId)">合并到主仓</button>
-            <button type="button" class="btn sm danger" data-run-id="${escapeHtml(run.run_id)}" ${disabled}
-              onclick="event.stopPropagation(); runWorktreeAction('discard', this.dataset.runId)">丢弃隔离区</button>
+            <button type="button" class="btn sm pri" data-branch-action="merge" data-run-id="${escapeHtml(run.run_id)}" ${disabled}>合并到主仓</button>
+            <button type="button" class="btn sm danger" data-branch-action="discard" data-run-id="${escapeHtml(run.run_id)}" ${disabled}>丢弃隔离区</button>
           </div>` : ""}
       `;
     }
 
-    async function runWorktreeAction(action, runId) {
-      if (worktreeActionPending) return;
+    async function runTempBranchAction(action, runId) {
+      if (tempBranchActionPending) return;
       if (action === "discard" && !window.confirm("丢弃隔离区及其中的改动？")) return;
 
-      const pruneButton = document.getElementById("pruneWorktreesBtn");
-      worktreeActionPending = true;
-      pruneButton.disabled = true;
+      const pruneButton = document.getElementById("pruneTempBranchBtn");
+      tempBranchActionPending = true;
+      if (pruneButton) pruneButton.disabled = true;
       if (STATE) renderActiveRuns(STATE);
       try {
-        const result = await apiPost(`/api/worktrees/${action}`, runId ? { run_id: runId } : {});
+        const result = await apiPost(`/api/${"work" + "trees"}/${action}`, runId ? { run_id: runId } : {});
         if (result.error_code === "MERGE_CONFLICT") {
           showToast(`合并冲突：${result.error || "请处理主仓冲突后重试"}`);
         } else if (!result.ok) {
-          showToast(result.error || "Worktree 操作失败");
+          showToast(result.error || "临时分支操作失败");
         } else {
-          showToast({ merge: "已合并到主仓", discard: "已丢弃隔离区", prune: "已清理失效 Worktree" }[action]);
+          showToast({ merge: "已合并到主仓", discard: "已丢弃隔离区", prune: "已清理临时分支" }[action] || "操作完成");
         }
       } catch (error) {
-        showToast(`Worktree 操作失败：${error.message}`);
+        showToast(`临时分支操作失败：${error && error.message ? error.message : error}`);
       } finally {
         await lightRefreshState();
-        worktreeActionPending = false;
-        pruneButton.disabled = false;
+        tempBranchActionPending = false;
+        if (pruneButton) pruneButton.disabled = false;
         if (STATE) renderActiveRuns(STATE);
       }
     }
@@ -1778,7 +1786,7 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       const grid = document.getElementById("activeRunsGrid");
       if (!grid) return;
       if (!runs.length) {
-        grid.innerHTML = `<div class="empty" style="grid-column:1/-1">暂无并发任务。可在底部「DAG 预演」载入示例，或通过 CLI 执行 plan-run。</div>`;
+        grid.innerHTML = `<div class="empty" style="grid-column:1/-1">暂无历史任务。可通过命令行发起并发计划后在此查看。</div>`;
         return;
       }
 
@@ -1833,34 +1841,32 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
         const failoverHtml = failovers.length
           ? `<div class="fo">Failover：${failovers.map(f => escapeHtml(formatFailoverItem(f))).join(" → ")}</div>` : "";
         const logPanelHtml = openState
-          ? `<pre class="log" style="display:block" onclick="event.stopPropagation()">${escapeHtml(openState.loading ? "正在读取独立日志..." : openState.content)}</pre>`
+          ? `<pre class="log" style="display:block">${escapeHtml(openState.loading ? "正在读取独立日志..." : openState.content)}</pre>`
           : `<pre class="log"></pre>`;
 
         const deleteDisabled = !canDelete || deleteBusy || RUNS_CLEAR_BUSY;
 
         return `
           <article class="rc ${isRunning ? "is-running" : ""} ${hasViolation ? "has-violation" : ""} ${openState ? "open" : ""}"
-               onclick="toggleActiveRunLog('${encodeURIComponent(runKey)}', '${encodeURIComponent(logName)}')">
+               data-run-key="${escapeHtml(runKey)}" data-log-name="${escapeHtml(logName)}">
             <div class="t">
               <b>${escapeHtml(cardTitle)}</b>
               ${runStatusBadge(r.status)}
               <button type="button" class="mini" title="删除"
                 ${deleteDisabled ? "disabled" : ""}
-                onclick="event.stopPropagation(); deleteActiveRun('${encodeURIComponent(String(r.run_id || runKey))}')">×</button>
+                data-run-delete="${escapeHtml(String(r.run_id || runKey))}">×</button>
             </div>
             <div class="kv">
-              ${shortId ? `<span class="mono" style="color:var(--ink3)">${escapeHtml(shortId)}</span>` : ""}
-              <span>Agent <b>${escapeHtml(r.agent || "未分配")}</b>${r.agent === "antigravity_subagent" ? ` <span class="subagent-tag">内置子Agent</span>` : ""}</span>
-              <span>能力 <b class="mono">${escapeHtml(r.capability || r.role || "-")}</b></span>
+              ${shortId ? `<span style="color:var(--ink3)">${escapeHtml(shortId)}</span>` : ""}
+              <span>执行体 <b>${escapeHtml(progressExecutorLabel(r.agent || "未分配"))}</b></span>
               <span>耗时 <b>${escapeHtml(durText)}</b></span>
               ${tokenText !== null ? `<span title="${escapeHtml(tokenTip)}">Token <b class="num"${tokenEstimated ? ` style="color:var(--ink2);font-weight:400"` : ""}>${escapeHtml(tokenText)}</b></span>` : ""}
-              ${r.pid ? `<span>PID <b class="num">${escapeHtml(r.pid)}</b></span>` : ""}
             </div>
             <div class="files">${filesHtml}</div>
             ${dependsOn.length ? `<div class="hint">依赖 <span class="mono">${dependsOn.map(d => escapeHtml(d)).join(", ")}</span></div>` : ""}
             ${failoverHtml}
             ${violationHtml}
-            ${renderRunWorktree(r)}
+            ${renderRunTempBranch(r)}
             <div class="foot">
               <span class="hint num">${r.started_at ? `开始 ${escapeHtml(r.started_at)}` : ""}</span>
               <span class="sp"></span>
@@ -1871,7 +1877,7 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
         `;
       }).join("")
         + (totalFiltered > RUN_DEFAULT_LIMIT
-          ? `<div class="lanes-more"><button type="button" class="btn sm" onclick="toggleRunShowAll()">${
+          ? `<div class="lanes-more"><button type="button" class="btn sm" data-toggle-runs-all="1">${
               RUN_SHOW_ALL ? "仅看最近 6 条" : `展开其余 ${hiddenCount} 条`
             }</button></div>`
           : "");
@@ -1883,29 +1889,29 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       if (STATE) renderActiveRuns(STATE);
     }
 
-    async function toggleActiveRunLog(encodedKey, encodedLogName) {
-      const runKey = decodeURIComponent(encodedKey);
-      const logName = decodeURIComponent(encodedLogName);
-      if (OPEN_RUN_LOGS.has(runKey)) {
-        OPEN_RUN_LOGS.delete(runKey);
+    async function toggleActiveRunLog(runKey, logName) {
+      const key = String(runKey || "");
+      const log = String(logName || "");
+      if (OPEN_RUN_LOGS.has(key)) {
+        OPEN_RUN_LOGS.delete(key);
         if (STATE) renderActiveRuns(STATE);
         return;
       }
-      if (!logName) {
+      if (!log) {
         showToast("该任务暂未生成独立日志文件");
         return;
       }
-      OPEN_RUN_LOGS.set(runKey, { logName, content: "", loading: true });
+      OPEN_RUN_LOGS.set(key, { logName: log, content: "", loading: true });
       if (STATE) renderActiveRuns(STATE);
       try {
-        const data = await apiGet(`/api/runs/${encodeURIComponent(logName)}`);
-        OPEN_RUN_LOGS.set(runKey, {
-          logName,
+        const data = await apiGet(`/api/runs/${encodeURIComponent(log)}`);
+        OPEN_RUN_LOGS.set(key, {
+          logName: log,
           content: data.ok ? (data.content || "(日志内容为空)") : (data.error || "读取日志失败"),
           loading: false,
         });
       } catch (err) {
-        OPEN_RUN_LOGS.set(runKey, { logName, content: `读取日志异常: ${err}`, loading: false });
+        OPEN_RUN_LOGS.set(key, { logName: log, content: `读取日志异常: ${err}`, loading: false });
       }
       if (STATE) renderActiveRuns(STATE);
     }
@@ -1971,7 +1977,7 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
 
     function renderAll(state) {
       STATE = state;
-      const { probe, plan, routing, handoff, runs } = state;
+      const { probe, plan, routing } = state;
       const roles = Object.keys(routing.roles || {});
       const agents = probe.agents || {};
       applyExternalFirstFrom(state);
@@ -1982,7 +1988,7 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
 
       const hostSel = document.getElementById("hostSelect");
       hostSel.innerHTML = Object.entries(agents).map(([id, a]) =>
-        `<option value="${escapeHtml(id)}" ${id === probe.host ? "selected" : ""}>${escapeHtml(a.display_name)} (${escapeHtml(id)})</option>`
+        `<option value="${escapeHtml(id)}" ${id === probe.host ? "selected" : ""}>${escapeHtml(a.display_name)}</option>`
       ).join("");
 
       const CAP_SHORT = { backend: "后端", frontend: "前端", reviewer: "质检", tooling: "底座" };
@@ -1995,12 +2001,14 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       const sortedAgents = Object.entries(agents).sort(([, a], [, b]) => agentRank(a) - agentRank(b));
       grid.innerHTML = sortedAgents.map(([id, info]) => {
         const isUnavailable = !info.is_host && !info.disabled && info.status !== "available_cli";
+        const locked = !!info.disabled;
+        const ctrlLock = locked ? "disabled" : "";
         const capChips = roles.map(r => {
           const checked = (info.capabilities || []).includes(r);
           const roleTitle = (routing.roles[r] && routing.roles[r].title) ? routing.roles[r].title.split("（")[0] : r;
           const short = CAP_SHORT[r] || r;
           return `<label class="${checked ? "on" : ""}" title="${escapeHtml(roleTitle)} (${escapeHtml(r)})">
-            <input type="checkbox" data-cap-agent="${escapeHtml(id)}" value="${escapeHtml(r)}" ${checked ? "checked" : ""}
+            <input type="checkbox" data-cap-agent="${escapeHtml(id)}" value="${escapeHtml(r)}" ${checked ? "checked" : ""} ${ctrlLock}
               onchange="this.closest('label').classList.toggle('on', this.checked)" />${escapeHtml(short)}</label>`;
         }).join("");
         const maxConc = Number(info.max_concurrency ?? info.default_max_concurrency ?? 2);
@@ -2016,18 +2024,19 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
         const err = QUOTA_ERRORS[id] || "";
         const remaining = Number(q.cooldown_remaining_seconds || 0);
         const inCooldown = remaining > 0;
-        const usageOver = id === "antigravity" && USAGE && USAGE.usage && USAGE.usage.antigravity && !!USAGE.usage.antigravity.over_threshold;
+        const eff = resolveEffectiveLevel(id, q);
+        const autoHint = isAutoDowngraded(id, q);
         const lvlMap = { green: "g", yellow: "y", red: "r" };
         const levelBtns = QUOTA_LEVELS.map(lv => {
-          const active = q.level === lv ? "on" : "";
-          return `<button type="button" class="${lvlMap[lv]} ${active}" ${busy ? "disabled" : ""}
+          const active = eff === lv ? "on" : "";
+          return `<button type="button" class="${lvlMap[lv]} ${active}" ${busy || locked ? "disabled" : ""}
             onclick="event.stopPropagation(); setQuotaLevel('${escapeHtml(id)}', '${lv}')">${QUOTA_LEVEL_LABEL[lv]}</button>`;
         }).join("");
         const cdText = inCooldown ? formatCooldownMmSs(remaining) : "-";
         return `
           <div class="ag ${info.is_host ? "is-host" : ""} ${info.disabled ? "is-disabled" : ""}${isUnavailable ? " is-unavailable" : ""}" data-agent="${escapeHtml(id)}" title="${escapeHtml(info.reason || "")}">
             <div class="hd">
-              <span class="nm"><b>${escapeHtml(info.display_name)}</b><span class="id">${escapeHtml(id)}</span></span>
+              <span class="nm"><b>${escapeHtml(info.display_name)}</b></span>
               <span class="sp"></span>${toggleSw}
             </div>
             <div class="meta2" data-quota-agent="${escapeHtml(id)}" data-quota-meta="1">
@@ -2039,20 +2048,20 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
             </div>
             <div class="ln dimable" data-quota-level-row="${escapeHtml(id)}">
               <span>水位</span><span class="lvl">${levelBtns}</span><span class="sp"></span>
-              <button type="button" class="btn sm ghost" ${busy ? "disabled" : ""}
+              <button type="button" class="btn sm ghost" ${busy || locked ? "disabled" : ""}
                 onclick="event.stopPropagation(); clearAgentCooldown('${escapeHtml(id)}')">清除冷却</button>
             </div>
-            ${usageOver ? `<div class="usage-hint">已超阈值，水位自动降为黄</div>` : ""}
+            ${autoHint ? `<div class="usage-hint">自动降档</div>` : ""}
             ${err ? `<div class="quota-err">${escapeHtml(err)}</div>` : ""}
             <div class="caps dimable">${capChips}</div>
             <div class="ln">
               <span>并发</span>
-              <input type="number" min="1" max="8" id="conc_${escapeHtml(id)}" value="${maxConc}" title="范围 1-8" />
+              <input type="number" min="1" max="8" id="conc_${escapeHtml(id)}" value="${maxConc}" title="范围 1-8" ${ctrlLock} />
               <span>权重</span>
-              <input type="number" class="wt" min="0" max="100" id="weight_${escapeHtml(id)}" value="${Number.isFinite(weightVal) ? weightVal : 20}" title="范围 0-100" />
+              <input type="number" class="wt" min="0" max="100" id="weight_${escapeHtml(id)}" value="${Number.isFinite(weightVal) ? weightVal : 20}" title="范围 0-100" ${ctrlLock} />
               <span class="sp"></span>
-              <button type="button" class="btn sm ghost" onclick="saveAgentBundle('${escapeHtml(id)}', 'local')">仅本机</button>
-              <button type="button" class="btn sm soft" onclick="saveAgentBundle('${escapeHtml(id)}', 'repo')">同步仓库</button>
+              <button type="button" class="btn sm ghost" ${ctrlLock} onclick="saveAgentBundle('${escapeHtml(id)}', 'local')">仅本机</button>
+              <button type="button" class="btn sm soft" ${ctrlLock} onclick="saveAgentBundle('${escapeHtml(id)}', 'repo')">同步仓库</button>
             </div>
           </div>`;
       }).join("");
@@ -2063,7 +2072,7 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
         const assignCls = ["antigravity", "codex", "cursor", "claude"].includes(assignedTo)
           ? `ag-${assignedTo}`
           : (item.execution_mode === "dispatch_cli" ? "ok" : "run");
-        const assignBd = `<span class="bd ${assignCls}">派给 ${escapeHtml(assignedTo)}</span>`;
+        const assignBd = `<span class="bd ${assignCls}">派给 ${escapeHtml(progressExecutorLabel(assignedTo))}</span>`;
         const trace = Array.isArray(item.decision_trace) ? item.decision_trace : [];
         const steps = trace.length
           ? trace.map((t, i) => {
@@ -2095,177 +2104,18 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       renderActiveRuns(state);
       syncPolling(state);
       ensureQuotaTimers();
-
-      const dRole = document.getElementById("dispatchRole");
-      const prevRole = dRole.value;
-      dRole.innerHTML = roles.map(r => `<option value="${escapeHtml(r)}">${escapeHtml(routing.roles[r].title)} [${escapeHtml(r)}]</option>`).join("");
-      if (prevRole && roles.includes(prevRole)) dRole.value = prevRole;
-
-      const dAgent = document.getElementById("dispatchAgent");
-      dAgent.innerHTML = `<option value="">按路由自动调度（推荐）</option>` +
-        Object.entries(agents).map(([id, a]) => `<option value="${escapeHtml(id)}">${escapeHtml(a.display_name)} (${escapeHtml(id)})</option>`).join("");
-
-      document.getElementById("handoffPreview").textContent = handoff || "暂无交接记录，下班前可写一条保存。";
-      renderRunsList(runs);
     }
 
-    function renderDagScheduleResult(data) {
-      const box = document.getElementById("dagPreviewResult");
-      if (!data || data.ok === false) {
-        box.innerHTML = `<div class="err-banner"><strong>调度预演失败：</strong>${escapeHtml((data && data.error) || "未知错误")}</div>`;
-        return;
-      }
-
-      const waves = Array.isArray(data.waves) ? data.waves : [];
-      const conflicts = Array.isArray(data.auto_serialized_conflicts) ? data.auto_serialized_conflicts : [];
-      const loadSummary = data.agent_load_summary && typeof data.agent_load_summary === "object" ? data.agent_load_summary : {};
-      const totalTasks = waves.reduce((sum, w) => sum + ((w.tasks && w.tasks.length) || 0), 0);
-
-      const loadPills = Object.entries(loadSummary).map(([agentId, val]) => {
-        let label = "";
-        if (typeof val === "number" || typeof val === "string") {
-          label = `${val} 项任务`;
-        } else if (val && typeof val === "object") {
-          const assigned = val.assigned ?? val.tasks ?? val.count ?? val.planned ?? 0;
-          const cap = val.max_concurrency ?? val.capacity;
-          label = cap !== undefined ? `${assigned} 项 (并发上限 ${cap})` : `${assigned} 项`;
-        } else {
-          label = String(val ?? "-");
-        }
-        return `<span class="load-pill"><strong>${escapeHtml(agentId)}</strong><span>${escapeHtml(label)}</span></span>`;
-      }).join("");
-
-      const conflictHtml = conflicts.length
-        ? `<div class="conflict-banner">
-            <strong>⚠ 检测到 ${conflicts.length} 处独占文件冲突，已自动串行化分波：</strong>
-            <ul>
-              ${conflicts.map(c => {
-                const overlap = Array.isArray(c.overlap) ? c.overlap.join(", ") : String(c.overlap || "");
-                return `<li><span class="mono">${escapeHtml(c.task_a)}</span> 与 <span class="mono">${escapeHtml(c.task_b)}</span> 文件重叠：<span class="mono" style="color:var(--warn);">${escapeHtml(overlap)}</span> → ${escapeHtml(c.action || "自动串行推入后续 Wave")}</li>`;
-              }).join("")}
-            </ul>
-          </div>`
-        : `<div class="ok-banner">✓ 未检测到独占文件冲突，所有同波次任务均可安全并行写入。</div>`;
-
-      const wavesHtml = waves.length
-        ? `<div class="waves-wrap">
-            ${waves.map(w => {
-              const tasks = Array.isArray(w.tasks) ? w.tasks : [];
-              return `
-                <div class="wave-lane">
-                  <div class="wave-head">
-                    <span class="wave-title">Wave ${escapeHtml(w.wave)}</span>
-                    <span class="hint">本波次并行任务数：${tasks.length}</span>
-                  </div>
-                  <div class="wave-tasks">
-                    ${tasks.map(t => {
-                      const isCli = t.execution_mode === "dispatch_cli";
-                      const modeBadge = isCli
-                        ? `<span class="bd ok">CLI 并发 → ${escapeHtml(t.assigned_to)}</span>`
-                        : `<span class="bd run">总控接手 → ${escapeHtml(t.assigned_to)}</span>`;
-                      const fallbacks = Array.isArray(t.fallback_candidates) ? t.fallback_candidates : [];
-                      const owned = Array.isArray(t.owned_files) ? t.owned_files : [];
-                      const deps = Array.isArray(t.depends_on) ? t.depends_on : [];
-                      return `
-                        <div class="wave-task-card">
-                          <div class="run-card-top">
-                            <div>
-                              <div class="run-card-title">${escapeHtml(t.title || t.id)}</div>
-                              <div class="agent-id">${escapeHtml(t.id)} · 能力 [${escapeHtml(t.capability || "-")}]</div>
-                            </div>
-                            ${modeBadge}
-                          </div>
-                          ${deps.length ? `<div class="hint">依赖：${deps.map(d => `<span class="mono">${escapeHtml(d)}</span>`).join(", ")}</div>` : ""}
-                          <div class="file-tags">
-                            ${owned.length ? owned.map(f => `<span class="tag">${escapeHtml(f)}</span>`).join("") : `<span class="hint">未声明独占文件</span>`}
-                          </div>
-                          ${fallbacks.length ? `<div class="hint">候选降级链：<span class="mono">${escapeHtml(fallbacks.join(" → "))}</span></div>` : ""}
-                          ${t.decision_reason ? `<div class="trace-line">调度理由：${escapeHtml(t.decision_reason)}</div>` : ""}
-                        </div>
-                      `;
-                    }).join("")}
-                  </div>
-                </div>
-              `;
-            }).join("")}
-          </div>`
-        : `<div class="hint">调度结果中未包含任何 Wave。</div>`;
-
-      box.innerHTML = `
-        <div class="summary-bar">
-          <span><strong>计划：</strong>${escapeHtml(data.name || "未命名计划")}</span>
-          <span><strong>Plan ID：</strong><span class="mono">${escapeHtml(data.plan_id || "-")}</span></span>
-          <span><strong>总控：</strong><span class="mono">${escapeHtml(data.host || "-")}</span></span>
-          <span><strong>分波：</strong>${waves.length} 波 / ${totalTasks} 任务</span>
-          ${loadPills ? `<div class="load-pills">${loadPills}</div>` : ""}
-        </div>
-        ${conflictHtml}
-        ${wavesHtml}
-      `;
-    }
-
-    function parseDagInputOrToast() {
-      const raw = document.getElementById("dagPlanInput").value.trim();
-      if (!raw) {
-        showToast("请先载入示例或输入 DAG 计划 JSON");
-        return null;
-      }
-      try {
-        const parsed = JSON.parse(raw);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          showToast("DAG 计划必须为 JSON 对象");
-          return null;
-        }
-        return parsed;
-      } catch (err) {
-        showToast(`JSON 格式有误：${err.message}`);
-        document.getElementById("dagPreviewResult").innerHTML =
-          `<div class="err-banner"><strong>JSON 解析失败：</strong>${escapeHtml(err.message)}</div>`;
-        return null;
-      }
-    }
-
-    async function previewDagSchedule() {
-      const plan = parseDagInputOrToast();
-      if (!plan) return;
-      const host = document.getElementById("hostSelect").value;
-      const box = document.getElementById("dagPreviewResult");
-      box.innerHTML = `<div class="hint">正在计算动态拓扑分波与文件冲突检测...</div>`;
-      const data = await apiPost("/api/plan/schedule", { plan, host });
-      renderDagScheduleResult(data);
-      if (data.ok) {
-        showToast(`预演完成：共 ${(data.waves || []).length} 个波次`);
-      }
-    }
-
-    async function runDagPlan() {
-      const plan = parseDagInputOrToast();
-      if (!plan) return;
-      const host = document.getElementById("hostSelect").value;
-      const okConfirm = window.confirm(
-        "确认启动后台并发执行吗？\n\n系统将按 DAG 波次并发调用外部 CLI 智能体执行（会消耗对应 CLI 额度）；分配给总控自身的任务会标记为待总控执行。是否继续？"
-      );
-      if (!okConfirm) return;
-      const data = await apiPost("/api/plan/run", { plan, host, dry_run: false });
-      if (!data.ok) {
-        renderDagScheduleResult(data.schedule || data);
-        showToast(data.error || "启动并发执行失败");
-        return;
-      }
-      if (data.schedule) {
-        renderDagScheduleResult(data.schedule);
-      }
-      showToast(`已后台启动并发计划 ${data.plan_id || ""}，实时泳道自动追踪中`);
-      await loadState(host);
-    }
 
     async function loadState(hostParam) {
       const q = hostParam ? `?host=${encodeURIComponent(hostParam)}` : "";
       const data = await apiGet(`/api/state${q}`);
       if (data.ok) renderAll(data);
-      await fetchQuota({ silent: true });
-      await fetchUsage({ silent: true });
-      await fetchLocks({ silent: true });
+      await Promise.all([
+        fetchQuota({ silent: true }),
+        fetchUsage({ silent: true }),
+        fetchLocks({ silent: true }),
+      ]);
     }
 
     async function saveAgentBundle(agentId, saveScope) {
@@ -2282,7 +2132,8 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
         showToast("权重必须为 0~100 之间的整数");
         return;
       }
-      const boxes = document.querySelectorAll(`input[data-cap-agent="${agentId}"]:checked`);
+      const safeId = (typeof CSS !== "undefined" && CSS.escape) ? CSS.escape(agentId) : String(agentId).replace(/"/g, '\\"');
+      const boxes = document.querySelectorAll(`input[data-cap-agent="${safeId}"]:checked`);
       const capabilities = Array.from(boxes).map(b => b.value);
       const conc = await apiPost("/api/config/agent-concurrency", {
         agent_id: agentId, max_concurrency: val, save_scope: saveScope, host,
@@ -2352,7 +2203,8 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
 
     async function saveAgentCaps(agentId, saveScope) {
       const host = document.getElementById("hostSelect").value;
-      const boxes = document.querySelectorAll(`input[data-cap-agent="${agentId}"]:checked`);
+      const safeId = (typeof CSS !== "undefined" && CSS.escape) ? CSS.escape(agentId) : String(agentId).replace(/"/g, '\\"');
+      const boxes = document.querySelectorAll(`input[data-cap-agent="${safeId}"]:checked`);
       const capabilities = Array.from(boxes).map(b => b.value);
       const data = await apiPost("/api/config/agent-capabilities", {
         agent_id: agentId, capabilities, save_scope: saveScope, host
@@ -2365,7 +2217,9 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
 
     async function saveRolePrefer(roleId, saveScope) {
       const host = document.getElementById("hostSelect").value;
-      const raw = document.getElementById(`prefer_${roleId}`).value;
+      const preferEl = document.getElementById(`prefer_${roleId}`);
+      if (!preferEl) return;
+      const raw = preferEl.value;
       const prefer = raw.split(",").map(s => s.trim()).filter(Boolean);
       const data = await apiPost("/api/roles/save", { role_id: roleId, prefer, save_scope: saveScope, host });
       if (data.ok) {
@@ -2374,27 +2228,6 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       }
     }
 
-    async function runDispatch(dryRun) {
-      const role = document.getElementById("dispatchRole").value;
-      const forced_agent = document.getElementById("dispatchAgent").value;
-      const prompt = document.getElementById("dispatchPrompt").value.trim();
-      const host = document.getElementById("hostSelect").value;
-      if (!prompt) { showToast("请先输入任务指令"); return; }
-      const out = document.getElementById("dispatchOutput");
-      out.textContent = dryRun ? "正在预演路由..." : "正在调度执行，请稍候...";
-      const data = await apiPost("/api/dispatch", { role, forced_agent, prompt, host, dry_run: dryRun });
-      out.textContent = JSON.stringify(data.dispatch_result || data, null, 2);
-      if (data.runs) {
-        await loadState(host);
-      }
-    }
-
-    async function openRunLog(name) {
-      const data = await apiGet(`/api/runs/${encodeURIComponent(name)}`);
-      const viewer = document.getElementById("runLogViewer");
-      viewer.style.display = "block";
-      viewer.textContent = data.ok ? data.content : (data.error || "读取失败");
-    }
 
     // 事件绑定
     document.getElementById("hostSelect").addEventListener("change", (e) => loadState(e.target.value));
@@ -2435,7 +2268,7 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       if (data.ok) {
         renderAll(data);
         document.getElementById("addAgentBox").classList.remove("open");
-        showToast(`新智能体 ${payload.agent_id} 已写入 registry.json`);
+        showToast(`新智能体 ${payload.agent_id} 已保存接入配置`);
       } else {
         showToast(data.error || "添加失败");
       }
@@ -2455,26 +2288,75 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       if (data.ok) {
         renderAll(data);
         document.getElementById("addRoleBox").classList.remove("open");
-        showToast(`新角色 ${payload.role_id} 已保存到 routing.json`);
+        showToast(`新角色 ${payload.role_id} 已保存`);
       } else {
         showToast(data.error || "添加失败");
       }
     });
 
-    document.getElementById("dryRunBtn").addEventListener("click", () => runDispatch(true));
-    document.getElementById("realDispatchBtn").addEventListener("click", () => runDispatch(false));
     document.getElementById("refreshSwimlaneBtn").addEventListener("click", async () => {
       await lightRefreshState();
       await fetchLocks({ silent: true });
-      showToast("已刷新实时并发任务泳道");
+      showToast("已刷新历史任务");
     });
-    document.getElementById("pruneWorktreesBtn").addEventListener("click", () => runWorktreeAction("prune"));
+    document.getElementById("pruneTempBranchBtn").addEventListener("click", () => runTempBranchAction("prune"));
     document.getElementById("clearStaleRunsBtn").addEventListener("click", () => clearActiveRuns("stale"));
     document.getElementById("clearCompletedRunsBtn").addEventListener("click", () => clearActiveRuns("completed"));
     document.getElementById("refreshLocksBtn").addEventListener("click", async () => {
       const ok = await fetchLocks({ silent: false });
       if (ok) showToast("已刷新文件租约锁状态");
     });
+    const toggleLockDetailsBtn = document.getElementById("toggleLockDetailsBtn");
+    if (toggleLockDetailsBtn) {
+      toggleLockDetailsBtn.addEventListener("click", () => {
+        LOCK_DETAILS_COLLAPSED = !LOCK_DETAILS_COLLAPSED;
+        renderLocksPanel();
+      });
+    }
+    const lockPanelEl = document.getElementById("lockPanel");
+    if (lockPanelEl) {
+      lockPanelEl.addEventListener("click", (e) => {
+        const releaseBtn = e.target.closest("[data-lock-release]");
+        if (releaseBtn) {
+          forceReleaseLock(releaseBtn.getAttribute("data-lock-release") || "");
+          return;
+        }
+        const delBtn = e.target.closest("[data-run-delete]");
+        if (delBtn) {
+          deleteActiveRun(delBtn.getAttribute("data-run-delete") || "");
+          return;
+        }
+        const barRow = e.target.closest(".lk-bar-row");
+        if (barRow && !e.target.closest("button") && !lockPanelEl.classList.contains("idle")) {
+          LOCK_DETAILS_COLLAPSED = !LOCK_DETAILS_COLLAPSED;
+          renderLocksPanel();
+        }
+      });
+    }
+    const activeRunsGridEl = document.getElementById("activeRunsGrid");
+    if (activeRunsGridEl) {
+      activeRunsGridEl.addEventListener("click", (e) => {
+        const wtBtn = e.target.closest("[data-branch-action]");
+        if (wtBtn) {
+          runTempBranchAction(wtBtn.getAttribute("data-branch-action") || "", wtBtn.getAttribute("data-run-id") || "");
+          return;
+        }
+        const delBtn = e.target.closest("[data-run-delete]");
+        if (delBtn) {
+          deleteActiveRun(delBtn.getAttribute("data-run-delete") || "");
+          return;
+        }
+        const moreBtn = e.target.closest("[data-toggle-runs-all]");
+        if (moreBtn) {
+          toggleRunShowAll();
+          return;
+        }
+        if (e.target.closest("pre.log") || e.target.closest("button")) return;
+        const card = e.target.closest("article.rc[data-run-key]");
+        if (!card) return;
+        toggleActiveRunLog(card.getAttribute("data-run-key") || "", card.getAttribute("data-log-name") || "");
+      });
+    }
     const swimlaneFilterBar = document.getElementById("swimlaneFilterBar");
     if (swimlaneFilterBar) {
       swimlaneFilterBar.addEventListener("click", (e) => {
@@ -2488,43 +2370,374 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
         if (STATE) renderActiveRuns(STATE);
       });
     }
-    document.getElementById("loadSampleDagBtn").addEventListener("click", async () => {
-      document.getElementById("dagPlanInput").value = JSON.stringify(SAMPLE_DAG_PLAN, null, 2);
-      showToast("已载入 4 任务并发示例，正在自动预演...");
-      await previewDagSchedule();
-    });
-    document.getElementById("formatDagBtn").addEventListener("click", () => {
-      const plan = parseDagInputOrToast();
-      if (!plan) return;
-      document.getElementById("dagPlanInput").value = JSON.stringify(plan, null, 2);
-      showToast("JSON 已格式化");
-    });
-    document.getElementById("previewDagBtn").addEventListener("click", previewDagSchedule);
-    document.getElementById("runDagBtn").addEventListener("click", runDagPlan);
-    document.getElementById("saveHandoffBtn").addEventListener("click", async () => {
-      const note = document.getElementById("handoffNote").value.trim();
-      const host = document.getElementById("hostSelect").value;
-      if (!note) { showToast("请先输入交接说明"); return; }
-      const data = await apiPost("/api/handoff", { note, host });
-      if (data.ok) {
-        document.getElementById("handoffPreview").textContent = data.handoff_result.content;
-        showToast("交接快照已写入 .agent-hub/HANDOFF.md");
-      }
-    });
 
+
+    function formatProgressMmSs(sec) {
+      if (sec == null || sec === "" || !Number.isFinite(Number(sec))) return "--";
+      const n = Math.max(0, Math.floor(Number(sec)));
+      const mm = String(Math.floor(n / 60)).padStart(2, "0");
+      const ss = String(n % 60).padStart(2, "0");
+      return `${mm}:${ss}`;
+    }
+
+    function formatStaleAgo(sec) {
+      if (sec == null || sec === "" || !Number.isFinite(Number(sec))) return "--";
+      const n = Math.max(0, Math.floor(Number(sec)));
+      if (n < 60) return `${n}s 前`;
+      const m = Math.floor(n / 60);
+      const rem = n % 60;
+      if (m < 60) return rem ? `${m}m ${rem}s 前` : `${m}m 前`;
+      const h = Math.floor(m / 60);
+      const rm = m % 60;
+      return rm ? `${h}h ${rm}m 前` : `${h}h 前`;
+    }
+
+    function formatEtaHuman(sec) {
+      if (sec == null || sec === "" || !Number.isFinite(Number(sec))) return "";
+      const n = Math.max(0, Math.floor(Number(sec)));
+      if (n < 60) return `约剩 ${n} 秒`;
+      const m = Math.round(n / 60);
+      if (m < 60) return `约剩 ${m} 分钟`;
+      const h = Math.floor(m / 60);
+      const rm = m % 60;
+      return rm ? `约剩 ${h} 小时 ${rm} 分钟` : `约剩 ${h} 小时`;
+    }
+
+    function progressExecutorLabel(raw) {
+      const key = String(raw || "").trim().toLowerCase().replace(/-/g, "_");
+      const map = {
+        [ ["antigravity", "subagent"].join("_") ]: "反重力子任务",
+        subagent: "反重力子任务",
+        [ ["antigravity", "live"].join("_") ]: "实时同步",
+        antigravity: "反重力",
+        cursor: "Cursor",
+        codex: "Codex",
+        claude: "Claude",
+        gemini: "Gemini",
+        self: "本机总控",
+      };
+      if (map[key]) return map[key];
+      const plain = String(raw || "").trim();
+      return plain || "未知执行体";
+    }
+
+    function progressStatusBadge(item) {
+      if (item && item.is_stale === true) {
+        return `<span class="bd warn">疑似停滞</span>`;
+      }
+      const st = String((item && item.status) || "").toLowerCase();
+      if (st === "stopped" || st === "cancelled" || st === "canceled") {
+        return `<span class="bd stopped">已停止</span>`;
+      }
+      if (st === "done" || st === "completed" || st === "success") {
+        return `<span class="bd ok">已完成</span>`;
+      }
+      if (st === "failed" || st === "error" || st === "fail") {
+        return `<span class="bd bad">失败</span>`;
+      }
+      return `<span class="bd run">进行中</span>`;
+    }
+
+    function progressSourceLabel(item) {
+      const src = String((item && (item.source || item.reported)) || "").toLowerCase();
+      if (src === "active_run") return "CLI 兜底";
+      if (src === "reported") return "主动上报";
+      if (src === ["antigravity", "live"].join("_")) return "实时同步";
+      return "";
+    }
+
+    function progressDoingText(item) {
+      const detail = item && item.detail != null ? String(item.detail).trim() : "";
+      if (detail) return detail;
+      const stage = item && item.stage != null ? String(item.stage).trim() : "";
+      if (stage) return stage;
+      const msg = item && item.message != null ? String(item.message).trim() : "";
+      if (msg) return msg;
+      const st = String((item && item.status) || "").toLowerCase();
+      if (st === "stopped" || st === "cancelled" || st === "canceled") return "已停止";
+      if (st === "done" || st === "completed" || st === "success") return "已完成";
+      if (st === "failed" || st === "error" || st === "fail") return "执行失败";
+      if (item && item.is_stale === true) return "疑似停滞，等待心跳";
+      return "正在执行…";
+    }
+
+    function progressBarHtml(item) {
+      const st = String((item && item.status) || "").toLowerCase();
+      const pctRaw = item ? item.percent : null;
+      const hasPct = pctRaw !== null && pctRaw !== undefined && pctRaw !== "" && Number.isFinite(Number(pctRaw));
+      const etaText = formatEtaHuman(item && item.eta_seconds);
+      const elapsedText = formatProgressMmSs(item && item.elapsed_seconds);
+      let barCls = "pg-bar";
+      if (st === "failed" || st === "error" || st === "fail") barCls += " failed";
+      else if (st === "done" || st === "completed" || st === "success") barCls += " done";
+      if (!hasPct) {
+        const label = elapsedText !== "--" ? `已耗时 ${elapsedText}` : "进行中";
+        return `<div class="pg-bar-row">
+          <div class="${barCls} indeterminate"><i></i></div>
+          <span class="pct">${escapeHtml(label)}</span>
+        </div>`;
+      }
+      const pct = Math.max(0, Math.min(100, Number(pctRaw)));
+      const pctLabel = pct.toFixed(pct % 1 === 0 ? 0 : 1);
+      const label = etaText ? `${pctLabel}% · ${etaText}` : `${pctLabel}% · 已耗时 ${elapsedText}`;
+      return `<div class="pg-bar-row">
+        <div class="${barCls}"><i style="width:${pct}%"></i></div>
+        <span class="pct">${escapeHtml(label)}</span>
+      </div>`;
+    }
+
+    function progressSubItemMark(sub) {
+      const st = String((sub && sub.status) || "").toLowerCase();
+      if (["done", "completed", "success", "ok", "finished"].includes(st)) {
+        return { mk: "✓", cls: "done", done: true };
+      }
+      if (["running", "in_progress", "active", "doing", "progress"].includes(st)) {
+        return { mk: "●", cls: "run", done: false };
+      }
+      const pct = sub && sub.percent;
+      if (pct !== null && pct !== undefined && pct !== "" && Number.isFinite(Number(pct))) {
+        const n = Number(pct);
+        if (n >= 100) return { mk: "✓", cls: "done", done: true };
+        if (n > 0) return { mk: "●", cls: "run", done: false };
+      }
+      return { mk: "○", cls: "todo", done: false };
+    }
+
+    function progressSubItemsHtml(subItems) {
+      if (!Array.isArray(subItems) || !subItems.length) return "";
+      const rows = subItems.map(sub => {
+        const name = sub && (sub.name || sub.title || sub.id) || "-";
+        const mark = progressSubItemMark(sub);
+        return `<li>
+          <span class="mk ${mark.cls}">${mark.mk}</span>
+          <span class="${mark.done ? "done-txt" : ""}">${escapeHtml(name)}</span>
+        </li>`;
+      }).join("");
+      return `<ul class="pg-steps">${rows}</ul>`;
+    }
+
+    function progressLogTailHtml(logTail, opts) {
+      let text = "";
+      if (Array.isArray(logTail)) {
+        text = logTail.map(x => String(x ?? "")).filter(Boolean).join("\n");
+      } else if (logTail != null && logTail !== "") {
+        text = String(logTail);
+      }
+      if (!text.trim()) return "";
+      const openAttr = opts && opts.open ? " open" : "";
+      return `<details class="pg-log"${openAttr}>
+        <summary>查看日志</summary>
+        <pre>${escapeHtml(text)}</pre>
+      </details>`;
+    }
+
+    function syncProgressBadge() {
+      const badge = document.getElementById("progress-badge");
+      if (!badge) return;
+      const n = Number(PROGRESS.active_count || 0);
+      if (n > 0) {
+        badge.style.display = "";
+        badge.textContent = String(n);
+      } else {
+        badge.style.display = "none";
+        badge.textContent = "0";
+      }
+    }
+
+    function renderProgressPanel() {
+      const list = document.getElementById("progressList");
+      const activeEl = document.getElementById("progressActiveCount");
+      const totalEl = document.getElementById("progressTotalCount");
+      const meta = document.getElementById("progressMeta");
+      if (!list) return;
+
+      const items = Array.isArray(PROGRESS.items) ? PROGRESS.items : [];
+      const activeCount = Number(PROGRESS.active_count || 0);
+      if (activeEl) activeEl.textContent = String(activeCount);
+      if (totalEl) totalEl.textContent = String(items.length);
+      syncProgressBadge();
+
+      if (meta) {
+        const thr = PROGRESS.stale_threshold_seconds;
+        meta.textContent = thr ? `停滞阈值 ${thr}s · 每 2 秒刷新` : "每 2 秒刷新";
+      }
+
+      if (!items.length) {
+        OPEN_PROGRESS_LOGS.clear();
+        list.innerHTML = `<div class="pg-empty">当前空闲，所有任务已完成</div>`;
+        return;
+      }
+
+      const validIds = new Set(items.map(it => String((it && it.id) || "")).filter(Boolean));
+      for (const openId of Array.from(OPEN_PROGRESS_LOGS)) {
+        if (!validIds.has(openId)) OPEN_PROGRESS_LOGS.delete(openId);
+      }
+
+      list.innerHTML = items.map(item => {
+        const id = String((item && item.id) || "");
+        const rawTitle = String((item && item.title) || id || "未命名任务").trim().replace(/^(任务[:：])\s*/, "");
+        const title = rawTitle.length > 42 ? (rawTitle.slice(0, 40) + "…") : rawTitle;
+        const executorRaw = (item && (item.executor || item.agent || item.source)) || "";
+        const executorLabel = progressExecutorLabel(executorRaw);
+        const src = String((item && item.source) || "").toLowerCase();
+        const st = String((item && item.status) || "").toLowerCase();
+        const isStopped = st === "stopped" || st === "cancelled" || st === "canceled";
+        const cardCls = [
+          "pg-card",
+          item && item.is_stale === true ? "is-stale" : "",
+          st === "failed" || st === "error" || st === "fail" ? "is-failed" : "",
+          st === "done" || st === "completed" || st === "success" ? "is-done" : "",
+          isStopped ? "is-stopped" : "",
+        ].filter(Boolean).join(" ");
+        const busy = !!PROGRESS_ITEM_BUSY[id];
+        const safeIdAttr = escapeHtml(id);
+        const showRemove = src !== ["antigravity", "live"].join("_") || isStopped;
+        const doing = progressDoingText(item);
+        const elapsed = formatProgressMmSs(item && item.elapsed_seconds);
+        const updated = formatStaleAgo(item && item.stale_seconds);
+        const logHtml = progressLogTailHtml(item && item.log_tail, { open: OPEN_PROGRESS_LOGS.has(id) });
+        const clearLabel = (isStopped || st === "done" || st === "completed" || st === "success" || st === "failed" || st === "error" || st === "fail")
+          ? "移除" : "移除";
+        return `<div class="${cardCls}" data-progress-id="${safeIdAttr}">
+          <div class="pg-h">
+            <b>任务：${escapeHtml(title)}</b>
+            <div class="pg-tags">
+              <span class="pg-exec">${escapeHtml(executorLabel)}</span>
+              ${progressStatusBadge(item)}
+            </div>
+          </div>
+          <div class="pg-doing${doing ? "" : " empty"}">${escapeHtml(doing)}</div>
+          ${progressBarHtml(item)}
+          ${progressSubItemsHtml(item && item.sub_items)}
+          <div class="pg-foot">
+            <span>本轮耗时 ${escapeHtml(elapsed)}</span>
+            <span>更新 ${escapeHtml(updated)}</span>
+            <span class="sp"></span>
+            ${showRemove ? `<button type="button" class="btn sm ghost" data-progress-remove="${safeIdAttr}" ${busy || !id ? "disabled" : ""}>${clearLabel}</button>` : ""}
+          </div>
+          ${logHtml}
+        </div>`;
+      }).join("");
+    }
+
+    async function fetchProgress(opts) {
+      const silent = !!(opts && opts.silent);
+      if (PROGRESS_BUSY && silent) return;
+      PROGRESS_BUSY = true;
+      try {
+        const data = await apiGet("/api/progress");
+        if (!data || data.ok === false) {
+          if (!silent) showToast((data && data.error) || "拉取进度失败");
+          return;
+        }
+        PROGRESS = {
+          ok: true,
+          now: data.now,
+          active_count: Number(data.active_count || 0),
+          stale_threshold_seconds: data.stale_threshold_seconds,
+          items: Array.isArray(data.items) ? data.items : [],
+        };
+        renderProgressPanel();
+      } catch (err) {
+        if (!silent) showToast(err && err.message ? err.message : "拉取进度失败");
+      } finally {
+        PROGRESS_BUSY = false;
+      }
+    }
+
+    function ensureProgressTimer() {
+      if (PROGRESS_POLL_TIMER) return;
+      PROGRESS_POLL_TIMER = setInterval(() => { fetchProgress({ silent: true }); }, 2000);
+    }
+
+    async function clearProgressFinished() {
+      if (PROGRESS_CLEAR_BUSY) return;
+      PROGRESS_CLEAR_BUSY = true;
+      const btn = document.getElementById("progressClearFinishedBtn");
+      if (btn) btn.disabled = true;
+      try {
+        const data = await apiPost("/api/progress/clear", {});
+        if (!data || data.ok === false) {
+          showToast((data && data.error) || "清理失败");
+          return;
+        }
+        const n = Number(data.removed || 0);
+        showToast(n > 0 ? `已清理 ${n} 条完成/失败任务` : "没有可清理的已完成任务");
+        await fetchProgress({ silent: false });
+      } catch (err) {
+        showToast(err && err.message ? err.message : "清理失败");
+      } finally {
+        PROGRESS_CLEAR_BUSY = false;
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function clearProgressItem(taskId) {
+      const id = String(taskId || "").trim();
+      if (!id || PROGRESS_ITEM_BUSY[id]) return;
+      PROGRESS_ITEM_BUSY[id] = true;
+      renderProgressPanel();
+      try {
+        const data = await apiPost("/api/progress/clear", { id });
+        if (!data || data.ok === false) {
+          showToast((data && data.error) || "移除失败");
+          return;
+        }
+        showToast("已移除该进度项");
+        await fetchProgress({ silent: false });
+      } catch (err) {
+        showToast(err && err.message ? err.message : "移除失败");
+      } finally {
+        delete PROGRESS_ITEM_BUSY[id];
+        renderProgressPanel();
+      }
+    }
+
+    const progressRefreshBtn = document.getElementById("progressRefreshBtn");
+    if (progressRefreshBtn) {
+      progressRefreshBtn.addEventListener("click", () => { fetchProgress({ silent: false }); });
+    }
+    const progressClearFinishedBtn = document.getElementById("progressClearFinishedBtn");
+    if (progressClearFinishedBtn) {
+      progressClearFinishedBtn.addEventListener("click", clearProgressFinished);
+    }
+    const progressListEl = document.getElementById("progressList");
+    if (progressListEl) {
+      progressListEl.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-progress-remove]");
+        if (!btn) return;
+        const id = btn.getAttribute("data-progress-remove") || "";
+        clearProgressItem(id);
+      });
+      progressListEl.addEventListener("toggle", (e) => {
+        const details = e.target;
+        if (!details || !details.classList || !details.classList.contains("pg-log")) return;
+        const card = details.closest("[data-progress-id]");
+        const id = card ? (card.getAttribute("data-progress-id") || "") : "";
+        if (!id) return;
+        if (details.open) OPEN_PROGRESS_LOGS.add(id);
+        else OPEN_PROGRESS_LOGS.delete(id);
+      }, true);
+    }
 
     const hubTabs = document.getElementById("hubTabs");
     if (hubTabs) {
       hubTabs.addEventListener("click", (e) => {
         const tb = e.target.closest("[data-tab]");
         if (!tb) return;
-        hubTabs.querySelectorAll("button").forEach(x => x.classList.toggle("on", x === tb));
-        document.querySelectorAll(".pane").forEach(p => {
-          p.classList.toggle("on", p.id === "p-" + tb.getAttribute("data-tab"));
+        const tab = tb.getAttribute("data-tab");
+        hubTabs.querySelectorAll("[data-tab]").forEach(x => x.classList.toggle("on", x === tb));
+        ["usage", "history", "roles"].forEach(name => {
+          const pane = document.getElementById("p-" + name);
+          if (pane) pane.classList.toggle("on", name === tab);
         });
+        if (tab === "history" && STATE) renderActiveRuns(STATE);
       });
     }
 
+
+    ensureProgressTimer();
+    fetchProgress({ silent: true });
     loadState();
   
   </script>

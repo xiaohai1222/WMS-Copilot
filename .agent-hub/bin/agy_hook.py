@@ -27,6 +27,20 @@ CACHE_FILE = hub.REPO_ROOT / ".agent-hub" / "runs" / ".hook_plan_cache.json"
 AUDIT_LOG_FILE = hub.REPO_ROOT / ".agent-hub" / "runs" / ".hook_audit.log"
 SUBAGENT_STATE_FILE = hub.REPO_ROOT / ".agent-hub" / "runs" / ".subagent_state.json"
 SUBAGENT_PENDING_TTL_SECONDS = 120.0
+SUBAGENT_STALE_SECONDS = 45.0
+SUBAGENT_ROLE_TITLES = {
+    "backend": "后端开发",
+    "backend coder": "后端开发",
+    "frontend": "前端开发",
+    "frontend coder": "前端开发",
+    "reviewer": "变更复核",
+    "code reviewer": "变更复核",
+    "tester": "单测验证",
+    "test fixer": "修复单测",
+    "tooling": "工具维护",
+    "researcher": "资料调研",
+    "subagent": "协同任务",
+}
 _PROMPT_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])((?:\.agent-hub|\.agents|apps|docs|infra|evals|data)[/\\][^\s\"'`<>()\[\]{}，。；：、,!?;]+)"
 )
@@ -45,12 +59,15 @@ REPORTING_TABLES_RULE = (
 )
 ROLLING_BACKFILL_RULE = (
     "空闲槽位补位：发车前维护待办补位池（超出槽位的独立分片或仅依赖单路的局部核验/单测/文档）；"
+    "先收工的路立即触发局部复核或校验，与慢路并行，无需等全部收齐。"
     "任意一路先收工时，若待办池存在前置已完且与在跑路 --owned-files 无冲突的任务，立即补派给空闲槽位，严禁半路抢占在跑路文件。"
+    ".agent-hub/bin 单测统一使用 `python .agent-hub/bin/run_tests.py`，传具体测试文件名可局部跑，默认并发跑全量。"
 )
 POST_WAVE_REVIEW_RULE = (
     "收口轻量二次审核：全部开发收齐并跑完基础测试后，按复杂度派只读子 Agent 复核 git diff"
-    "（微小改动 0 路跳过；常规 2~4 文件 1 路 flash_lite/flash；复杂或跨栈大 Wave 2~3 路并行分盯契约/逻辑安全/前端去AI味）。"
+    "（微小改动 0 路跳过；常规 2-4 文件 1 路 flash_lite/flash；复杂或跨栈大 Wave 2-3 路并行分盯契约/逻辑安全/前端去AI味）。"
     "审核员严禁改代码、禁通读全仓、只输出 <=5 条精简结论；与已有 reviewer 不重复审同切面；仅发现 P0/P1 阻断项才定向派修，无阻断直接对齐用户。"
+    "派发子 Agent 时，Role 请直接使用简短中文，如「修复单测」「变更复核」。"
 )
 _COMMANDER_WHITELIST_RES = (
     re.compile(
@@ -515,12 +532,12 @@ def _format_concurrency_pool_rule(plan: dict[str, Any], external_first: bool) ->
 
     rule = (
         f"{summary}：大任务/多模块 Wave 禁止按角色打包成 2 路，必须按子模块/页面/文件边界拆成 "
-        f"3~{total_slots} 路同回合并发发车。同角色可并发多路，如 2 路 cursor 分写不同页面、"
+        f"3-{total_slots} 路同回合并发发车。同角色可并发多路，如 2 路 cursor 分写不同页面、"
         "codex 写核心逻辑、反重力子 Agent 协同分担。并发 dispatch 必传 --owned-files。"
     )
     if external_first and ext_slots > 0 and host_slots:
         rule += (
-            f"省主控模式优先填满外部 CLI 前 {ext_slots} 槽，第 {ext_slots + 1}~{total_slots} 路"
+            f"省主控模式优先填满外部 CLI 前 {ext_slots} 槽，第 {ext_slots + 1}-{total_slots} 路"
             "自动分给反重力子 Agent（flash/flash_lite），勿空置槽位。"
         )
     return rule
@@ -733,7 +750,7 @@ def _bind_subagent_on_session_start(payload: dict[str, Any]) -> None:
     _call_hub_recorder(
         "record_subagent_start",
         run_id=fallback_run_id,
-        role="subagent",
+        role=SUBAGENT_ROLE_TITLES["subagent"],
         model=model_name,
         owned_files=[],
     )
@@ -755,6 +772,14 @@ def _record_invoke_subagent(payload: dict[str, Any], tool_call: dict[str, Any]) 
     role = str(args.get("Role") or args.get("role") or "subagent").strip() or "subagent"
     model = str(args.get("Model") or args.get("model") or "inherit").strip() or "inherit"
     prompt = str(args.get("Prompt") or args.get("prompt") or "")
+    first_sentence = re.split(r"[。！？!?；;\r\n]", prompt.strip(), maxsplit=1)[0]
+    first_sentence = first_sentence.strip(" #*「」")
+    if re.search(r"[\u3400-\u9fff]", role):
+        title = role
+    elif len(first_sentence) <= 16 and re.fullmatch(r"[\u3400-\u9fff][\u3400-\u9fff\d ]*", first_sentence):
+        title = first_sentence
+    else:
+        title = SUBAGENT_ROLE_TITLES.get(role.casefold(), role)
     owned_files = _extract_owned_files_from_prompt(prompt, limit=8)
 
     tool_call_id = str(
@@ -769,7 +794,7 @@ def _record_invoke_subagent(payload: dict[str, Any], tool_call: dict[str, Any]) 
     _call_hub_recorder(
         "record_subagent_start",
         run_id=run_id,
-        role=role,
+        role=title,
         model=model,
         owned_files=owned_files,
     )
@@ -851,18 +876,60 @@ def _classify_commander_command_violation(command_line: str) -> str | None:
     return None
 
 
+def _dispatch_reminders(command: str) -> list[str]:
+    reminders: list[str] = []
+    for segment in _split_unquoted_segments(command):
+        match = re.match(
+            r"""^\s*&?\s*["']?(?:python[\d.]*|py)(?:\.exe)?["']?\s+(?:-[\w-]+\s+)*"""
+            r"""(?:"[^"]*hub\.py"|'[^']*hub\.py'|[^"'\s]*hub\.py)\s+dispatch(?=\s|$)""",
+            segment,
+            re.IGNORECASE,
+        )
+        if not match:
+            continue
+        # Keep quoted paths and option values together without interpreting Windows backslashes.
+        tokens = re.findall(r"""(?:[^\s"']|"[^"]*"|'[^']*')+""", segment[match.end():])
+        files: set[str] = set()
+        agent = ""
+        for index, token in enumerate(tokens):
+            flag, equals, value = token.partition("=")
+            if flag not in {"--owned-files", "--agent"}:
+                continue
+            if not equals:
+                value = tokens[index + 1] if index + 1 < len(tokens) else ""
+                if value.startswith("--"):
+                    continue
+            value = value.strip("\"'")
+            if flag == "--owned-files":
+                files.update(path.strip().replace("\\", "/") for path in value.split(",") if path.strip())
+            else:
+                agent = value
+        if len(files) > 3:
+            reminders.append("单路负责超过 3 个文件，建议按文件边界拆细并行。")
+        if agent == "cursor":
+            override = _read_local_override()
+            cooldowns = override.get("cooldowns")
+            cooldown = cooldowns.get("codex") if isinstance(cooldowns, dict) else None
+            if (
+                "codex" not in (override.get("disabled_agents") or [])
+                and hub.get_quota_level("codex", override) == "green"
+                and _parse_cooldown_until(cooldown) <= time.time()
+                and "codex" in (get_cached_plan().get("online_cli_workers") or [])
+            ):
+                reminders.append("Codex 在线且可用，可与 Cursor 混派，避免槽位空置。")
+    return list(dict.fromkeys(reminders))
+
+
 def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     """Handle PreToolUse: enforce dynamic role scope locks and commander-only supervision."""
     tool_call = payload.get("toolCall") or {}
     tool_name = str(tool_call.get("name") or "").strip().lower()
     if tool_name in RUN_COMMAND_TOOL_NAMES:
-        if _is_subagent(payload):
-            return {"decision": "allow"}
         cmd_args = tool_call.get("args") or {}
         if not isinstance(cmd_args, dict):
             cmd_args = {}
         cmd = str(cmd_args.get("CommandLine") or cmd_args.get("command") or cmd_args.get("cmd") or "")
-        violation = _classify_commander_command_violation(cmd)
+        violation = None if _is_subagent(payload) else _classify_commander_command_violation(cmd)
         if violation:
             _append_audit(
                 "PreToolUse",
@@ -882,6 +949,9 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                     "派给外部 CLI，或调用 `invoke_subagent` 派给子 Agent（小任务可用 flash_lite）执行，并在完工后跑 `hub.py summary` 输出结算表。"
                 ),
             }
+        reminders = _dispatch_reminders(cmd)
+        if reminders:
+            return {"decision": "allow", "reason": " ".join(reminders)}
         return {"decision": "allow"}
     if tool_name == "invoke_subagent":
         args = tool_call.get("args") or {}
@@ -1032,6 +1102,43 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     return {"decision": "allow"}
 
 
+def _heal_subagent_runs(heartbeat_run_id: str = "") -> None:
+    """Close abandoned subagent records without touching external CLI leases."""
+    if not hub.ACTIVE_RUNS_PATH.exists():
+        return
+    now = time.time()
+    with hub._active_runs_file_lock():
+        state = hub._read_active_runs_raw()
+        changed = False
+        for run in state["runs"]:
+            run_id = str(run.get("run_id") or "")
+            if not run_id.startswith("subagent:") or run.get("status") not in {"running", "waiting_lock"}:
+                continue
+            started = _parse_cooldown_until(run.get("started_ts"))
+            last_activity = max(started, _parse_cooldown_until(run.get("last_activity_ts")))
+            log_file = run.get("log_file")
+            if log_file:
+                try:
+                    last_activity = max(last_activity, (hub.RUNS_DIR / Path(log_file).name).stat().st_mtime)
+                except OSError:
+                    pass
+            finished_at = run.get("finished_at")
+            finished_ts = _parse_cooldown_until(run.get("finished_ts"))
+            if not (finished_at or finished_ts) and run_id == heartbeat_run_id:
+                run["last_activity_ts"] = now
+            elif finished_at or finished_ts or (last_activity and now - last_activity > SUBAGENT_STALE_SECONDS):
+                end = finished_ts or _parse_cooldown_until(finished_at) or now
+                run["status"] = "done"
+                run["finished_at"] = finished_at or dt.datetime.fromtimestamp(end).strftime("%Y-%m-%d %H:%M:%S")
+                if run.get("duration_seconds") is None and started:
+                    run["duration_seconds"] = round(max(0.0, end - started), 2)
+            else:
+                continue
+            changed = True
+        if changed:
+            hub._write_active_runs_state(state["runs"], plan_id=state.get("plan_id"))
+
+
 def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     """Handle PreInvocation: inject short anti-drift heartbeat and context bloat warning."""
     try:
@@ -1048,6 +1155,7 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     )
     is_sub = _is_subagent(payload)
     conv_id = str(payload.get("conversationId") or "").strip()
+    _heal_subagent_runs(_lookup_subagent_run_id(conv_id) if is_sub else "")
     should_warn_ctx = False
     ctx_tokens = 0
     new_input = 0
@@ -1149,8 +1257,10 @@ def dispatch_event(event_name: str, payload: dict[str, Any]) -> dict[str, Any]:
         return handle_pre_tool_use(payload)
     if event_name == "PreInvocation":
         return handle_pre_invocation(payload)
-    if event_name == "Stop":
-        return handle_stop(payload)
+    if event_name in {"Stop", "SessionEnd"}:
+        result = handle_stop(payload)
+        _heal_subagent_runs()
+        return result
     return {}
 
 
@@ -1163,6 +1273,8 @@ def main() -> int:
     try:
         if hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(encoding="utf-8")
+        if hasattr(sys.stdin, "reconfigure"):
+            sys.stdin.reconfigure(encoding="utf-8", errors="replace")
         raw_stdin = sys.stdin.read() if sys.stdin else ""
         payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
         if not isinstance(payload, dict):

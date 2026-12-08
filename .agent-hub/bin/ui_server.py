@@ -109,14 +109,98 @@ def _get_auto_degrade_info_safe(agent_id: str) -> dict[str, Any]:
         try:
             info = fn(agent_id)
             if isinstance(info, dict):
+                remaining_raw = info.get("remaining_pct")
+                remaining_pct: float | None
+                try:
+                    if remaining_raw is None or isinstance(remaining_raw, bool):
+                        remaining_pct = None
+                    else:
+                        remaining_pct = float(remaining_raw)
+                        if not math.isfinite(remaining_pct):
+                            remaining_pct = None
+                except (TypeError, ValueError):
+                    remaining_pct = None
+                triggered = str(info.get("triggered_level") or "green").strip().lower()
+                if triggered not in _VALID_QUOTA_LEVELS:
+                    triggered = "green"
+                mode = str(info.get("mode") or "").strip() or "token_threshold"
                 return {
                     "over_threshold": bool(info.get("over_threshold", False)),
                     "threshold": _safe_nonneg_int(info.get("threshold")),
                     "tokens_5h": _safe_nonneg_int(info.get("tokens_5h")),
+                    "remaining_pct": remaining_pct,
+                    "mode": mode,
+                    "triggered_level": triggered,
                 }
         except Exception:
             pass
-    return {"over_threshold": False, "threshold": 0, "tokens_5h": 0}
+    return {
+        "over_threshold": False,
+        "threshold": 0,
+        "tokens_5h": 0,
+        "remaining_pct": None,
+        "mode": "token_threshold",
+        "triggered_level": "green",
+    }
+
+
+def _build_quota_guard_safe(quotas: Any) -> dict[str, Any]:
+    """优先调用 usage_stats.build_quota_guard；失败时本地兜底。"""
+    try:
+        import usage_stats  # type: ignore
+
+        build_fn = getattr(usage_stats, "build_quota_guard", None)
+        if callable(build_fn):
+            guard = build_fn(quotas, agent="antigravity")
+            if isinstance(guard, dict):
+                return {
+                    "mode": str(guard.get("mode") or "official_5h_pct"),
+                    "remaining_pct": guard.get("remaining_pct"),
+                    "warn_threshold_pct": _safe_nonneg_int(guard.get("warn_threshold_pct") or 25) or 25,
+                    "critical_threshold_pct": _safe_nonneg_int(guard.get("critical_threshold_pct") or 10) or 10,
+                    "triggered_level": (
+                        str(guard.get("triggered_level") or "green").strip().lower()
+                        if str(guard.get("triggered_level") or "green").strip().lower() in _VALID_QUOTA_LEVELS
+                        else "green"
+                    ),
+                }
+    except Exception:
+        pass
+
+    remaining_pct = None
+    if isinstance(quotas, dict):
+        snap = quotas.get("antigravity")
+        if isinstance(snap, dict) and snap.get("available"):
+            pools = snap.get("pools")
+            values: list[float] = []
+            if isinstance(pools, list):
+                for pool in pools:
+                    if not isinstance(pool, dict):
+                        continue
+                    raw = pool.get("remaining_5h")
+                    try:
+                        if raw is None or isinstance(raw, bool):
+                            continue
+                        num = float(raw)
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(num) and 0 <= num <= 100:
+                        values.append(num)
+            if values:
+                remaining_pct = round(min(values), 1)
+    triggered = "green"
+    if remaining_pct is not None:
+        if remaining_pct <= 10:
+            triggered = "red"
+        elif remaining_pct <= 25:
+            triggered = "yellow"
+    return {
+        "mode": "official_5h_pct",
+        "remaining_pct": remaining_pct,
+        "warn_threshold_pct": 25,
+        "critical_threshold_pct": 10,
+        "triggered_level": triggered,
+    }
 
 
 def _read_antigravity_threshold_5h() -> int:
@@ -202,7 +286,12 @@ def _build_usage_state(refresh: bool = False) -> dict[str, Any]:
     summary = _summarize_usage_safe(refresh=refresh)
     ag = summary["antigravity"]
     threshold_5h = _read_antigravity_threshold_5h()
-    over_threshold = bool(threshold_5h > 0 and ag["tokens_5h"] > threshold_5h)
+    quota_guard = _build_quota_guard_safe(summary.get("quotas"))
+    # 有官方 5H 百分比时，over_threshold 以护栏触发黄/红为准，避免旧 Token 阈值误报
+    if quota_guard.get("remaining_pct") is not None:
+        over_threshold = str(quota_guard.get("triggered_level") or "green") in {"yellow", "red"}
+    else:
+        over_threshold = bool(threshold_5h > 0 and ag["tokens_5h"] > threshold_5h)
     return {
         "ok": True,
         "usage": {
@@ -217,8 +306,40 @@ def _build_usage_state(refresh: bool = False) -> dict[str, Any]:
             },
             "external": summary["external"],
             "quotas": summary["quotas"],
+            "quota_guard": quota_guard,
             "transcripts_scanned": summary["transcripts_scanned"],
         },
+        "quota_guard": quota_guard,
+    }
+
+
+def _resolve_effective_quota_fields(agent_id: str, manual_level: str) -> dict[str, Any]:
+    state_fn = getattr(hub, "get_quota_level_state", None)
+    if callable(state_fn):
+        try:
+            state = state_fn(agent_id)
+            if isinstance(state, dict):
+                effective = str(state.get("effective_level") or manual_level).strip().lower()
+                if effective not in _VALID_QUOTA_LEVELS:
+                    effective = manual_level
+                return {
+                    "effective_level": effective,
+                    "auto_downgraded": bool(state.get("auto_downgraded", effective != manual_level)),
+                }
+        except Exception:
+            pass
+    level_fn = getattr(hub, "get_quota_level", None)
+    effective = manual_level
+    if callable(level_fn):
+        try:
+            raw = str(level_fn(agent_id) or manual_level).strip().lower()
+            if raw in _VALID_QUOTA_LEVELS:
+                effective = raw
+        except Exception:
+            effective = manual_level
+    return {
+        "effective_level": effective,
+        "auto_downgraded": bool(effective != manual_level),
     }
 
 
@@ -247,8 +368,11 @@ def _build_quota_state() -> dict[str, Any]:
         else:
             cooldown_until = 0
             remaining_seconds = 0
+        eff = _resolve_effective_quota_fields(aid, level)
         agents_quota[aid] = {
             "level": level,
+            "effective_level": eff["effective_level"],
+            "auto_downgraded": eff["auto_downgraded"],
             "cooldown_until": cooldown_until,
             "cooldown_remaining_seconds": remaining_seconds,
             "today_dispatch_count": today_counts.get(aid, 0),
@@ -753,6 +877,24 @@ def _build_full_state(host_override: str | None = None) -> dict[str, Any]:
     plan = hub.compute_plan(host=active_host)
     routing = hub.load_routing()
     override = hub.load_local_override()
+    quota_state = _build_quota_state()
+    # 确保 /api/state 的每个 agent 都带 effective_level / auto_downgraded
+    probe_agents = probe.get("agents") if isinstance(probe, dict) else None
+    if isinstance(probe_agents, dict):
+        for aid, info in probe_agents.items():
+            if not isinstance(info, dict):
+                continue
+            q = (quota_state.get("agents") or {}).get(aid) if isinstance(quota_state, dict) else None
+            if isinstance(q, dict):
+                info.setdefault("effective_level", q.get("effective_level") or info.get("quota_level") or "green")
+                info.setdefault("auto_downgraded", bool(q.get("auto_downgraded", False)))
+                info.setdefault("manual_level", q.get("level") or "green")
+            else:
+                manual = str(info.get("manual_level") or info.get("quota_level") or "green")
+                eff = _resolve_effective_quota_fields(str(aid), manual if manual in _VALID_QUOTA_LEVELS else "green")
+                info.setdefault("effective_level", eff["effective_level"])
+                info.setdefault("auto_downgraded", eff["auto_downgraded"])
+                info.setdefault("manual_level", manual if manual in _VALID_QUOTA_LEVELS else "green")
     return {
         "ok": True,
         "external_first": _read_external_first(override),
@@ -760,6 +902,7 @@ def _build_full_state(host_override: str | None = None) -> dict[str, Any]:
         "plan": plan,
         "routing": routing,
         "local_override": override,
+        "quota": quota_state,
         "handoff": hub.read_handoff(),
         "runs": hub.list_recent_runs(limit=25),
         "active_runs": _get_active_runs(limit=30),
@@ -836,6 +979,10 @@ class HubUIHandler(BaseHTTPRequestHandler):
             if path == "/api/usage":
                 refresh = qs.get("refresh", [""])[0].lower() in ("1", "true")
                 self._send_json(200, _build_usage_state(refresh=refresh))
+                return
+
+            if path == "/api/progress":
+                self._send_json(200, hub.list_progress_items())
                 return
 
             if path.startswith("/api/runs/"):
@@ -1274,6 +1421,29 @@ class HubUIHandler(BaseHTTPRequestHandler):
                         "runs": _get_active_runs(limit=30),
                     }
                 self._send_json(status_code, result)
+                return
+
+            if path == "/api/progress/clear":
+                if body is None:
+                    body = {}
+                if not isinstance(body, dict):
+                    self._send_json(400, {"ok": False, "error": "请求体必须为 JSON 对象"})
+                    return
+                raw_id = body.get("id")
+                mode = str(body.get("mode") or "").strip().lower()
+                task_id: str | None = None
+                if raw_id is not None and str(raw_id).strip():
+                    # 含冒号的 run_id（如 subagent:call_xxx）原样透传，由 clear_progress 清理 active_runs 僵尸项
+                    task_id = str(raw_id).strip()
+                elif mode and mode not in ("finished", "completed", "done"):
+                    self._send_json(400, {"ok": False, "error": "mode 仅支持 finished（或省略）"})
+                    return
+                try:
+                    removed = hub.clear_progress(task_id)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(200, {"ok": True, "removed": removed})
                 return
 
             self._send_json(404, {"ok": False, "error": f"未知接口: {path}"})

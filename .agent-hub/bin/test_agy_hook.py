@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import io
 import json
 import os
 import subprocess
@@ -66,6 +67,64 @@ class TestAgyHook(unittest.TestCase):
             patcher = mock.patch.object(agy_hook, attr, Path(tmp.name) / attr)
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def test_dispatch_reminders_are_advisory(self) -> None:
+        command = (
+            'python .agent-hub/bin/hub.py dispatch --role tooling --agent=cursor '
+            '--owned-files="a,b,c" --owned-files "d e"'
+        )
+        payload = {"toolCall": {"name": "run_command", "args": {"CommandLine": command}}}
+        for level, cooldown, online, expect_mix in (
+            ("green", 0, ["codex"], True),
+            ("green", 4_000_000_000, ["codex"], False),
+            ("yellow", 0, ["codex"], False),
+            ("green", 0, [], False),
+        ):
+            with (
+                self.subTest(level=level, cooldown=cooldown, online=online),
+                mock.patch.object(agy_hook, "get_cached_plan", return_value={"online_cli_workers": online}),
+                mock.patch.object(agy_hook, "_read_local_override", return_value={"cooldowns": {"codex": cooldown}}),
+                mock.patch.object(hub, "get_quota_level", return_value=level),
+            ):
+                result = agy_hook.handle_pre_tool_use(payload)
+                self.assertEqual(result["decision"], "allow")
+                self.assertIn("拆细并行", result["reason"])
+                self.assertEqual("混派" in result["reason"], expect_mix)
+        self.assertEqual(agy_hook._dispatch_reminders(command.replace("--agent=cursor", "").replace('"d e"', "c")), [])
+
+    def test_subagent_title_prefers_short_chinese_prompt(self) -> None:
+        tool_call = {"id": "title", "args": {"Role": "Reviewer", "Prompt": "## 修复单测。\n检查变更"}}
+        with (
+            mock.patch.object(agy_hook, "SUBAGENT_STATE_FILE", hub.ACTIVE_RUNS_PATH.with_name("subagents.json")),
+            mock.patch.object(hub, "RUNS_DIR", hub.ACTIVE_RUNS_PATH.parent),
+            mock.patch.object(hub, "_append_live_log"),
+        ):
+            agy_hook._record_invoke_subagent({}, tool_call)
+            self.assertEqual(hub._read_active_runs_raw()["runs"][0]["title"], "修复单测")
+
+    def test_pre_invocation_and_session_end_heal_subagent_runs(self) -> None:
+        now = 1_800_000_000
+        for event in ("PreInvocation", "SessionEnd"):
+            with self.subTest(event=event), mock.patch.object(agy_hook.time, "time", return_value=now):
+                runs = [
+                    {"run_id": run_id, "status": "running", "started_ts": now - age, **fields}
+                    for run_id, age, fields in (
+                        ("subagent:stale", 46, {}),
+                        ("subagent:finished", 5, {"finished_ts": now - 1}),
+                        ("subagent:boundary", 45, {}),
+                        ("subagent:heartbeat", 80, {"last_activity_ts": now - 5}),
+                        ("cli:external", 80, {}),
+                    )
+                ]
+                with hub._active_runs_file_lock():
+                    hub._write_active_runs_state(runs, plan_id="plan")
+                agy_hook.dispatch_event(event, {})
+                state = hub._read_active_runs_raw()
+                self.assertEqual(state["plan_id"], "plan")
+                self.assertEqual(
+                    {run["run_id"] for run in state["runs"] if run["status"] == "done"},
+                    {"subagent:stale", "subagent:finished"},
+                )
 
     def test_session_start_injects_routing(self) -> None:
         with mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()):
@@ -209,6 +268,31 @@ class TestAgyHook(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(json.loads(proc.stdout.strip()), {"decision": "allow"})
+
+    def test_main_preserves_utf8_chinese_roles_in_titles(self) -> None:
+        for role in ("运行单测", "变更复核"):
+            payload = {
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "id": role,
+                    "name": "invoke_subagent",
+                    "args": {"TypeName": "research", "Role": role, "Prompt": "检查变更。"},
+                },
+            }
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            with (
+                self.subTest(role=role),
+                io.TextIOWrapper(io.BytesIO(raw), encoding="cp936") as stdin,
+                mock.patch.object(sys, "stdin", stdin),
+                mock.patch.object(sys, "argv", ["agy_hook.py"]),
+                mock.patch.object(sys, "stdout", io.StringIO()),
+                mock.patch.object(agy_hook, "SUBAGENT_STATE_FILE", hub.ACTIVE_RUNS_PATH.with_name("subagents.json")),
+                mock.patch.object(hub, "RUNS_DIR", hub.ACTIVE_RUNS_PATH.parent),
+                mock.patch.object(hub, "_append_live_log"),
+            ):
+                self.assertEqual(agy_hook.main(), 0)
+            titles = {run["run_id"]: run["title"] for run in hub._read_active_runs_raw()["runs"]}
+            self.assertEqual(titles[f"subagent:{role}"], role)
 
     def test_session_start_and_pre_invocation_default_quota_when_missing_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -379,7 +463,7 @@ class TestAgyHook(unittest.TestCase):
                 self.assertEqual(spawn_res, {"decision": "allow"})
                 mock_start.assert_called_once_with(
                     run_id="subagent:tc-101",
-                    role="Backend Coder",
+                    role="后端开发",
                     model="flash",
                     owned_files=[
                         "apps/agent/src/wms_agent/api/app.py",
@@ -473,7 +557,7 @@ class TestAgyHook(unittest.TestCase):
                 )
                 mock_start.assert_called_once_with(
                     run_id="subagent:sub-fallback-1",
-                    role="subagent",
+                    role="协同任务",
                     model="flash_lite",
                     owned_files=[],
                 )
@@ -754,9 +838,9 @@ class TestAgyHook(unittest.TestCase):
                 with self.subTest(external_first=enabled, result=result):
                     message = result["injectSteps"][0]["systemMessage"]["systemMessage"]
                     self.assertIn("本机可用并发池共 5 槽位（cursor×2, codex×1, antigravity×2）", message)
-                    self.assertIn("3~5 路同回合并发发车", message)
+                    self.assertIn("3-5 路同回合并发发车", message)
                     self.assertIn("并发 dispatch 必传 --owned-files", message)
-                    priority = "省主控模式优先填满外部 CLI 前 3 槽，第 4~5 路自动分给反重力子 Agent"
+                    priority = "省主控模式优先填满外部 CLI 前 3 槽，第 4-5 路自动分给反重力子 Agent"
                     self.assertEqual(priority in message, enabled)
 
     def test_session_start_and_pre_invocation_accept_legacy_plan(self) -> None:
@@ -783,6 +867,11 @@ class TestAgyHook(unittest.TestCase):
                     self.assertIn("空闲槽位补位：发车前维护待办补位池", message)
                     self.assertIn("前置已完且与在跑路 --owned-files 无冲突", message)
                     self.assertIn("立即补派给空闲槽位，严禁半路抢占在跑路文件", message)
+                    self.assertIn("先收工的路立即触发局部复核或校验，与慢路并行", message)
+                    self.assertIn(
+                        "`python .agent-hub/bin/run_tests.py`，传具体测试文件名可局部跑，默认并发跑全量",
+                        message,
+                    )
                     self.assertIn("收口轻量二次审核：全部开发收齐并跑完基础测试后", message)
                     self.assertIn("按复杂度派只读子 Agent 复核 git diff", message)
                     self.assertIn("仅发现 P0/P1 阻断项才定向派修", message)

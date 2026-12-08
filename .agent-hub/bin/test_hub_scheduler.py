@@ -158,7 +158,7 @@ class TestFileLeases(HubSchedulerTestBase):
 
         with mock.patch.object(hub.time, "sleep", wraps=time.sleep) as sleep:
             result = hub.acquire_file_lock(
-                "third", "tooling", "cursor", ["scripts/a.py"], wait_timeout=0.06, poll_interval=0.01
+                "third", "tooling", "cursor", ["scripts/a.py"], wait_timeout=0.2, poll_interval=0.02
             )
         sleep.assert_called()
         self.assertEqual(result["error_code"], "LOCK_CONFLICT")
@@ -172,11 +172,11 @@ class TestFileLeases(HubSchedulerTestBase):
         hub.acquire_file_lock("owner", "tooling", "codex", ["scripts/a.py"])
         result = {}
         waiter = threading.Thread(target=lambda: result.update(hub.acquire_file_lock(
-            "waiter", "tooling", "claude", ["scripts/a.py"], wait_timeout=3, poll_interval=0.01
+            "waiter", "tooling", "claude", ["scripts/a.py"], wait_timeout=1.0, poll_interval=0.01
         )))
         waiter.start()
         try:
-            deadline = time.monotonic() + 2
+            deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:
                 waiting = [run for run in hub.load_active_runs()["runs"]
                            if run["run_id"] == "waiter"]
@@ -188,7 +188,7 @@ class TestFileLeases(HubSchedulerTestBase):
             self.assertTrue(hub.force_release_lock("owner"))
             self.assertFalse(hub.force_release_lock("owner"))
         finally:
-            waiter.join(timeout=4)
+            waiter.join(timeout=1.5)
         self.assertTrue(result["ok"])
 
     def test_prune_runs_completed_clears_timeout_keeps_active(self) -> None:
@@ -300,7 +300,7 @@ class TestFileLeases(HubSchedulerTestBase):
         registry = json.loads(self.registry_path.read_text(encoding="utf-8"))
         registry["agents"]["codex"]["dispatch_cmd"] = [
             "{bin}", "-u", "-c",
-            "import time; exec(\"for i in range(12): print('x', end='', flush=True); time.sleep(0.05)\")",
+            "import time,sys; exec(\"for i in range(10): print('x', end='', flush=True); time.sleep(0.03)\\nsys.exit(0)\")",
         ]
         self.registry_path.write_text(json.dumps(registry), encoding="utf-8")
         with (
@@ -311,10 +311,10 @@ class TestFileLeases(HubSchedulerTestBase):
         ):
             code, result = hub.execute_dispatch(
                 "reviewer", "检查 evals/current.py", host="antigravity", forced_agent="codex",
-                timeout=5, idle_timeout=0.4,
+                timeout=5, idle_timeout=1.0,
             )
         self.assertEqual(code, 0, result)
-        self.assertEqual(result["output_tail"], "x" * 12)
+        self.assertEqual(result["output_tail"], "x" * 10)
         self.assertEqual(result["out_of_scope_files"], ["apps/extra.py"])
         run = next(run for run in hub.load_active_runs()["runs"] if run["run_id"] == result["run_id"])
         self.assertGreater(run["last_output_ts"], run["started_ts"])
@@ -326,14 +326,14 @@ class TestFileLeases(HubSchedulerTestBase):
         self.assertEqual(args.wait_timeout, 60)
         registry = json.loads(self.registry_path.read_text(encoding="utf-8"))
         registry["agents"]["codex"]["dispatch_cmd"] = [
-            "{bin}", "-c", "import time; time.sleep(30)",
+            "{bin}", "-c", "import time; time.sleep(8)",
         ]
         self.registry_path.write_text(json.dumps(registry), encoding="utf-8")
         hub.acquire_file_lock("parallel", "reviewer", "claude", ["evals/other.py"])
         with self._mock_binaries({"codex": sys.executable}):
             code, result = hub.execute_dispatch(
                 "reviewer", "检查 evals/current.py", host="antigravity", forced_agent="codex",
-                timeout=5, idle_timeout=0.2,
+                timeout=3, idle_timeout=0.25,
             )
         self.assertNotEqual(code, 0)
         self.assertEqual(result["error_code"], "STALLED_NO_OUTPUT")
@@ -694,7 +694,7 @@ class TestRunPlanParallelAndFailover(HubSchedulerTestBase):
             with lock:
                 call_log.append((str(task_id), str(forced_agent)))
                 active_threads.add(threading.get_ident())
-            time.sleep(0.08)
+            time.sleep(0.03)
 
             if task_id == "t_cli_ok":
                 return 0, {"ok": True, "mode": "dispatch_cli", "assigned_to": forced_agent, "run_id": "run_ok"}
@@ -1117,12 +1117,12 @@ class TestSoftThresholdAutoDegrade(HubSchedulerTestBase):
         fake = self._fake_usage_module({"antigravity": {"tokens_5h": 999999, "tokens_24h": 999999}})
         with mock.patch.object(hub, "usage_stats", fake):
             info = hub.get_auto_degrade_info("antigravity")
-            self.assertEqual(info, {"over_threshold": False, "threshold": 0, "tokens_5h": 999999})
+            self.assertEqual(info, {"over_threshold": False, "threshold": 0, "tokens_5h": 999999, "remaining_pct": None, "mode": "token_threshold", "triggered_level": "green"})
             self.assertEqual(hub.get_quota_level("antigravity"), "green")
 
             hub.set_quota_threshold("antigravity", 0)
             info2 = hub.get_auto_degrade_info("antigravity")
-            self.assertEqual(info2, {"over_threshold": False, "threshold": 0, "tokens_5h": 999999})
+            self.assertEqual(info2, {"over_threshold": False, "threshold": 0, "tokens_5h": 999999, "remaining_pct": None, "mode": "token_threshold", "triggered_level": "green"})
             self.assertEqual(hub.get_quota_level("antigravity"), "green")
 
     def test_below_or_equal_threshold_stays_green(self) -> None:
@@ -1130,7 +1130,7 @@ class TestSoftThresholdAutoDegrade(HubSchedulerTestBase):
         fake = self._fake_usage_module({"antigravity": {"tokens_5h": 100000, "tokens_24h": 150000}})
         with mock.patch.object(hub, "usage_stats", fake), self._mock_binaries(self.BINS):
             info = hub.get_auto_degrade_info("antigravity")
-            self.assertEqual(info, {"over_threshold": False, "threshold": 100000, "tokens_5h": 100000})
+            self.assertEqual(info, {"over_threshold": False, "threshold": 100000, "tokens_5h": 100000, "remaining_pct": None, "mode": "token_threshold", "triggered_level": "green"})
             self.assertEqual(hub.get_quota_level("antigravity"), "green")
             probe = hub.probe_agents(host="antigravity")
             self.assertEqual(probe["agents"]["antigravity"]["quota_level"], "green")
@@ -1141,7 +1141,7 @@ class TestSoftThresholdAutoDegrade(HubSchedulerTestBase):
         fake = self._fake_usage_module({"antigravity": {"tokens_5h": 100001, "tokens_24h": 200000}})
         with mock.patch.object(hub, "usage_stats", fake), self._mock_binaries(self.BINS):
             info = hub.get_auto_degrade_info("antigravity")
-            self.assertEqual(info, {"over_threshold": True, "threshold": 100000, "tokens_5h": 100001})
+            self.assertEqual(info, {"over_threshold": True, "threshold": 100000, "tokens_5h": 100001, "remaining_pct": None, "mode": "token_threshold", "triggered_level": "yellow"})
             self.assertEqual(hub.get_quota_level("antigravity"), "yellow")
 
             probe = hub.probe_agents(host="antigravity")
@@ -1178,14 +1178,14 @@ class TestSoftThresholdAutoDegrade(HubSchedulerTestBase):
         hub.set_quota_threshold("antigravity", 1000)
         # 1. 模块缺失（None）
         with mock.patch.object(hub, "usage_stats", None), mock.patch.object(hub, "_USAGE_STATS_IMPORTED", True):
-            self.assertEqual(hub.get_auto_degrade_info("antigravity"), {"over_threshold": False, "threshold": 1000, "tokens_5h": 0})
+            self.assertEqual(hub.get_auto_degrade_info("antigravity"), {"over_threshold": False, "threshold": 1000, "tokens_5h": 0, "remaining_pct": None, "mode": "token_threshold", "triggered_level": "green"})
             self.assertEqual(hub.get_quota_level("antigravity"), "green")
 
         # 2. summarize_usage 抛异常
         hub.clear_usage_cache()
         fake_err = self._fake_usage_module(exc=RuntimeError("corrupt transcript"))
         with mock.patch.object(hub, "usage_stats", fake_err), self._mock_binaries(self.BINS):
-            self.assertEqual(hub.get_auto_degrade_info("antigravity"), {"over_threshold": False, "threshold": 1000, "tokens_5h": 0})
+            self.assertEqual(hub.get_auto_degrade_info("antigravity"), {"over_threshold": False, "threshold": 1000, "tokens_5h": 0, "remaining_pct": None, "mode": "token_threshold", "triggered_level": "green"})
             self.assertEqual(hub.get_quota_level("antigravity"), "green")
             probe = hub.probe_agents(host="antigravity")
             self.assertEqual(probe["agents"]["antigravity"]["quota_level"], "green")
@@ -1828,10 +1828,10 @@ class TestCodexWrapUpAndTokenSummary(HubSchedulerTestBase):
             "import sys, time\n"
             "sys.stdout.write('working...\\ntokens used\\n6,401\\n')\n"
             "sys.stdout.flush()\n"
-            "time.sleep(5)\n"
+            "time.sleep(1.2)\n"
         )
         with (
-            mock.patch.object(hub, "_CODEX_WRAP_UP_IDLE_SECONDS", 0.2),
+            mock.patch.object(hub, "_CODEX_WRAP_UP_IDLE_SECONDS", 0.15),
             mock.patch.object(hub, "load_registry", return_value={
                 "agents": {
                     "codex": {
@@ -1861,7 +1861,7 @@ class TestCodexWrapUpAndTokenSummary(HubSchedulerTestBase):
                 host="antigravity",
                 forced_agent="codex",
                 task_id="codex_wrap_1",
-                idle_timeout=10.0,
+                idle_timeout=2.0,
             )
 
         self.assertEqual(code, 0)

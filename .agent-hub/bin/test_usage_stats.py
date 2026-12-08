@@ -468,6 +468,110 @@ class UsageStatsTests(unittest.TestCase):
                 usage_stats.summarize_usage(brain_dir=brain)
                 self.assertEqual(m_load.call_count, 1)
 
+    def test_quota_guard_uses_official_5h_remaining_pct(self) -> None:
+        email = "active@example.invalid"
+        self.accounts_file.write_text(json.dumps({
+            "activeAccountEmail": email,
+            "accounts": {
+                email: {
+                    "tierName": "Pro",
+                    "quotaSnapshot": {
+                        "fetchedAtMs": 1796520000123,
+                        "pools": [
+                            {
+                                "poolKey": "shared_gemini_main",
+                                "buckets": [
+                                    {"windowShort": "5h", "remainingFraction": 0.62, "resetAtMs": 1796523600000},
+                                ],
+                            },
+                            {
+                                "poolKey": "shared_3p_pool",
+                                "buckets": [
+                                    {"windowShort": "5h", "remainingFraction": 0.18, "resetAtMs": 1796523600000},
+                                ],
+                            },
+                        ],
+                    },
+                },
+            },
+        }), encoding="utf-8-sig")
+
+        with mock.patch.object(usage_stats.hub, "load_active_runs", return_value={"runs": []}):
+            result = usage_stats.summarize_usage(now=1796520000.0, brain_dir=self.brain_dir)
+
+        # 取各 pool 最小值 18.0
+        self.assertEqual(usage_stats.extract_remaining_pct_5h(result["quotas"], agent="antigravity"), 18.0)
+        guard = usage_stats.build_quota_guard(result["quotas"], agent="antigravity")
+        self.assertEqual(guard, {
+            "mode": "official_5h_pct",
+            "remaining_pct": 18.0,
+            "warn_threshold_pct": 25,
+            "critical_threshold_pct": 10,
+            "triggered_level": "yellow",
+        })
+        self.assertEqual(usage_stats.triggered_level_from_remaining_pct(62.0), "green")
+        self.assertEqual(usage_stats.triggered_level_from_remaining_pct(25.0), "yellow")
+        self.assertEqual(usage_stats.triggered_level_from_remaining_pct(10.0), "red")
+        self.assertEqual(usage_stats.triggered_level_from_remaining_pct(None), "green")
+
+    def test_hub_auto_degrade_prefers_official_pct_over_token_threshold(self) -> None:
+        import hub as hub_mod
+
+        email = "active@example.invalid"
+        self.accounts_file.write_text(json.dumps({
+            "activeAccountEmail": email,
+            "accounts": {
+                email: {
+                    "tierName": "Pro",
+                    "quotaSnapshot": {
+                        "fetchedAtMs": 1796520000123,
+                        "pools": [{
+                            "poolKey": "shared_gemini_main",
+                            "buckets": [
+                                {"windowShort": "5h", "remainingFraction": 0.80, "resetAtMs": 1796523600000},
+                            ],
+                        }],
+                    },
+                },
+            },
+        }), encoding="utf-8-sig")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            override_path = Path(tmp) / "local.override.json"
+            override_path.write_text(json.dumps({
+                "quota_levels": {"antigravity": "green"},
+                "quota_thresholds": {"antigravity_5h_tokens": 6000000},
+            }, ensure_ascii=False), encoding="utf-8")
+            with mock.patch.object(hub_mod, "LOCAL_OVERRIDE_PATH", override_path), mock.patch.object(
+                hub_mod, "usage_stats", usage_stats
+            ):
+                hub_mod.clear_usage_cache()
+                usage_stats.clear_cache()
+                # 本地 Token 远超旧阈值，但官方剩余 80% → 应保持 green，不误降黄
+                fake_summary = {
+                    "antigravity": {"tokens_5h": 12_000_000, "tokens_24h": 12_000_000},
+                    "quotas": {
+                        "antigravity": usage_stats._read_antigravity_quota_snapshot(self.accounts_file),
+                    },
+                }
+                with mock.patch.object(hub_mod, "_get_usage_summary_cached", return_value=fake_summary):
+                    info = hub_mod.get_auto_degrade_info("antigravity")
+                    self.assertEqual(info["mode"], "official_5h_pct")
+                    self.assertEqual(info["remaining_pct"], 80.0)
+                    self.assertEqual(info["triggered_level"], "green")
+                    self.assertFalse(info["over_threshold"])
+                    self.assertEqual(hub_mod.get_quota_level("antigravity"), "green")
+                    state = hub_mod.get_quota_level_state("antigravity")
+                    self.assertEqual(state["effective_level"], "green")
+                    self.assertFalse(state["auto_downgraded"])
+
+                    # 官方剩余降至 8% → 自动 red
+                    fake_summary["quotas"]["antigravity"]["pools"][0]["remaining_5h"] = 8.0
+                    info_red = hub_mod.get_auto_degrade_info("antigravity")
+                    self.assertEqual(info_red["triggered_level"], "red")
+                    self.assertEqual(hub_mod.get_quota_level("antigravity"), "red")
+                    self.assertTrue(hub_mod.get_quota_level_state("antigravity")["auto_downgraded"])
+
 
 if __name__ == "__main__":
     unittest.main()
