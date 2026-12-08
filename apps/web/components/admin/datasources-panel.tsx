@@ -116,7 +116,8 @@ function readScopeRules(shardRule: Record<string, unknown> | null | undefined): 
 /** 分片规则 JSON 编辑区不重复展示 scope_rules，改由独立三行输入维护 */
 function shardRuleJsonWithoutScope(shardRule: Record<string, unknown> | null | undefined): string {
   if (!shardRule || Object.keys(shardRule).length === 0) return "";
-  const { scope_rules: _ignored, ...rest } = shardRule;
+  const rest = { ...shardRule };
+  delete rest.scope_rules;
   if (Object.keys(rest).length === 0) return "";
   return JSON.stringify(rest, null, 2);
 }
@@ -339,10 +340,10 @@ function DatasourceFormDialog({
   const [testResult, setTestResult] = useState<TestConnectionResult | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
 
-  useEffect(() => {
+  function clearTestState() {
     setTestResult(null);
     setTestError(null);
-  }, [form.engine, form.dsn, form.timeout_ms]);
+  }
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -497,14 +498,15 @@ function DatasourceFormDialog({
                 <button
                   key={engine}
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
+                    clearTestState();
                     setForm((prev) => ({
                       ...prev,
                       engine,
                       // 新增模式切到 MySQL 时，清掉仍为 PG 默认值的连接串，避免误提交
                       dsn: !editing && engine === "mysql" && prev.dsn.trim() === DEFAULT_PG_DSN ? "" : prev.dsn,
-                    }))
-                  }
+                    }));
+                  }}
                   className={cn(
                     "rounded px-3 py-1 text-xs transition-colors",
                     form.engine === engine ? "bg-primary text-primary-foreground" : "text-ink-2 hover:bg-fill",
@@ -522,7 +524,10 @@ function DatasourceFormDialog({
             </span>
             <Input
               value={form.dsn}
-              onChange={(e) => setForm({ ...form, dsn: e.target.value })}
+              onChange={(e) => {
+                clearTestState();
+                setForm({ ...form, dsn: e.target.value });
+              }}
               placeholder={editing ? editing.dsn_masked : DSN_PLACEHOLDER[form.engine]}
               className="font-mono text-xs"
               autoComplete="off"
@@ -553,7 +558,10 @@ function DatasourceFormDialog({
                 max={10000}
                 step={100}
                 value={form.timeout_ms}
-                onChange={(e) => setForm({ ...form, timeout_ms: e.target.value })}
+                onChange={(e) => {
+                  clearTestState();
+                  setForm({ ...form, timeout_ms: e.target.value });
+                }}
               />
             </label>
             <label className="block">
