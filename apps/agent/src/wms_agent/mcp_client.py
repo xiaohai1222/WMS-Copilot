@@ -31,7 +31,7 @@ READ_ONLY_TOOLS: frozenset[str] = frozenset(
 # 仅允许经由 HITL 审批后由 execute_action_node 显式调用的高危写工具
 HIGH_RISK_WRITE_TOOLS: frozenset[str] = frozenset({"create_compensation_ticket"})
 DATASOURCE_READ_TOOLS = frozenset({"inspect_datasource_schema", "safe_readonly_query"})
-DATASOURCE_TOOLS = DATASOURCE_READ_TOOLS | {"test_datasource_readonly"}
+DATASOURCE_TOOLS = DATASOURCE_READ_TOOLS | {"test_datasource_readonly", "test_datasource_config_readonly"}
 
 
 class MCPToolsetClient:

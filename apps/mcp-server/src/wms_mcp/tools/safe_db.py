@@ -21,6 +21,7 @@ from psycopg.rows import dict_row
 
 from wms_mcp.db import db
 from wms_mcp.guardrails import (
+    DIALECTS,
     PRIVATE_TABLES,
     SYSTEM_SCHEMAS,
     CheckedQuery,
@@ -29,11 +30,14 @@ from wms_mcp.guardrails import (
     check_query,
     redact_sql,
     resolve_dsn,
+    scope_selects,
+    validate_scope_guardrail,
 )
 
 RESULT_LIMIT = 65_536
 POOL_WAIT = 2.0
 CACHE_TTL = 60.0
+COLUMN_CACHE_TTL = 600.0
 AUDIT_SOURCES = frozenset({"mcp", "admin_dry_run"})
 DSN_WITH_PASSWORD = re.compile(r"(?i)(?:postgres(?:ql)?|mysql(?:\+pymysql)?)://[^\s]+")
 
@@ -105,6 +109,7 @@ class DatasourcePool:
 _pools: OrderedDict[tuple[asyncio.AbstractEventLoop, int, int], DatasourcePool] = OrderedDict()
 _turns: OrderedDict[tuple[int, str], tuple[float, int]] = OrderedDict()
 _cache: OrderedDict[tuple, tuple[float, dict]] = OrderedDict()
+_column_cache: OrderedDict[tuple, tuple[float, frozenset[str]]] = OrderedDict()
 _state_lock = threading.Lock()
 
 
@@ -115,6 +120,7 @@ def close_datasource_pools() -> None:
         _pools.clear()
         _turns.clear()
         _cache.clear()
+        _column_cache.clear()
 
 
 async def _lookup(workspace_id: int, datasource_id: int) -> dict | None:
@@ -340,10 +346,52 @@ async def _write_audit(workspace_id, datasource, sql, normalized_sql, result, th
     return record["id"]
 
 
+def _scope_columns(conn, datasource, table):
+    engine = datasource["engine"]
+    key = (
+        datasource["workspace_id"], datasource["id"], datasource["updated_at"],
+        resolve_dsn(datasource["dsn_ref"], engine), engine, table.db, table.name,
+    )
+    with _state_lock:
+        entry = _column_cache.get(key)
+        if entry and entry[0] > monotonic():
+            _column_cache.move_to_end(key)
+            return entry[1]
+
+    with conn.cursor() as cur:
+        if engine == "postgresql":
+            relation = table.copy()
+            relation.set("alias", None)
+            cur.execute(
+                "SELECT c.column_name FROM information_schema.columns AS c "
+                "JOIN pg_catalog.pg_namespace AS n ON n.nspname = c.table_schema "
+                "JOIN pg_catalog.pg_class AS r ON r.relnamespace = n.oid AND r.relname = c.table_name "
+                "WHERE r.oid = pg_catalog.to_regclass(%s) "
+                "AND pg_catalog.has_table_privilege(r.oid, 'SELECT')",
+                (relation.sql(dialect="postgres"),),
+            )
+        else:
+            cur.execute(
+                "SELECT COLUMN_NAME AS column_name FROM information_schema.columns "
+                "WHERE table_schema = COALESCE(%s, DATABASE()) AND table_name = %s "
+                "AND (@@lower_case_table_names <> 0 OR "
+                "(BINARY table_schema = BINARY COALESCE(%s, DATABASE()) AND BINARY table_name = BINARY %s))",
+                (table.db or None, table.name, table.db or None, table.name),
+            )
+        columns = frozenset(row["column_name"] for row in cur.fetchall())
+    if columns:
+        with _state_lock:
+            _column_cache[key] = (monotonic() + COLUMN_CACHE_TTL, columns)
+            _column_cache.move_to_end(key)
+            while len(_column_cache) > 256:
+                _column_cache.popitem(last=False)
+    return columns
+
+
 async def safe_readonly_query(
     workspace_id: int, datasource_id: int, sql: str, thread_id: str | None = None,
     dry_run: bool = False, actor_user_id: int | None = None, actor_username: str = "system",
-    source: str = "mcp",
+    source: str = "mcp", scope_context: dict[str, Any] | None = None,
 ) -> dict:
     started = monotonic()
     # 仅允许白名单来源写入审计；dry_run 且未显式指定来源时沿用历史行为记为 admin_dry_run。
@@ -359,17 +407,32 @@ async def safe_readonly_query(
         _active(datasource)
         engine = datasource["engine"]
         max_rows = min(50, int(datasource["max_rows"]))
-        query = check_query(sql, engine, max_rows, datasource["sharding_rules"], datasource["sensitive_columns"])
+        shard_rule = datasource["sharding_rules"] or {}
+        query = check_query(sql, engine, max_rows, shard_rule, datasource["sensitive_columns"])
         normalized = query.audit_sql
         _charge_turn(workspace_id, thread_id)
-        if not dry_run:
+        scope_rules = shard_rule.get("scope_rules")
+        scoped = scope_context is not None and bool(scope_rules)
+        if not dry_run and not scoped:
             cache_key = (workspace_id, datasource_id, query.sql, datasource["updated_at"])
         with _state_lock:
             entry = _cache.get(cache_key)
         if entry and entry[0] > monotonic():
             result = {**entry[1], "cached": True}
         else:
-            result = await _run(datasource, lambda conn: _query(conn, engine, query, dry_run, max_rows))
+            def execute(conn):
+                if scoped:
+                    dialect = DIALECTS[engine]
+                    columns = {}
+                    for _, tables, _ in scope_selects(query.sql, dialect):
+                        for table in tables:
+                            key = (table.db, table.name)
+                            if key not in columns:
+                                columns[key] = _scope_columns(conn, datasource, table)
+                    validate_scope_guardrail(query.sql, columns, scope_rules, scope_context, dialect=dialect)
+                return _query(conn, engine, query, dry_run, max_rows)
+
+            result = await _run(datasource, execute)
     except GuardrailError as exc:
         result = _blocked(exc)
     except psycopg.errors.QueryCanceled:
@@ -470,6 +533,37 @@ async def test_datasource_readonly(workspace_id: int, datasource_id: int) -> dic
         result = _blocked(exc)
     except Exception:
         result = _blocked(GuardrailError("G7_PROBE_FAILED", "数据源连通性或权限检查失败"))
+    return {
+        "readonly_verified": False, "table_count": 0, "warnings": [],
+        **result, "duration_ms": int((monotonic() - started) * 1000),
+    }
+
+
+async def test_datasource_config_readonly(engine: str, dsn_ref: str, timeout_ms: int = 3000) -> dict:
+    """按草稿配置临时探测连通性与只读权限，不读写 workspace_datasources。"""
+    started = monotonic()
+    pool: DatasourcePool | None = None
+    try:
+        if engine not in DIALECTS:
+            raise GuardrailError("G1_INVALID_DSN", "数据源连接配置无效或环境变量未设置")
+        dsn = resolve_dsn(dsn_ref, engine)
+        timeout = max(500, min(10_000, int(timeout_ms)))
+        pool = DatasourcePool(engine, dsn, 1, timeout)
+        active = pool
+
+        def execute():
+            with active.connection() as conn:
+                _configure_session(conn, engine, timeout)
+                return _probe(conn, engine)
+
+        result = await anyio.to_thread.run_sync(execute)
+    except GuardrailError as exc:
+        result = _blocked(exc)
+    except Exception:
+        result = _blocked(GuardrailError("G7_PROBE_FAILED", "数据源连通性或权限检查失败"))
+    finally:
+        if pool is not None:
+            pool.close()
     return {
         "readonly_verified": False, "table_count": 0, "warnings": [],
         **result, "duration_ms": int((monotonic() - started) * 1000),

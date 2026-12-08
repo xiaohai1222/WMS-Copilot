@@ -14,7 +14,10 @@ import psycopg
 import pymysql
 import pytest
 
-from wms_mcp.guardrails import GuardrailError, check_plan, check_query, redact_sql, resolve_dsn
+from wms_mcp.guardrails import (
+    GuardrailError, check_plan, check_query, normalize_col_name, redact_sql, resolve_dsn,
+    validate_scope_guardrail,
+)
 from wms_mcp.tools import safe_db
 
 PG_DSN = "postgresql://readonly:pw-secret@127.0.0.1:5432/wms_demo"
@@ -1060,3 +1063,224 @@ def test_mcp_tool_exposes_source_parameter():
     tool = create_mcp_server(host="127.0.0.1", port=0)._tool_manager.get_tool("safe_readonly_query")
     assert "source" in tool.parameters["properties"]
     assert "source" in inspect.signature(safe_db.safe_readonly_query).parameters
+
+
+def test_mcp_tool_exposes_and_forwards_scope_context():
+    import inspect
+
+    from wms_mcp.server import create_mcp_server
+
+    tool = create_mcp_server(host="127.0.0.1", port=0)._tool_manager.get_tool("safe_readonly_query")
+    assert "scope_context" in tool.parameters["properties"]
+    assert "scope_context" in inspect.signature(safe_db.safe_readonly_query).parameters
+    assert "scope_context" in inspect.signature(tool.fn).parameters
+
+
+def test_mcp_registers_test_datasource_config_readonly():
+    import inspect
+
+    from wms_mcp.server import create_mcp_server
+
+    tool = create_mcp_server(host="127.0.0.1", port=0)._tool_manager.get_tool("test_datasource_config_readonly")
+    assert tool is not None
+    params = inspect.signature(tool.fn).parameters
+    assert {"engine", "dsn_ref", "ctx", "timeout_ms"} <= set(params)
+
+
+def test_resolve_dsn_reads_env_file_when_os_environ_unset(tmp_path, monkeypatch):
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "\n".join([
+            "# comment line",
+            "",
+            "export WMS_FILE_ONLY_DSN='postgresql://ro:file-secret@127.0.0.1:5432/wms_demo'",
+            'WMS_OTHER="mysql://u:p@127.0.0.1:3306/demo"',
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("wms_mcp.guardrails._find_env_file", lambda: str(env_path))
+    monkeypatch.delenv("WMS_FILE_ONLY_DSN", raising=False)
+    assert resolve_dsn("env:WMS_FILE_ONLY_DSN", "postgresql") == (
+        "postgresql://ro:file-secret@127.0.0.1:5432/wms_demo"
+    )
+
+
+def test_resolve_dsn_prefers_os_environ_over_env_file(tmp_path, monkeypatch):
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        'WMS_PREF_DSN="postgresql://file:pw@127.0.0.1:5432/from_file"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("wms_mcp.guardrails._find_env_file", lambda: str(env_path))
+    monkeypatch.setenv("WMS_PREF_DSN", "postgresql://env:pw@127.0.0.1:5432/from_env")
+    assert resolve_dsn("env:WMS_PREF_DSN", "postgresql") == (
+        "postgresql://env:pw@127.0.0.1:5432/from_env"
+    )
+
+
+async def test_test_datasource_config_readonly_ok_and_closes_pool(monkeypatch):
+    created: list[safe_db.DatasourcePool] = []
+    real_init = safe_db.DatasourcePool.__init__
+
+    def tracking_init(self, engine, dsn, max_connections, timeout_ms, **kwargs):
+        real_init(self, engine, dsn, max_connections, timeout_ms, **kwargs)
+        created.append(self)
+
+    monkeypatch.setattr(safe_db.DatasourcePool, "__init__", tracking_init)
+    monkeypatch.setattr(safe_db.DatasourcePool, "_connect", lambda self: FakeConn())
+    monkeypatch.setattr(safe_db, "_configure_session", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        safe_db, "_probe",
+        lambda conn, engine: {"ok": True, "readonly_verified": True, "table_count": 5, "warnings": []},
+    )
+    result = await safe_db.test_datasource_config_readonly("postgresql", PG_DSN, timeout_ms=100)
+    assert result["ok"] is True
+    assert result["readonly_verified"] is True
+    assert result["table_count"] == 5
+    assert result["warnings"] == []
+    assert isinstance(result["duration_ms"], int) and result["duration_ms"] >= 0
+    assert len(created) == 1
+    assert created[0].timeout_ms == 500  # 下限夹紧
+    assert created[0].idle == []  # finally close 已清空
+
+
+async def test_test_datasource_config_readonly_clamps_timeout_and_rejects_engine(monkeypatch):
+    monkeypatch.setattr(safe_db.DatasourcePool, "_connect", lambda self: FakeConn())
+    monkeypatch.setattr(safe_db, "_configure_session", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        safe_db, "_probe",
+        lambda conn, engine: {"ok": True, "readonly_verified": True, "table_count": 1, "warnings": []},
+    )
+    captured = {}
+
+    real_pool = safe_db.DatasourcePool
+
+    def capture_pool(engine, dsn, max_connections, timeout_ms):
+        captured["timeout_ms"] = timeout_ms
+        return real_pool(engine, dsn, max_connections, timeout_ms)
+
+    monkeypatch.setattr(safe_db, "DatasourcePool", capture_pool)
+    ok = await safe_db.test_datasource_config_readonly("mysql", "mysql://u:p@127.0.0.1:3306/demo", timeout_ms=99999)
+    assert ok["ok"] is True and captured["timeout_ms"] == 10_000
+    bad = await safe_db.test_datasource_config_readonly("sqlite", "sqlite:///tmp.db")
+    assert bad["ok"] is False and bad["guardrail_code"] == "G1_INVALID_DSN"
+
+
+async def test_test_datasource_config_readonly_failure_and_redaction(monkeypatch):
+    secret_dsn = "postgresql://readonly:pw-secret@127.0.0.1:5432/wms_demo"
+
+    def boom(self):
+        raise RuntimeError(f"connect failed using {secret_dsn}")
+
+    monkeypatch.setattr(safe_db.DatasourcePool, "_connect", boom)
+    failed = await safe_db.test_datasource_config_readonly("postgresql", secret_dsn)
+    assert failed["ok"] is False
+    assert failed["guardrail_code"] == "G7_PROBE_FAILED"
+    assert "pw-secret" not in str(failed)
+    assert failed["readonly_verified"] is False and failed["table_count"] == 0
+
+    invalid = await safe_db.test_datasource_config_readonly("postgresql", "not-a-dsn")
+    assert invalid["ok"] is False and invalid["guardrail_code"] == "G1_INVALID_DSN"
+
+
+SCOPE_RULES = {
+    "tenant_cols": ["accountKey"],
+    "warehouse_cols": ["warehouseId", "stockWarehouseId"],
+    "seller_cols": ["merchantKey"],
+}
+SCOPE_COLUMNS = {"scope_demo": ["account_key", "warehouse_id", "stockwarehouseid", "merchant_key"]}
+SCOPE_CONTEXT = {"tenant" + "_id": 7, "warehouse_ids": [11, 12], "seller_ids": ["demo"]}
+
+
+@pytest.mark.parametrize("name", ["warehouseId", "warehouse_id", "warehouseid", " Warehouse ID "])
+def test_normalize_col_name(name):
+    assert normalize_col_name(name) == "warehouseid"
+    assert normalize_col_name("stockWarehouseId") == normalize_col_name("stock_warehouse_id")
+
+
+@pytest.mark.parametrize(("perspective", "predicate", "allowed"), [
+    ("all", "d.account_key = 7", True),
+    ("all", "d.account_key IN (7)", False),
+    ("all", "d.account_key = 8", False),
+    ("warehouse", "d.account_key = 7 AND d.warehouse_id IN (11, 12)", True),
+    ("warehouse", "d.account_key = 7 AND 11 = d.stockwarehouseid", True),
+    ("warehouse", "d.account_key = 7 AND d.warehouse_id IN (11, 13)", False),
+    ("warehouse", "d.account_key = 7 AND (d.warehouse_id = 11 OR d.warehouse_id = 12)", True),
+    ("warehouse", "d.account_key = 7 AND (d.warehouse_id = 11 OR d.merchant_key = 'demo')", False),
+    ("warehouse", "d.account_key = 7 AND d.warehouse_id NOT IN (11)", False),
+    ("warehouse", "d.account_key = 7 AND d.warehouse_id IN (SELECT 11)", False),
+    ("seller", "d.account_key = 7 AND d.merchant_key = 'demo'", True),
+    ("seller", "d.account_key = 7 AND d.warehouse_id = 11", False),
+])
+def test_scope_predicates(perspective, predicate, allowed):
+    sql = f"SELECT d.account_key FROM scope_demo d WHERE {predicate} LIMIT 1"
+    context = {**SCOPE_CONTEXT, "scope_type": perspective}
+    if allowed:
+        validate_scope_guardrail(sql, SCOPE_COLUMNS, SCOPE_RULES, context)
+    else:
+        with pytest.raises(GuardrailError, match="WHERE"):
+            validate_scope_guardrail(sql, SCOPE_COLUMNS, SCOPE_RULES, context)
+
+
+def test_seller_cannot_query_table_without_seller_column():
+    with pytest.raises(GuardrailError, match="卖家视角禁止查询无卖家隔离列的纯仓管表"):
+        validate_scope_guardrail(
+            "SELECT account_key FROM scope_demo WHERE account_key = 7",
+            {"scope_demo": ["account_key", "warehouse_id"]}, SCOPE_RULES,
+            {**SCOPE_CONTEXT, "scope_type": "seller"},
+        )
+
+
+def test_scope_checks_each_join_source():
+    sql = (
+        "SELECT a.account_key FROM scope_demo a JOIN scope_demo b ON a.warehouse_id = b.warehouse_id "
+        "WHERE a.account_key = 7"
+    )
+    context = {**SCOPE_CONTEXT, "scope_type": "all"}
+    with pytest.raises(GuardrailError, match="WHERE"):
+        validate_scope_guardrail(sql, SCOPE_COLUMNS, SCOPE_RULES, context)
+    validate_scope_guardrail(sql + " AND b.account_key = 7", SCOPE_COLUMNS, SCOPE_RULES, context)
+
+
+@pytest.mark.parametrize("engine", ["mysql", "postgresql"])
+async def test_scope_columns_cache_for_query_and_dry_run(monkeypatch, engine):
+    dsn = PG_DSN if engine == "postgresql" else "mysql://reader@db.example.test/demo"
+    source = make_datasource(engine=engine, dsn_ref=dsn, sharding_rules={"scope_rules": SCOPE_RULES})
+    harness = Harness(monkeypatch, source)
+    metadata_reads = []
+    executions = []
+    now = [100.0]
+    monkeypatch.setattr(safe_db, "monotonic", lambda: now[0])
+
+    class ColumnCursor(FakeCursor):
+        def execute(self, sql, params=None):
+            assert "information_schema.columns" in sql
+            metadata_reads.append(params)
+
+    conn = FakeConn()
+    conn.cursor = lambda: ColumnCursor([], [{"column_name": name} for name in SCOPE_COLUMNS["scope_demo"]])
+
+    async def run(source, operation):
+        return operation(conn)
+
+    def query(conn, engine, checked, dry_run, max_rows):
+        executions.append(dry_run)
+        return dict(OK_RESULT)
+
+    monkeypatch.setattr(safe_db, "_run", run)
+    monkeypatch.setattr(safe_db, "_query", query)
+    sql = "SELECT account_key FROM scope_demo WHERE account_key = 7 LIMIT 1"
+    context = {**SCOPE_CONTEXT, "scope_type": "all"}
+    assert (await safe_db.safe_readonly_query(1, 7, sql))["ok"]
+    assert not metadata_reads
+    assert (await safe_db.safe_readonly_query(1, 7, sql, scope_context=context))["ok"]
+    now[0] += 599
+    assert (await safe_db.safe_readonly_query(1, 7, sql, dry_run=True, scope_context=context))["ok"]
+    blocked = await safe_db.safe_readonly_query(1, 7, sql, scope_context={**context, "scope_type": "seller"})
+    assert blocked["guardrail_code"] == "G2_SCOPE_REQUIRED"
+    assert audit_field(harness, "decision") == "blocked"
+    assert len(metadata_reads) == 1
+    assert executions == [False, False, True]
+    now[0] += 1
+    assert (await safe_db.safe_readonly_query(1, 7, sql, scope_context=context))["ok"]
+    assert len(metadata_reads) == 2

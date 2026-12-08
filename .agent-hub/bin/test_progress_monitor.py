@@ -762,6 +762,53 @@ class AntigravityLiveScanTests(ProgressMonitorTestBase):
         self.assertEqual({run["run_id"] for run in saved["runs"] if run.get("finished_at")}, expected_done)
 
 
+class DispatchProgressTests(ProgressMonitorTestBase):
+    def test_dispatch_title_and_eta_reach_live_progress(self) -> None:
+        title = "校验跨境仓库库存同步及异常订单处理结果"
+        parser = hub.build_parser()
+        base_args = ["dispatch", "--role", "tooling", "--prompt", "检查派单链路"]
+        self.assertIsNone(parser.parse_args(base_args).eta_seconds)
+        registry = {"agents": {"cursor": {"dispatch_cmd": ["{bin}"]}}}
+        plan = {"assignments": {"tooling": {"assigned_to": "cursor", "scope": []}}}
+        agents = {"agents": {"cursor": {"can_dispatch": True, "binary": sys.executable}}}
+
+        for eta in (120, 0, -1, None):
+            with self.subTest(eta=eta):
+                flags = ["--title", title, "--eta-seconds", str(eta)] if eta is not None else []
+                args = parser.parse_args(base_args + flags)
+                self.assertEqual(args.title, title if flags else None)
+                self.assertEqual(args.eta_seconds, eta)
+                expected_title = title if flags else "检查派单链路"
+                expected_eta = eta if eta is not None and eta > 0 else None
+
+                def inspect_run(*_args, **_kwargs):
+                    state = json.loads(self.active_runs_path.read_text(encoding="utf-8"))
+                    run = next(run for run in state["runs"] if run["status"] == "running")
+                    self.assertEqual(run["title"], expected_title)
+                    if expected_eta is None:
+                        self.assertNotIn("eta_seconds", run)
+                    else:
+                        self.assertEqual(run["eta_seconds"], expected_eta)
+                    card, = hub.list_progress_items()["items"]
+                    self.assertEqual(card["title"], expected_title)
+                    self.assertEqual(card["eta_seconds"], expected_eta)
+                    raise OSError("模拟进程启动失败")
+
+                with (
+                    mock.patch.object(hub, "load_registry", return_value=registry),
+                    mock.patch.object(hub, "load_routing", return_value={}),
+                    mock.patch.object(hub, "resolve_host", return_value="codex"),
+                    mock.patch.object(hub, "compute_plan", return_value=plan),
+                    mock.patch.object(hub, "probe_agents", return_value=agents),
+                    mock.patch.object(hub, "_dispatch_diff_files", return_value=set()),
+                    mock.patch.object(hub.subprocess, "Popen", side_effect=inspect_run) as spawn,
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as stdout,
+                ):
+                    self.assertEqual(args.func(args), 1)
+                    spawn.assert_called_once()
+                    self.assertIn("模拟进程启动失败", stdout.getvalue())
+
+
 class CleanHumanTitleTests(ProgressMonitorTestBase):
     def test_live_title_fallback_is_human_readable(self) -> None:
         self.assertEqual(hub._resolve_agy_live_title(

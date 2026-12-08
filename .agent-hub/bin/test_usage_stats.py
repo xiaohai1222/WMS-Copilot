@@ -572,6 +572,77 @@ class UsageStatsTests(unittest.TestCase):
                     self.assertEqual(hub_mod.get_quota_level("antigravity"), "red")
                     self.assertTrue(hub_mod.get_quota_level_state("antigravity")["auto_downgraded"])
 
+    def test_summarize_runs_wall_duration_merges_overlapping_intervals(self) -> None:
+        """并发重叠区间应合并为真实墙钟耗时，而非累加各任务 duration。"""
+        import hub as hub_mod
+        import io
+
+        base = 1_700_000_000.0
+        # 3 条完全重叠各 100s → wall≈100，累加 total=300
+        concurrent_runs = {
+            "runs": [
+                {
+                    "run_id": "r1", "agent": "cursor", "model": "m1", "status": "done",
+                    "started_ts": base, "duration_seconds": 100.0, "finished_ts": base + 100.0,
+                    "tokens_used": 10,
+                },
+                {
+                    "run_id": "r2", "agent": "codex", "model": "m2", "status": "done",
+                    "started_ts": base, "duration_seconds": 100.0, "finished_ts": base + 100.0,
+                    "tokens_used": 20,
+                },
+                {
+                    "run_id": "r3", "agent": "claude", "model": "m3", "status": "done",
+                    "started_at": dt.datetime.fromtimestamp(base).strftime("%Y-%m-%d %H:%M:%S"),
+                    "duration_seconds": 100.0, "finished_at": dt.datetime.fromtimestamp(base + 100.0).strftime("%Y-%m-%d %H:%M:%S"),
+                    "tokens_used": 30, "token_breakdown": {"estimated": True},
+                },
+            ]
+        }
+        with mock.patch.object(hub_mod, "load_active_runs", return_value=concurrent_runs):
+            res = hub_mod.summarize_runs(last=10)
+
+        self.assertEqual(res["count"], 3)
+        self.assertAlmostEqual(res["total_duration_seconds"], 300.0, places=2)
+        self.assertAlmostEqual(res["wall_duration_seconds"], 100.0, places=2)
+
+        # 部分重叠： [0,100] U [50,150] U [200,250] → 并集 150+50=200
+        staggered = {
+            "runs": [
+                {"run_id": "a", "started_ts": base, "duration_seconds": 100.0, "finished_ts": base + 100.0},
+                {"run_id": "b", "started_ts": base + 50.0, "duration_seconds": 100.0, "finished_ts": base + 150.0},
+                {"run_id": "c", "started_ts": base + 200.0, "duration_seconds": 50.0, "finished_ts": base + 250.0},
+            ]
+        }
+        with mock.patch.object(hub_mod, "load_active_runs", return_value=staggered):
+            res2 = hub_mod.summarize_runs(last=10)
+        self.assertAlmostEqual(res2["total_duration_seconds"], 250.0, places=2)
+        self.assertAlmostEqual(res2["wall_duration_seconds"], 200.0, places=2)
+
+        # 缺时间戳无法落点：退化取 max(duration) 与已合并区间长度的较大值
+        mixed = {
+            "runs": [
+                {"run_id": "ok", "started_ts": base, "duration_seconds": 40.0, "finished_ts": base + 40.0},
+                {"run_id": "orphan", "duration_seconds": 90.0},
+            ]
+        }
+        with mock.patch.object(hub_mod, "load_active_runs", return_value=mixed):
+            res3 = hub_mod.summarize_runs(last=10)
+        self.assertAlmostEqual(res3["wall_duration_seconds"], 90.0, places=2)
+        self.assertAlmostEqual(res3["total_duration_seconds"], 130.0, places=2)
+
+        # cmd_summary 底部展示真实耗时（非累加总耗时）
+        args = mock.Mock(last=10, json=False)
+        buf = io.StringIO()
+        with mock.patch.object(hub_mod, "load_active_runs", return_value=concurrent_runs), mock.patch(
+            "sys.stdout", buf
+        ):
+            code = hub_mod.cmd_summary(args)
+        self.assertEqual(code, 0)
+        out = buf.getvalue()
+        self.assertIn("真实耗时 100.00s", out)
+        self.assertNotIn("总耗时 300.00s", out)
+
 
 if __name__ == "__main__":
     unittest.main()

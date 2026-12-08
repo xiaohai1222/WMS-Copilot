@@ -1493,9 +1493,11 @@ def _active_run_to_progress_item(run: dict[str, Any], now: float) -> dict[str, A
         updated_at = max(updated_at, _file_mtime(log_path) or started_at)
         log_tail = _read_text_tail_lines(log_path, max_lines=5)
 
-    title = _select_progress_task_title(
-        [str(run.get(key) or "") for key in ("title", "task_id", "stage", "role")] + [run_id]
-    )
+    title = str(run.get("title") or "").strip() if run.get("title_is_explicit") else ""
+    if not title:
+        title = _select_progress_task_title(
+            [str(run.get(key) or "") for key in ("title", "task_id", "stage", "role")] + [run_id]
+        )
     executor = str(run.get("agent") or run.get("executor") or "").strip()
     raw_stage = str(run.get("stage") or run.get("role") or run.get("capability") or "").strip()
     stage = _humanize_progress_stage(raw_stage) if raw_stage else ""
@@ -1508,7 +1510,7 @@ def _active_run_to_progress_item(run: dict[str, Any], now: float) -> dict[str, A
         "percent": None,
         "stage": stage,
         "detail": str(run.get("task_id") or "").strip(),
-        "eta_seconds": None,
+        "eta_seconds": run.get("eta_seconds"),
         "sub_items": [],
         "log_tail": log_tail,
         "started_at": started_at,
@@ -3483,6 +3485,7 @@ def execute_dispatch(
     worktree: bool = False,
     worktree_on_conflict: bool = False,
     allow_dirty_base: bool = False,
+    eta_seconds: int | None = None,
 ) -> tuple[int, dict[str, Any]]:
     registry = load_registry()
     routing = load_routing()
@@ -3582,6 +3585,8 @@ def execute_dispatch(
         }
 
     task_id = task_id or uniq
+    title = (title or "").strip()
+    title_is_explicit = bool(title)
     if not title:
         for line in prompt.splitlines():
             summary = line.strip().lstrip("#- ").strip()
@@ -3613,6 +3618,10 @@ def execute_dispatch(
         "started_ts": started,
         "pid": None,
     }
+    if title_is_explicit:
+        active_entry["title_is_explicit"] = True
+    if type(eta_seconds) is int and eta_seconds > 0:
+        active_entry["eta_seconds"] = eta_seconds
     use_worktree = worktree
     if worktree:
         active_entry["workspace_mode"] = "worktree"
@@ -5055,6 +5064,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         timeout=args.timeout,
         dry_run=args.dry_run,
         title=args.title,
+        eta_seconds=args.eta_seconds,
         task_id=args.task_id,
         owned_files=[path for group in args.owned_files for raw in group.split(",")
                      if (path := raw.strip())],
@@ -5164,12 +5174,91 @@ def cmd_run_plan(args: argparse.Namespace) -> int:
     return code
 
 
+def _parse_run_event_ts(value: Any) -> float | None:
+    """解析 run 起止时间：数值 epoch 或 ISO/本地时间字符串，非法返回 None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num if (math.isfinite(num) and num > 0.0) else None
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    try:
+        num = float(raw)
+    except ValueError:
+        iso = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+        try:
+            parsed = dt.datetime.fromisoformat(iso)
+        except (ValueError, TypeError):
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+                try:
+                    parsed = dt.datetime.strptime(raw, fmt)
+                    break
+                except ValueError:
+                    continue
+            else:
+                return None
+        try:
+            ts = parsed.timestamp()
+        except (OverflowError, OSError, ValueError):
+            return None
+        return ts if (math.isfinite(ts) and ts > 0.0) else None
+    return num if (math.isfinite(num) and num > 0.0) else None
+
+
+def _run_wall_interval(run: dict[str, Any]) -> tuple[float, float] | None:
+    """根据 started_ts/started_at 与 finished_ts/finished_at（或 start+duration）构建 [start, end]。"""
+    start = _parse_run_event_ts(run.get("started_ts"))
+    if start is None:
+        start = _parse_run_event_ts(run.get("started_at"))
+    if start is None:
+        return None
+
+    end = _parse_run_event_ts(run.get("finished_ts"))
+    if end is None:
+        end = _parse_run_event_ts(run.get("finished_at"))
+    if end is None:
+        dur_raw = run.get("duration_seconds")
+        if isinstance(dur_raw, (int, float)) and not isinstance(dur_raw, bool):
+            end = start + max(0.0, float(dur_raw))
+        else:
+            return None
+
+    if end < start:
+        end = start
+    return (start, end)
+
+
+def _merged_intervals_duration(intervals: list[tuple[float, float]]) -> float:
+    """合并重叠区间后返回并集总时长（秒）。"""
+    if not intervals:
+        return 0.0
+    ordered = sorted(intervals, key=lambda item: (item[0], item[1]))
+    cur_start, cur_end = ordered[0]
+    total = 0.0
+    for start, end in ordered[1:]:
+        if start <= cur_end:
+            if end > cur_end:
+                cur_end = end
+            continue
+        total += cur_end - cur_start
+        cur_start, cur_end = start, end
+    total += cur_end - cur_start
+    return total
+
+
 def summarize_runs(last: int = 10) -> dict[str, Any]:
     """汇总最近 N 条运行记录的耗时与 Token 消耗。"""
     eff_last = max(0, int(last))
     data = load_active_runs(limit=eff_last)
     items: list[dict[str, Any]] = []
     total_duration = 0.0
+    max_duration = 0.0
+    intervals: list[tuple[float, float]] = []
+    has_unlocated = False
     total_tokens = 0
     exact_tokens = 0
     estimated_tokens = 0
@@ -5177,11 +5266,21 @@ def summarize_runs(last: int = 10) -> dict[str, Any]:
     has_tokens = False
 
     for run in data.get("runs") or []:
+        if not isinstance(run, dict):
+            continue
         dur_raw = run.get("duration_seconds")
         dur: float | None = None
         if isinstance(dur_raw, (int, float)) and not isinstance(dur_raw, bool):
             dur = round(float(dur_raw), 2)
             total_duration += dur
+            if dur > max_duration:
+                max_duration = dur
+
+        interval = _run_wall_interval(run)
+        if interval is not None:
+            intervals.append(interval)
+        else:
+            has_unlocated = True
 
         tok_raw = run.get("tokens_used")
         breakdown = run.get("token_breakdown") if isinstance(run.get("token_breakdown"), dict) else None
@@ -5225,6 +5324,15 @@ def summarize_runs(last: int = 10) -> dict[str, Any]:
             }
         )
 
+    merged_wall = _merged_intervals_duration(intervals)
+    if not intervals:
+        wall_duration = max_duration
+    elif has_unlocated:
+        # 缺时间戳无法落点时，取已合并并集与批次最大单条耗时的合理上界
+        wall_duration = max(merged_wall, max_duration)
+    else:
+        wall_duration = merged_wall
+
     total_tok_display = (
         f"{'~' if has_estimated else ''}{total_tokens:,}"
         if has_tokens
@@ -5235,6 +5343,7 @@ def summarize_runs(last: int = 10) -> dict[str, Any]:
         "limit": eff_last,
         "count": len(items),
         "total_duration_seconds": round(total_duration, 2),
+        "wall_duration_seconds": round(wall_duration, 2),
         "total_tokens": total_tokens if has_tokens else None,
         "exact_tokens": exact_tokens,
         "estimated_tokens": estimated_tokens,
@@ -5264,7 +5373,7 @@ def cmd_summary(args: argparse.Namespace) -> int:
             f"{label} | status={item.get('status') or '-'} | 耗时 {dur_str} | tokens={item['tokens_display']}"
         )
     print(
-        f"合计: {res['count']} 条 | 总耗时 {res['total_duration_seconds']:.2f}s | "
+        f"合计: {res['count']} 条 | 真实耗时 {res['wall_duration_seconds']:.2f}s | "
         f"总 Token {res['total_tokens_display']}"
         + (f"（精确 {res['exact_tokens']:,} + 估算 ~{res['estimated_tokens']:,}）" if res["has_estimated"] else "")
     )
@@ -5330,6 +5439,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_disp.add_argument("--host", default=None, help="指定总控主体 ID")
     p_disp.add_argument("--agent", default=None, help="可选：强制指定某个外部 Agent")
     p_disp.add_argument("--title", help="任务卡片标题")
+    p_disp.add_argument("--eta-seconds", type=int, default=None, help="预计耗时（秒）")
     p_disp.add_argument("--task-id", help="任务 ID")
     p_disp.add_argument("--prompt", default=None, help="任务描述文本")
     p_disp.add_argument("--prompt-file", default=None, help="从文件读取任务描述")

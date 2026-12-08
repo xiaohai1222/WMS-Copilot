@@ -26,6 +26,7 @@ from wms_mcp.tools.safe_db import (
     close_datasource_pools,
     inspect_datasource_schema as _inspect_datasource_schema,
     safe_readonly_query as _safe_readonly_query,
+    test_datasource_config_readonly as _test_datasource_config_readonly,
     test_datasource_readonly as _test_datasource_readonly,
 )
 from wms_mcp.tools.tickets import (
@@ -348,16 +349,25 @@ def create_mcp_server(
         thread_id: str | None = None, dry_run: bool = False,
         actor_user_id: int | None = None, actor_username: str = "system",
         source: str = "mcp",
+        scope_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         authorize_datasource_call(ctx)
         return await _safe_readonly_query(
             workspace_id, datasource_id, sql, thread_id, dry_run, actor_user_id, actor_username, source,
+            scope_context=scope_context,
         )
 
     @mcp.tool(description="检查数据源的连通性、可见表数量和账号只读权限")
     async def test_datasource_readonly(workspace_id: int, datasource_id: int, ctx: Context) -> dict[str, Any]:
         authorize_datasource_call(ctx)
         return await _test_datasource_readonly(workspace_id, datasource_id)
+
+    @mcp.tool(description="按草稿连接配置临时探测连通性与只读权限，不读写已保存数据源")
+    async def test_datasource_config_readonly(
+        engine: str, dsn_ref: str, ctx: Context, timeout_ms: int = 3000,
+    ) -> dict[str, Any]:
+        authorize_datasource_call(ctx)
+        return await _test_datasource_config_readonly(engine, dsn_ref, timeout_ms)
 
     return mcp
 

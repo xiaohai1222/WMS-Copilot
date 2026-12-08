@@ -5,12 +5,13 @@ import { Activity, Pencil, Play, Plus, RefreshCw, ShieldCheck, Trash2, X } from 
 import {
   adminCreateDatasource,
   adminDeleteDatasource,
-  adminDryRunDatasourceSql,
   adminListDatasources,
   adminListWorkspaces,
   adminPatchDatasource,
   adminTestDatasource,
 } from "@/lib/api";
+import { authFetch } from "@/lib/auth";
+import { AGENT_API_URL } from "@/lib/constants";
 import type {
   DatasourceEngine,
   DatasourceHealthCheckOut,
@@ -39,6 +40,30 @@ const ENGINE_LABEL: Record<DatasourceEngine, string> = {
   mysql: "MySQL",
 };
 
+/** 模拟视角：不启用时不传 scope_context */
+type MockPerspective = "off" | "all" | "warehouse" | "seller";
+
+const MOCK_PERSPECTIVE_OPTIONS: { value: MockPerspective; label: string }[] = [
+  { value: "off", label: "不启用" },
+  { value: "all", label: "超管(按服务商)" },
+  { value: "warehouse", label: "仓库视角" },
+  { value: "seller", label: "卖家视角" },
+];
+
+const MOCK_PERSPECTIVE_LABEL: Record<MockPerspective, string> = {
+  off: "不启用",
+  all: "超管(按服务商)",
+  warehouse: "仓库视角",
+  seller: "卖家视角",
+};
+
+interface ScopeContextPayload {
+  scope_type: "all" | "warehouse" | "seller";
+  tenant_id: string;
+  warehouse_ids: string[];
+  seller_ids: string[];
+}
+
 const ENV_REF_PATTERN = /^env:[A-Za-z_][A-Za-z0-9_]*$/;
 
 function isEnvRef(value: string): boolean {
@@ -57,6 +82,121 @@ function formatTime(value?: string | null): string {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
   return date.toLocaleString("zh-CN", { hour12: false });
+}
+
+function parseCsvList(raw: string): string[] {
+  return raw
+    .split(/[,，\s]+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function colsToCsv(value: unknown): string {
+  if (!Array.isArray(value)) return "";
+  return value.filter((item): item is string => typeof item === "string" && item.trim() !== "").join(", ");
+}
+
+function readScopeRules(shardRule: Record<string, unknown> | null | undefined): {
+  tenant_cols: string;
+  warehouse_cols: string;
+  seller_cols: string;
+} {
+  const raw = shardRule?.scope_rules;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { tenant_cols: "", warehouse_cols: "", seller_cols: "" };
+  }
+  const rules = raw as Record<string, unknown>;
+  return {
+    tenant_cols: colsToCsv(rules.tenant_cols),
+    warehouse_cols: colsToCsv(rules.warehouse_cols),
+    seller_cols: colsToCsv(rules.seller_cols),
+  };
+}
+
+/** 分片规则 JSON 编辑区不重复展示 scope_rules，改由独立三行输入维护 */
+function shardRuleJsonWithoutScope(shardRule: Record<string, unknown> | null | undefined): string {
+  if (!shardRule || Object.keys(shardRule).length === 0) return "";
+  const { scope_rules: _ignored, ...rest } = shardRule;
+  if (Object.keys(rest).length === 0) return "";
+  return JSON.stringify(rest, null, 2);
+}
+
+function mergeShardRuleWithScope(
+  base: Record<string, unknown> | null,
+  tenantColsRaw: string,
+  warehouseColsRaw: string,
+  sellerColsRaw: string,
+): Record<string, unknown> | null {
+  const tenant_cols = parseCsvList(tenantColsRaw);
+  const warehouse_cols = parseCsvList(warehouseColsRaw);
+  const seller_cols = parseCsvList(sellerColsRaw);
+  const next: Record<string, unknown> = { ...(base ?? {}) };
+  delete next.scope_rules;
+  if (tenant_cols.length || warehouse_cols.length || seller_cols.length) {
+    next.scope_rules = { tenant_cols, warehouse_cols, seller_cols };
+  }
+  return Object.keys(next).length > 0 ? next : null;
+}
+
+async function readApiError(response: Response, fallback: string): Promise<string> {
+  try {
+    const body = (await response.json()) as { message?: unknown; detail?: unknown };
+    if (typeof body.message === "string" && body.message) return body.message;
+    if (typeof body.detail === "string" && body.detail) return body.detail;
+    if (body.detail && typeof body.detail === "object" && !Array.isArray(body.detail)) {
+      const detail = body.detail as { message?: unknown; code?: unknown };
+      if (typeof detail.message === "string" && detail.message) return detail.message;
+    }
+    if (Array.isArray(body.detail)) {
+      const parts = body.detail.map((item) => {
+        if (typeof item === "string") return item;
+        if (!item || typeof item !== "object") return String(item);
+        const row = item as { loc?: unknown; msg?: unknown };
+        const loc = Array.isArray(row.loc)
+          ? row.loc.filter((part) => part !== "body").join(".")
+          : "";
+        const msg = typeof row.msg === "string" ? row.msg : JSON.stringify(item);
+        return loc ? `${loc}: ${msg}` : msg;
+      });
+      if (parts.length > 0) return parts.join("；");
+    }
+  } catch {
+    /* ignore */
+  }
+  return fallback;
+}
+
+async function readDryRunError(response: Response): Promise<string> {
+  return readApiError(response, `护栏试跑失败 HTTP ${response.status}`);
+}
+
+/** 弹窗内「测试连接」响应（含 table_count，列表体检类型未声明该字段） */
+interface TestConnectionResult {
+  ok: boolean;
+  read_only?: boolean | null;
+  latency_ms?: number | null;
+  table_count?: number | null;
+  message?: string | null;
+}
+
+async function adminDryRunWithScope(
+  workspaceId: number,
+  datasourceId: number,
+  sql: string,
+  scope_context?: ScopeContextPayload,
+): Promise<SqlDryRunOut> {
+  const payload: Record<string, unknown> = { sql };
+  if (scope_context) payload.scope_context = scope_context;
+  const response = await authFetch(
+    `${AGENT_API_URL}/api/admin/workspaces/${workspaceId}/datasources/${datasourceId}/dry-run`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+  );
+  if (!response.ok) throw new Error(await readDryRunError(response));
+  return (await response.json()) as SqlDryRunOut;
 }
 
 export function GuardCodeTag({ code }: { code: string }) {
@@ -125,6 +265,12 @@ interface FormState {
   timeout_ms: string;
   max_rows: string;
   shard_rule: string;
+  /** 数据维度别名：服务商/租户列 */
+  scope_tenant_cols: string;
+  /** 数据维度别名：仓库列 */
+  scope_warehouse_cols: string;
+  /** 数据维度别名：卖家列 */
+  scope_seller_cols: string;
   sensitive_columns: string;
   is_enabled: boolean;
 }
@@ -138,12 +284,17 @@ function emptyForm(): FormState {
     timeout_ms: "3000",
     max_rows: "20",
     shard_rule: "",
+    scope_tenant_cols: "",
+    scope_warehouse_cols: "",
+    scope_seller_cols: "",
     sensitive_columns: "",
     is_enabled: true,
   };
 }
 
 function formFromDatasource(ds: WorkspaceDatasourceOut): FormState {
+  const shard = ds.shard_rule && typeof ds.shard_rule === "object" ? ds.shard_rule : null;
+  const scope = readScopeRules(shard);
   return {
     name: ds.name,
     engine: ds.engine,
@@ -151,8 +302,10 @@ function formFromDatasource(ds: WorkspaceDatasourceOut): FormState {
     pool_max: String(ds.pool_max),
     timeout_ms: String(ds.timeout_ms),
     max_rows: String(ds.max_rows),
-    shard_rule:
-      ds.shard_rule && Object.keys(ds.shard_rule).length > 0 ? JSON.stringify(ds.shard_rule, null, 2) : "",
+    shard_rule: shardRuleJsonWithoutScope(shard),
+    scope_tenant_cols: scope.tenant_cols,
+    scope_warehouse_cols: scope.warehouse_cols,
+    scope_seller_cols: scope.seller_cols,
     sensitive_columns: (ds.sensitive_columns ?? []).join(", "),
     is_enabled: ds.is_enabled,
   };
@@ -182,6 +335,63 @@ function DatasourceFormDialog({
   );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<TestConnectionResult | null>(null);
+  const [testError, setTestError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setTestResult(null);
+    setTestError(null);
+  }, [form.engine, form.dsn, form.timeout_ms]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (saving) return;
+      onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose, saving]);
+
+  async function onTestConnection() {
+    if (!editing && !form.dsn.trim()) {
+      setTestResult(null);
+      setTestError("请先填写连接串");
+      return;
+    }
+    setTesting(true);
+    setTestError(null);
+    setTestResult(null);
+    try {
+      const response = await authFetch(
+        `${AGENT_API_URL}/api/admin/workspaces/${workspaceId}/datasources/test-connection`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            engine: form.engine,
+            ...(form.dsn.trim() ? { dsn: form.dsn.trim() } : {}),
+            timeout_ms: Number(form.timeout_ms) || 3000,
+            ...(editing ? { datasource_id: editing.id } : {}),
+          }),
+        },
+      );
+      if (!response.ok) {
+        throw new Error(await readApiError(response, `测试连接失败 HTTP ${response.status}`));
+      }
+      const result = (await response.json()) as TestConnectionResult;
+      if (!result.ok) {
+        setTestError(result.message?.trim() || "连接测试失败");
+        return;
+      }
+      setTestResult(result);
+    } catch (err) {
+      setTestError(err instanceof Error ? err.message : "连接测试失败");
+    } finally {
+      setTesting(false);
+    }
+  }
 
   async function onSubmit(event: FormEvent) {
     event.preventDefault();
@@ -191,7 +401,7 @@ function DatasourceFormDialog({
       const pool_max = clampInt(form.pool_max, 1, 5, "连接池上限");
       const timeout_ms = clampInt(form.timeout_ms, 500, 10000, "超时毫秒");
       const max_rows = clampInt(form.max_rows, 1, 50, "最大行数");
-      let shard_rule: Record<string, unknown> | null = null;
+      let baseShard: Record<string, unknown> | null = null;
       if (form.shard_rule.trim()) {
         let parsed: unknown;
         try {
@@ -202,12 +412,15 @@ function DatasourceFormDialog({
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
           throw new Error("分片规则需为 JSON 对象");
         }
-        shard_rule = parsed as Record<string, unknown>;
+        baseShard = parsed as Record<string, unknown>;
       }
-      const sensitive_columns = form.sensitive_columns
-        .split(/[,，\s]+/)
-        .map((item) => item.trim())
-        .filter(Boolean);
+      const shard_rule = mergeShardRuleWithScope(
+        baseShard,
+        form.scope_tenant_cols,
+        form.scope_warehouse_cols,
+        form.scope_seller_cols,
+      );
+      const sensitive_columns = parseCsvList(form.sensitive_columns);
       const name = form.name.trim();
       if (!name) throw new Error("请填写数据源名称");
 
@@ -366,6 +579,42 @@ function DatasourceFormDialog({
             />
           </label>
 
+          <div className="space-y-2 rounded-md border border-line p-3">
+            <div>
+              <p className="text-xs text-muted">数据维度别名（可选）</p>
+              <p className="mt-0.5 text-[11px] text-faint">
+                逗号分隔列名别名，保存后写入分片规则的 scope_rules，供护栏按表列自感知匹配。
+              </p>
+            </div>
+            <label className="block">
+              <span className="mb-1 block text-xs text-muted">服务商/租户列</span>
+              <Input
+                value={form.scope_tenant_cols}
+                onChange={(e) => setForm({ ...form, scope_tenant_cols: e.target.value })}
+                placeholder="supplierId, supplier_id"
+                className="font-mono text-xs"
+              />
+            </label>
+            <label className="block">
+              <span className="mb-1 block text-xs text-muted">仓库列</span>
+              <Input
+                value={form.scope_warehouse_cols}
+                onChange={(e) => setForm({ ...form, scope_warehouse_cols: e.target.value })}
+                placeholder="warehouseId, stockWarehouseId, warehouse_id, warehouseid"
+                className="font-mono text-xs"
+              />
+            </label>
+            <label className="block">
+              <span className="mb-1 block text-xs text-muted">卖家列</span>
+              <Input
+                value={form.scope_seller_cols}
+                onChange={(e) => setForm({ ...form, scope_seller_cols: e.target.value })}
+                placeholder="companyId, company_id"
+                className="font-mono text-xs"
+              />
+            </label>
+          </div>
+
           <label className="block">
             <span className="mb-1 block text-xs text-muted">敏感列（逗号分隔，结果中自动脱敏）</span>
             <Input
@@ -386,13 +635,33 @@ function DatasourceFormDialog({
           </label>
 
           {error ? <p className="text-xs text-over">{error}</p> : null}
+          {testError ? <p className="text-xs text-over">{testError}</p> : null}
+          {testResult ? (
+            <div className="rounded-md border border-line px-3 py-2 text-xs text-ink-2">
+              连通正常 ·{" "}
+              {testResult.read_only === false ? "账号具备写权限" : "只读已确认"}
+              {" · "}共 {testResult.table_count ?? 0} 张表
+              {" · "}
+              {testResult.latency_ms != null ? `${testResult.latency_ms}ms` : "—"}
+            </div>
+          ) : null}
         </div>
 
-        <footer className="flex justify-end gap-2 border-t border-line px-4 py-3">
+        <footer className="flex items-center justify-end gap-2 border-t border-line px-4 py-3">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={testing || saving}
+            onClick={() => void onTestConnection()}
+          >
+            <Activity className="size-3.5" />
+            {testing ? "测试中…" : "测试连接"}
+          </Button>
           <Button type="button" variant="outline" size="sm" onClick={onClose}>
             取消
           </Button>
-          <Button type="submit" size="sm" disabled={saving}>
+          <Button type="submit" size="sm" disabled={saving || testing}>
             {saving ? "保存中…" : "保存"}
           </Button>
         </footer>
@@ -417,20 +686,71 @@ function DryRunDrawer({
   onClose: () => void;
 }) {
   const [sql, setSql] = useState(DRY_RUN_PRESETS[0].sql);
+  const [perspective, setPerspective] = useState<MockPerspective>("off");
+  const [tenantId, setTenantId] = useState("");
+  const [warehouseIds, setWarehouseIds] = useState("");
+  const [sellerIds, setSellerIds] = useState("");
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<SqlDryRunOut | null>(null);
+  const [lastPerspective, setLastPerspective] = useState<MockPerspective>("off");
+  const [lastScopeSummary, setLastScopeSummary] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
 
   async function onRun() {
     if (!sql.trim()) {
       setError("请输入待试跑的 SQL");
       return;
     }
+
+    let scope_context: ScopeContextPayload | undefined;
+    if (perspective !== "off") {
+      const tid = tenantId.trim();
+      if (!tid) {
+        setError("请填写服务商 ID");
+        return;
+      }
+      const wh = parseCsvList(warehouseIds);
+      const sellers = parseCsvList(sellerIds);
+      if (perspective === "warehouse" && wh.length === 0) {
+        setError("仓库视角请至少填写一个仓库 ID");
+        return;
+      }
+      if (perspective === "seller" && sellers.length === 0) {
+        setError("卖家视角请至少填写一个卖家 ID");
+        return;
+      }
+      scope_context = {
+        scope_type: perspective,
+        tenant_id: tid,
+        warehouse_ids: perspective === "warehouse" ? wh : [],
+        seller_ids: perspective === "seller" ? sellers : [],
+      };
+    }
+
     setRunning(true);
     setError(null);
     setResult(null);
     try {
-      setResult(await adminDryRunDatasourceSql(workspaceId, datasource.id, sql.trim()));
+      const out = await adminDryRunWithScope(workspaceId, datasource.id, sql.trim(), scope_context);
+      setResult(out);
+      setLastPerspective(perspective);
+      if (scope_context) {
+        const bits = [`服务商 ${scope_context.tenant_id}`];
+        if (scope_context.warehouse_ids.length) bits.push(`仓库 ${scope_context.warehouse_ids.join(",")}`);
+        if (scope_context.seller_ids.length) bits.push(`卖家 ${scope_context.seller_ids.join(",")}`);
+        setLastScopeSummary(bits.join(" · "));
+      } else {
+        setLastScopeSummary(null);
+      }
     } catch (err) {
       setResult(null);
       setError(err instanceof Error ? err.message : "试跑失败");
@@ -489,6 +809,66 @@ function DryRunDrawer({
             </div>
           </div>
 
+          <div className="space-y-2 rounded-md border border-line p-3">
+            <label className="block">
+              <span className="mb-1 block text-xs text-muted">模拟视角</span>
+              <select
+                value={perspective}
+                onChange={(e) => {
+                  setPerspective(e.target.value as MockPerspective);
+                  setResult(null);
+                  setError(null);
+                }}
+                className="h-8 w-full rounded-md border border-black/20 bg-card px-2 text-xs text-ink outline-none hover:border-black/30 focus-visible:border-accent focus-visible:ring-2 focus-visible:ring-ring/25"
+                aria-label="模拟视角"
+              >
+                {MOCK_PERSPECTIVE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {perspective !== "off" ? (
+              <div className="grid gap-2 sm:grid-cols-2">
+                <label className="block sm:col-span-2">
+                  <span className="mb-1 block text-xs text-muted">服务商 ID</span>
+                  <Input
+                    value={tenantId}
+                    onChange={(e) => setTenantId(e.target.value)}
+                    placeholder="例如 SUP-001"
+                    className="font-mono text-xs"
+                  />
+                </label>
+                {perspective === "warehouse" ? (
+                  <label className="block sm:col-span-2">
+                    <span className="mb-1 block text-xs text-muted">仓库 ID（逗号分隔）</span>
+                    <Input
+                      value={warehouseIds}
+                      onChange={(e) => setWarehouseIds(e.target.value)}
+                      placeholder="WH-US-01, WH-US-02"
+                      className="font-mono text-xs"
+                    />
+                  </label>
+                ) : null}
+                {perspective === "seller" ? (
+                  <label className="block sm:col-span-2">
+                    <span className="mb-1 block text-xs text-muted">卖家 ID（逗号分隔）</span>
+                    <Input
+                      value={sellerIds}
+                      onChange={(e) => setSellerIds(e.target.value)}
+                      placeholder="SELLER-A, SELLER-B"
+                      className="font-mono text-xs"
+                    />
+                  </label>
+                ) : null}
+              </div>
+            ) : (
+              <p className="text-[11px] text-faint">不启用时按原护栏逻辑试跑，不附加数据范围上下文。</p>
+            )}
+          </div>
+
           <div>
             <Textarea
               value={sql}
@@ -497,7 +877,7 @@ function DryRunDrawer({
               spellCheck={false}
               aria-label="待试跑 SQL"
             />
-            <div className="mt-2 flex items-center justify-between">
+            <div className="mt-2 flex items-center justify-between gap-3">
               <p className="text-[11px] text-faint">试跑同样经过全部护栏，并写入 SQL 审计。</p>
               <Button type="button" size="sm" onClick={() => void onRun()} disabled={running}>
                 <Play className="size-3.5" />
@@ -512,13 +892,27 @@ function DryRunDrawer({
             <section className="space-y-3 rounded-md border border-line p-3">
               <div className="flex flex-wrap items-center gap-2">
                 <DecisionBadge allowed={result.allowed} />
+                <span
+                  className={cn(
+                    "inline-flex items-center rounded border px-1.5 py-0.5 text-[11px]",
+                    result.allowed ? "border-line-strong text-ink-2" : "border-over/40 text-over",
+                  )}
+                >
+                  {result.allowed ? "护栏放行" : "护栏拦截"}
+                </span>
                 {(result.guard_codes ?? []).map((code) => (
                   <GuardCodeTag key={code} code={code} />
                 ))}
               </div>
+              <p className="text-[11px] text-muted">
+                模拟视角：{MOCK_PERSPECTIVE_LABEL[lastPerspective]}
+                {lastScopeSummary ? ` · ${lastScopeSummary}` : ""}
+              </p>
               {result.reason ? (
                 <p className={cn("text-xs", result.allowed ? "text-ink-2" : "text-over")}>{result.reason}</p>
-              ) : null}
+              ) : (
+                <p className="text-xs text-faint">{result.allowed ? "未返回说明，已按护栏放行。" : "未返回拦截原因。"}</p>
+              )}
 
               <dl className="grid grid-cols-3 gap-3 text-xs">
                 {result.allowed ? (

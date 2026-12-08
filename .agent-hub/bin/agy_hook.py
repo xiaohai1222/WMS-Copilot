@@ -54,7 +54,9 @@ WRITE_TOOL_NAMES = {
 }
 RUN_COMMAND_TOOL_NAMES = {"run_command", "run_shell_command", "execute_command", "bash", "shell"}
 REPORTING_TABLES_RULE = (
-    "派单与收官铁律：发车必报 4 列「派单明细表」（执行体/模型/任务）；"
+    "派单与收官铁律：发车前必先输出简短「拆单思路（拆分逻辑、依赖/瓶颈与预计耗时）」，"
+    "再报 4 列「派单明细表」（编号/执行体/模型/任务）；"
+    "派单 `hub.py dispatch` 时必传中文 `--title` 与 `--eta-seconds`；"
     "收工必跑 `python .agent-hub/bin/hub.py summary --last <N>` 输出「收官结算表」（耗时/Token/结果）。"
 )
 ROLLING_BACKFILL_RULE = (

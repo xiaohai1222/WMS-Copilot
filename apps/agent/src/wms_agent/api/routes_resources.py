@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -27,6 +27,7 @@ from wms_agent.api.schemas import (
     WorkspaceDatasourceCreateIn,
     WorkspaceDatasourceListOut,
     WorkspaceDatasourceOut,
+    WorkspaceDatasourceTestConfigIn,
     WorkspaceDatasourceUpdateIn,
 )
 from wms_agent.db import db
@@ -266,7 +267,53 @@ def _tool_message(message: str | None, reference: str) -> str | None:
         return None
     if reference and not _ENV_DSN.fullmatch(reference):
         message = message.replace(reference, "[连接串已隐藏]")
+        message = _DSN_IN_TEXT.sub("[连接串已隐藏]", message)
+        try:
+            password = urlsplit(reference).password
+        except ValueError:
+            password = None
+        if password:
+            message = message.replace(password, "[密码已隐藏]")
+            decoded_password = unquote(password)
+            if decoded_password != password:
+                message = message.replace(decoded_password, "[密码已隐藏]")
+        return message
     return _DSN_IN_TEXT.sub("[连接串已隐藏]", message)
+
+
+@resources_router.post(_DATASOURCES_PATH + "/test-connection")
+async def test_datasource_connection(
+    workspace_id: int, request: WorkspaceDatasourceTestConfigIn,
+) -> DatasourceHealthCheckOut:
+    reference = ""
+    for dsn in (request.dsn, request.dsn_ref):
+        if dsn and (reference := dsn.get_secret_value().strip()):
+            break
+
+    if reference:
+        _validate_dsn(reference, request.engine)
+    elif request.datasource_id is not None:
+        datasource = await _get_datasource(workspace_id, request.datasource_id)
+        reference = datasource["dsn_ref"]
+    else:
+        raise HTTPException(422, detail={"code": "DSN_REQUIRED", "message": "请先填写连接串。"})
+
+    result, duration_ms = await _call_datasource_tool(
+        "test_datasource_config_readonly",
+        {"engine": request.engine, "dsn_ref": reference, "timeout_ms": request.timeout_ms},
+    )
+    ok = result.get("ok") is True
+    return DatasourceHealthCheckOut(
+        ok=ok,
+        datasource_id=request.datasource_id,
+        read_only=ok and result.get("readonly_verified", result.get("read_only")) is True,
+        latency_ms=result.get("latency_ms", result.get("duration_ms", duration_ms)),
+        server_version=_tool_message(result.get("server_version"), reference),
+        message=_tool_message(result.get("message") or result.get("reason"), reference) or "",
+        warnings=[_tool_message(warning, reference) or "" for warning in result.get("warnings", [])],
+        table_count=result.get("table_count"),
+        checked_at=None,
+    )
 
 
 @resources_router.post(_DATASOURCE_PATH + "/test")
@@ -325,14 +372,14 @@ async def dry_run_datasource(
     admin: AuthenticatedUser = Depends(require_admin_user),
 ) -> SqlDryRunOut:
     datasource = await _get_datasource(workspace_id, datasource_id)
-    result, duration_ms = await _call_datasource_tool(
-        "safe_readonly_query",
-        {
-            "workspace_id": workspace_id, "datasource_id": datasource_id, "sql": request.sql,
-            "source": "admin_dry_run", "dry_run": False,
-            "actor_user_id": admin.id, "actor_username": admin.username,
-        },
-    )
+    arguments: dict[str, Any] = {
+        "workspace_id": workspace_id, "datasource_id": datasource_id, "sql": request.sql,
+        "source": "admin_dry_run", "dry_run": False,
+        "actor_user_id": admin.id, "actor_username": admin.username,
+    }
+    if request.scope_context is not None:
+        arguments["scope_context"] = request.scope_context.model_dump()
+    result, duration_ms = await _call_datasource_tool("safe_readonly_query", arguments)
     guard_code = result.get("guardrail_code") or result.get("error_code")
     allowed = result.get("decision") == "allowed" and result.get("ok") is True
     return SqlDryRunOut(

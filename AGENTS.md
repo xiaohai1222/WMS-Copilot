@@ -35,7 +35,7 @@
   - `tooling`：`.agent-hub/**`、`dev-control/**`、`scripts/**`、`docs/05_*`
 - **进度大纲唯一回写权**：仅当前总控（Commander）在验收完成后统一回写 `docs/04_V2_AI执行大纲与阶段任务清单.md` 或 `docs/05_AgentHub_智能额度调度总纲.md`；被派单的子执行节点（Worker）严禁越界修改他人目录或大纲文档。
 - **系统级自动化钩子（`.agents/hooks.json` + `.agent-hub/bin/agy_hook.py`）**：本仓库已启用 Antigravity 生命周期硬钩子（`SessionStart` 自动加载本机路由、`PreToolUse` 硬拦截主会话越界直写在线外部 CLI 目录、`PreInvocation` 长对话防漂移心跳），多模块任务必须同回合并发派发外部 CLI 与内置子 Agent。
-- **派单透明化必报明细（禁止只写“已派发 X 路”）**：每轮派发子 Agent 或外部 CLI 时，总控必须在发车汇报中固定输出：① 一句话总数统计（如“本轮共派发 3 个执行节点：`antigravity` 内置子 Agent × 2 + `cursor` 外部 CLI × 1”）；② 一张 4 列表格（`编号 | 派给谁（执行体） | 模型 / 渠道 | 负责范围与具体任务`），让用户一眼看清谁在干什么、用了什么模型档位。
+- **派单透明化必报明细（禁止只写“已派发 X 路”）**：每轮派发子 Agent 或外部 CLI 时，总控必须在发车汇报中固定输出：① 先报简短「拆单思路」（拆分逻辑、依赖/瓶颈与预计耗时）；② 一句话总数统计（如“本轮共派发 3 个执行节点：`antigravity` 内置子 Agent × 2 + `cursor` 外部 CLI × 1”）；③ 一张 4 列表格（`编号 | 派给谁（执行体） | 模型 / 渠道 | 负责范围与具体任务`），让用户一眼看清谁在干什么、用了什么模型档位。调用 `hub.py dispatch` 时必传中文 `--title` 与 `--eta-seconds`。
 - **收官结算表必报**：每轮所有 Worker 收工后，总控通过 `python .agent-hub/bin/hub.py summary --last <N>` 获取真实耗时与 Token 数据，在完工汇报中附带结算表（`编号 | 执行体 | 模型 | 任务 | 耗时 | Token 消耗 | 结果`，估算值带 `~` 前缀，底部附合计）。
 - **改完代码后自动重启对应本地进程（执行铁律）**：凡修改了本地常驻服务或看板代码且测试通过后，必须由总控直接通过 `node dev-control/manager.cjs restart <target>`（或重启对应进程）自动重启并做健康探活，不再让用户手动去控制台点重启。服务映射如下：
   - `.agent-hub/bin/ui_server.py` -> `hub` (`:8200`)

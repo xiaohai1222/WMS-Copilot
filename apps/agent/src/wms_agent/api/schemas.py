@@ -328,20 +328,38 @@ class WorkspaceDatasourceListOut(BaseModel):
     datasources: list[WorkspaceDatasourceOut]
 
 
+class WorkspaceDatasourceTestConfigIn(BaseModel):
+    engine: DatasourceEngine
+    dsn: SecretStr | None = None
+    dsn_ref: SecretStr | None = None
+    timeout_ms: int = Field(
+        default=3000, ge=500, le=10000, validation_alias=AliasChoices("timeout_ms", "query_timeout_ms"),
+    )
+    datasource_id: int | None = Field(default=None, ge=1)
+
+
 class DatasourceHealthCheckOut(BaseModel):
     ok: bool
-    datasource_id: int
+    datasource_id: int | None = None
     read_only: bool
     latency_ms: int
     server_version: str | None = None
     message: str
     warnings: list[str] = Field(default_factory=list)
     table_count: int | None = None
-    checked_at: datetime
+    checked_at: datetime | None
+
+
+class SqlDryRunScopeContext(BaseModel):
+    scope_type: Literal["all", "warehouse", "seller"]
+    tenant_id: str
+    warehouse_ids: list[str]
+    seller_ids: list[str]
 
 
 class SqlDryRunIn(BaseModel):
     sql: str = Field(min_length=1)
+    scope_context: SqlDryRunScopeContext | None = None
 
 
 class SqlDryRunOut(BaseModel):

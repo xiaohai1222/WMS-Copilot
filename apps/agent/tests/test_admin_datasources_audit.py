@@ -18,7 +18,7 @@ import pytest
 from wms_agent.api.app import create_app
 from wms_agent.config import settings
 from wms_agent.db import db
-from wms_agent.mcp_client import MCPToolsetClient
+from wms_agent.mcp_client import DATASOURCE_TOOLS, MCPToolsetClient
 from wms_agent.migrations import DEFAULT_DEMO_PASSWORD, run_pending_migrations
 from wms_agent.security import create_access_token
 
@@ -26,6 +26,10 @@ SECRET_PASSWORD = "S3cretPw_ShouldNeverLeak"
 PLAIN_DSN = f"postgresql://wms_ro:{SECRET_PASSWORD}@127.0.0.1:5432/wms_demo"
 ENV_DSN = "env:DATABASE_URL"
 CREATED_OK = (200, 201)
+
+
+def test_datasource_config_readonly_is_registered() -> None:
+    assert "test_datasource_config_readonly" in DATASOURCE_TOOLS
 
 
 def _demo_password(username: str) -> str:
@@ -477,8 +481,87 @@ async def test_datasource_test_proxy_and_status_writeback() -> None:
 
 
 @pytest.mark.asyncio
+async def test_datasource_test_connection_without_writeback() -> None:
+    run_pending_migrations()
+    transport = httpx.ASGITransport(app=create_app())
+    ws_id: int | None = None
+
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            admin = {"Authorization": f"Bearer {await _login_token(client, 'admin')}"}
+            client.cookies.clear()
+            workspace = await client.post(
+                "/api/admin/workspaces",
+                json={"slug": f"tmp-dc-{uuid.uuid4().hex[:6]}", "name": "连接测试"},
+                headers=admin,
+            )
+            assert workspace.status_code == 200
+            ws_id = int(workspace.json()["id"])
+            base = _ds_base(ws_id)
+            endpoint = f"{base}/test-connection"
+            payload = {
+                "ok": True,
+                "readonly_verified": True,
+                "message": f"连接成功 {PLAIN_DSN}",
+                "server_version": f"PostgreSQL {SECRET_PASSWORD}",
+                "warnings": [f"警告 {SECRET_PASSWORD}"],
+            }
+            with _patch_mcp(lambda *_a, **_k: (payload, 18)) as mock:
+                tested = await client.post(
+                    endpoint,
+                    json={"engine": "postgresql", "dsn": PLAIN_DSN, "query_timeout_ms": 1500},
+                    headers=admin,
+                )
+                assert tested.status_code == 200, tested.text
+                assert _call_args(mock) == (
+                    "test_datasource_config_readonly",
+                    {"engine": "postgresql", "dsn_ref": PLAIN_DSN, "timeout_ms": 1500},
+                )
+                assert tested.json() == {
+                    "ok": True,
+                    "datasource_id": None,
+                    "read_only": True,
+                    "latency_ms": 18,
+                    "server_version": "PostgreSQL [密码已隐藏]",
+                    "message": "连接成功 [连接串已隐藏]",
+                    "warnings": ["警告 [密码已隐藏]"],
+                    "table_count": None,
+                    "checked_at": None,
+                }
+                assert (await client.get(base, headers=admin)).json()["datasources"] == []
+
+                created = await client.post(
+                    base, json={"name": "测试库", "engine": "postgresql", "dsn": ENV_DSN},
+                    headers=admin,
+                )
+                assert created.status_code in CREATED_OK, created.text
+                original = created.json()
+                datasource_id = original["id"]
+                edited = await client.post(
+                    endpoint, json={"engine": "postgresql", "dsn": "", "datasource_id": datasource_id},
+                    headers=admin,
+                )
+                assert edited.status_code == 200, edited.text
+                assert edited.json()["datasource_id"] == datasource_id
+                assert edited.json()["checked_at"] is None
+                assert _call_args(mock) == (
+                    "test_datasource_config_readonly",
+                    {"engine": "postgresql", "dsn_ref": ENV_DSN, "timeout_ms": 3000},
+                )
+                assert (await client.get(base, headers=admin)).json()["datasources"] == [original]
+
+                mock.reset_mock()
+                missing = await client.post(endpoint, json={"engine": "postgresql"}, headers=admin)
+                assert missing.status_code == 422
+                assert missing.json()["detail"] == {"code": "DSN_REQUIRED", "message": "请先填写连接串。"}
+                mock.assert_not_awaited()
+    finally:
+        await _cleanup_workspace(ws_id)
+
+
+@pytest.mark.asyncio
 async def test_datasource_dry_run_proxy_allowed_and_blocked_fields() -> None:
-    """/dry-run 代理 safe_readonly_query(dry_run=True)，放行与拦截都返回契约字段，且 SQL 不会真实执行。"""
+    """/dry-run 代理 MCP 查询，验证作用域参数、放行与拦截响应。"""
     run_pending_migrations()
     app = create_app()
     transport = httpx.ASGITransport(app=app)
@@ -514,6 +597,7 @@ async def test_datasource_dry_run_proxy_allowed_and_blocked_fields() -> None:
             # 放行：返回执行计划预估行数、列、脱敏列
             allowed_payload = {
                 "ok": True, "decision": "allowed", "estimated_rows": 42,
+                "reason": "查询通过护栏检查",
                 "columns": ["sku", "phone"],
                 "rows": [{"sku": "SKU-001", "phone": "***"}],
                 "masked_columns": ["phone"], "returned_rows": 1, "result_bytes": 40,
@@ -527,6 +611,8 @@ async def test_datasource_dry_run_proxy_allowed_and_blocked_fields() -> None:
             assert contract_keys <= set(ok_body)
             assert ok_body["allowed"] is True
             assert ok_body["guard_codes"] == []
+            assert ok_body["reason"] == allowed_payload["reason"]
+            assert ok_body["audit_log_id"] == allowed_payload["audit_log_id"]
             assert ok_body["explain_rows"] == 42
             assert ok_body["masked_columns"] == ["phone"]
             assert ok_body["columns"] == ["sku", "phone"]
@@ -540,27 +626,36 @@ async def test_datasource_dry_run_proxy_allowed_and_blocked_fields() -> None:
             assert arguments["dry_run"] is False
             assert arguments["source"] == "admin_dry_run"
             assert arguments.get("actor_username") == "admin"
+            assert "scope_context" not in arguments
 
-            # 拦截：写操作被护栏拒绝，带 guard_codes 与中文原因，无结果行
+            # 拦截：缺少仓库范围过滤条件。
+            scope_context = {
+                "scope_type": "warehouse",
+                "tenant_id": "tenant-demo",
+                "warehouse_ids": ["warehouse-demo"],
+                "seller_ids": [],
+            }
             blocked_payload = {
-                "ok": False, "decision": "blocked", "guardrail_code": "G1_NOT_READONLY",
-                "error_code": "G1_NOT_READONLY", "reason": "仅允许单条 SELECT 只读查询",
-                "message": "仅允许单条 SELECT 只读查询", "estimated_rows": None,
+                "ok": False, "decision": "blocked", "guardrail_code": "G2_SCOPE_REQUIRED",
+                "error_code": "G2_SCOPE_REQUIRED", "reason": "查询缺少仓库范围过滤条件",
+                "estimated_rows": None,
                 "returned_rows": 0, "result_bytes": 0, "cached": False,
                 "rows": [], "masked_columns": [], "audit_log_id": 2,
             }
-            with _patch_mcp(lambda *_a, **_k: (blocked_payload, 3)):
+            with _patch_mcp(lambda *_a, **_k: (blocked_payload, 3)) as mock:
                 bad_resp = await client.post(
                     f"{base}/{ds_id}/dry-run",
-                    json={"sql": "DELETE FROM orders WHERE 1=1"},
+                    json={"sql": sql, "scope_context": scope_context},
                     headers=admin,
                 )
+            assert _call_args(mock)[1]["scope_context"] == scope_context
             assert bad_resp.status_code == 200, bad_resp.text
             bad_body = bad_resp.json()
             assert contract_keys <= set(bad_body)
             assert bad_body["allowed"] is False
-            assert bad_body["guard_codes"] == ["G1_NOT_READONLY"] or bad_body["guard_codes"] == ["G1"]
-            assert "SELECT" in bad_body["reason"]
+            assert bad_body["guard_codes"] == [blocked_payload["guardrail_code"]]
+            assert bad_body["reason"] == blocked_payload["reason"]
+            assert bad_body["audit_log_id"] == blocked_payload["audit_log_id"]
             assert bad_body["rows"] == []
             assert bad_body["masked_columns"] == []
 
@@ -568,8 +663,14 @@ async def test_datasource_dry_run_proxy_allowed_and_blocked_fields() -> None:
             with _patch_mcp(lambda *_a, **_k: (allowed_payload, 1)) as untouched:
                 empty = await client.post(f"{base}/{ds_id}/dry-run", json={"sql": ""}, headers=admin)
                 missing_field = await client.post(f"{base}/{ds_id}/dry-run", json={}, headers=admin)
+                invalid_scope = await client.post(
+                    f"{base}/{ds_id}/dry-run",
+                    json={"sql": sql, "scope_context": {**scope_context, "scope_type": "invalid"}},
+                    headers=admin,
+                )
             assert empty.status_code in (400, 422)
             assert missing_field.status_code in (400, 422)
+            assert invalid_scope.status_code == 422
             untouched.assert_not_awaited()
     finally:
         await _cleanup_workspace(ws_id)

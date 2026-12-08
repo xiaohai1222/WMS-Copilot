@@ -11,9 +11,11 @@ from urllib.parse import urlsplit
 import sqlglot
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
+from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
+from sqlglot.optimizer.scope import traverse_scope
 from sqlglot.optimizer.simplify import simplify
 
-from wms_mcp.config import settings
+from wms_mcp.config import _find_env_file, settings
 
 ENV_REF = re.compile(r"env:([A-Za-z_][A-Za-z0-9_]*)\Z")
 DIALECTS = {"postgresql": "postgres", "mysql": "mysql"}
@@ -73,11 +75,40 @@ class GuardrailError(Exception):
         self.estimated_rows = estimated_rows
 
 
+def _read_env_file_value(variable: str) -> str:
+    """从项目 .env 解析指定变量；只读查找，不写入/覆盖 os.environ。"""
+    try:
+        with open(_find_env_file(), encoding="utf-8") as handle:
+            for raw in handle:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].lstrip()
+                if "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                key = key.strip()
+                if key != variable:
+                    continue
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+                    value = value[1:-1]
+                return value
+    except OSError:
+        pass
+    return ""
+
+
 def resolve_dsn(reference: str, engine: str) -> str:
     match = ENV_REF.fullmatch(reference)
     if match:
         variable = match[1]
-        reference = os.getenv(variable) or (settings.database_url if variable == "DATABASE_URL" else "")
+        reference = (
+            os.getenv(variable)
+            or _read_env_file_value(variable)
+            or (settings.database_url if variable == "DATABASE_URL" else "")
+        )
     try:
         url = urlsplit(reference)
         schemes = {"postgresql", "postgres"} if engine == "postgresql" else {"mysql", "mysql+pymysql"}
@@ -98,6 +129,99 @@ class CheckedQuery:
 
 def _parse(sql: str, dialect: str) -> list[exp.Expression]:
     return [node for node in sqlglot.parse(sql, read=dialect) if node is not None]
+
+
+def normalize_col_name(col: str) -> str:
+    return re.sub(r'[_\s]+', '', col.strip()).lower()
+
+
+def scope_selects(sql: str, dialect: str | None = None):
+    statements = _parse(sql, dialect)
+    if len(statements) != 1 or not isinstance(statements[0], exp.Select):
+        raise GuardrailError("G2_NON_SELECT", "只允许单条 SELECT 查询")
+    tree = statements[0]
+    if dialect == "postgres":
+        normalize_identifiers(tree, dialect=dialect)
+    for scope in traverse_scope(tree):
+        if isinstance(scope.expression, exp.Select):
+            sources = scope.selected_sources
+            tables = [source for _, source in sources.values() if isinstance(source, exp.Table)]
+            yield scope.expression, tables, len(sources) == 1
+
+
+def _matches_scope(predicate, table, columns, values, allow_unqualified, allow_in, dialect):
+    predicate = predicate.unnest()
+    if isinstance(predicate, (exp.And, exp.Or)):
+        combine = all if isinstance(predicate, exp.Or) else any
+        return combine(
+            _matches_scope(part, table, columns, values, allow_unqualified, allow_in, dialect)
+            for part in (predicate.left, predicate.right)
+        )
+    if isinstance(predicate, exp.EQ):
+        column, value = predicate.left.unnest(), predicate.right.unnest()
+        if isinstance(value, exp.Column):
+            column, value = value, column
+        operands = [value]
+    elif allow_in and isinstance(predicate, exp.In) and not predicate.args.get("query"):
+        column, operands = predicate.this.unnest(), predicate.expressions
+    else:
+        return False
+    if not isinstance(column, exp.Column):
+        return False
+    name = column.name if dialect == "postgres" else column.name.lower()
+    if name not in columns:
+        return False
+    if column.table:
+        if column.table != table.alias_or_name or column.catalog or (column.db and column.db != table.db):
+            return False
+    elif not allow_unqualified:
+        return False
+    return bool(operands) and all(isinstance(value, exp.Literal) and value.this in values for value in operands)
+
+
+def validate_scope_guardrail(sql, table_columns_map, scope_rules, scope_context, *, dialect=None):
+    if scope_context is None or not scope_rules:
+        return
+    code = "G2_SCOPE_REQUIRED"
+    scope_type = scope_context.get("scope_type")
+    if scope_type not in ("all", "warehouse", "seller"):
+        raise GuardrailError(code, "查询视角无效")
+
+    dimensions = ["tenant"] if scope_type == "all" else ["tenant", scope_type]
+    aliases = {
+        dimension: {normalize_col_name(name) for name in scope_rules.get(f"{dimension}_cols", [])}
+        for dimension in dimensions
+    }
+    try:
+        for select, tables, allow_unqualified in scope_selects(sql, dialect):
+            where = select.args.get("where")
+            for table in tables:
+                alias = table.args.get("alias")
+                if alias and alias.columns:
+                    raise GuardrailError(code, "隔离查询不支持在表别名中重命名列")
+                key = (table.db, table.name)
+                columns = table_columns_map.get(key, table_columns_map.get(".".join(filter(None, key))))
+                if not columns:
+                    raise GuardrailError(code, "无法确认查询表的隔离列")
+                for dimension in dimensions:
+                    actual = {
+                        name if dialect == "postgres" else name.lower()
+                        for name in columns if normalize_col_name(name) in aliases[dimension]
+                    }
+                    if not actual:
+                        if dimension == "seller":
+                            raise GuardrailError(code, "卖家视角禁止查询无卖家隔离列的纯仓管表")
+                        continue
+                    allow_in = dimension != "tenant"
+                    ids = scope_context.get(f"{dimension}_ids", []) if allow_in else [scope_context.get(f"{dimension}_id")]
+                    values = {str(value) for value in (ids or []) if type(value) in (int, str)}
+                    if where is None or not _matches_scope(
+                        where.this, table, actual, values, allow_unqualified, allow_in, dialect,
+                    ):
+                        label = {"tenant": "租户", "warehouse": "仓库", "seller": "卖家"}[dimension]
+                        raise GuardrailError(code, f"WHERE 必须限定在授权的{label}范围内")
+    except (SqlglotError, RecursionError, ValueError, OverflowError):
+        raise GuardrailError(code, "无法确认查询的隔离范围") from None
 
 
 def _redact(expressions: list[exp.Expression], dialect: str) -> str:
@@ -167,6 +291,8 @@ def _routes_shard(predicate: exp.Expression, fields: set[str], alias: str, allow
 
 def _check_shards(tree: exp.Select, rules: dict[str, Any]) -> None:
     for base, rule in rules.items():
+        if base == "scope_rules":
+            continue
         if not isinstance(rule, dict):
             raise GuardrailError("G4_SHARD_ROUTING_REQUIRED", "分表配置无效")
         base = base.casefold()
