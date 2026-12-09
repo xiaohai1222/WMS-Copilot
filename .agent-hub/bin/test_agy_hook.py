@@ -93,14 +93,23 @@ class TestAgyHook(unittest.TestCase):
         self.assertEqual(agy_hook._dispatch_reminders(command.replace("--agent=cursor", "").replace('"d e"', "c")), [])
 
     def test_subagent_title_prefers_short_chinese_prompt(self) -> None:
-        tool_call = {"id": "title", "args": {"Role": "Reviewer", "Prompt": "## 修复单测。\n检查变更"}}
+        prompt = (
+            "[Agent Hub 自动派单约束]\n你是按单执行的 Worker。\n禁止修改清单外文件。\n"
+            "[具体任务]\n1. 请新增卡片预计耗时，并在进度条旁展示剩余时间。"
+        )
         with (
             mock.patch.object(agy_hook, "SUBAGENT_STATE_FILE", hub.ACTIVE_RUNS_PATH.with_name("subagents.json")),
             mock.patch.object(hub, "RUNS_DIR", hub.ACTIVE_RUNS_PATH.parent),
             mock.patch.object(hub, "_append_live_log"),
         ):
-            agy_hook._record_invoke_subagent({}, tool_call)
-            self.assertEqual(hub._read_active_runs_raw()["runs"][0]["title"], "修复单测")
+            roles = ("Reviewer", "测试与变更复核", "变更复核", "修复单测", "后端开发", "前端开发", "子任务执行中", "")
+            for index, role in enumerate(roles):
+                with self.subTest(role=role):
+                    agy_hook._record_invoke_subagent({}, {"id": str(index), "args": {"Role": role, "Prompt": prompt}})
+                    run = next(run for run in hub._read_active_runs_raw()["runs"] if run["run_id"] == f"subagent:{index}")
+                    self.assertEqual(run["title"], "新增卡片预计耗时")
+                    self.assertEqual(run["detail"], "新增卡片预计耗时，并在进度条旁展示剩余时间")
+                    self.assertLessEqual(len(run["detail"]), 40)
 
     def test_pre_invocation_and_session_end_heal_subagent_runs(self) -> None:
         now = 1_800_000_000
@@ -270,7 +279,7 @@ class TestAgyHook(unittest.TestCase):
         self.assertEqual(json.loads(proc.stdout.strip()), {"decision": "allow"})
 
     def test_main_preserves_utf8_chinese_roles_in_titles(self) -> None:
-        for role in ("运行单测", "变更复核"):
+        for role in ("运行卡片进度单测", "复核卡片去重改动"):
             payload = {
                 "hookEventName": "PreToolUse",
                 "toolCall": {
@@ -455,7 +464,7 @@ class TestAgyHook(unittest.TestCase):
                             "args": {
                                 "Role": "Backend Coder",
                                 "Model": "flash",
-                                "Prompt": "请修改 apps/agent/src/wms_agent/api/app.py、.agent-hub/bin/hub.py 与 apps/agent/src/wms_agent/api/app.py。",
+                                "Prompt": "请修复进度卡片重复显示。\n负责文件：apps/agent/src/wms_agent/api/app.py、.agent-hub/bin/hub.py 与 apps/agent/src/wms_agent/api/app.py。",
                             },
                         },
                     },
@@ -463,12 +472,13 @@ class TestAgyHook(unittest.TestCase):
                 self.assertEqual(spawn_res, {"decision": "allow"})
                 mock_start.assert_called_once_with(
                     run_id="subagent:tc-101",
-                    role="后端开发",
+                    role="修复进度卡片重复显示",
                     model="flash",
                     owned_files=[
                         "apps/agent/src/wms_agent/api/app.py",
                         ".agent-hub/bin/hub.py",
                     ],
+                    prompt_preview="修复进度卡片重复显示",
                 )
                 state_after_spawn = json.loads(state_file.read_text(encoding="utf-8"))
                 self.assertEqual(len(state_after_spawn["pending"]), 1)
@@ -1058,6 +1068,26 @@ class TestAgyHook(unittest.TestCase):
             self._run_cmd_payload("python .agent-hub/bin/hub.py status; pytest apps/agent")
         )
         self.assertEqual(res["decision"], "deny")
+
+    def test_dispatch_allows_powershell_here_string_prompt(self) -> None:
+        for quote, newline in (("'", "\n"), ('"', "\r\n")):
+            with self.subTest(quote=quote):
+                prompt = newline.join((
+                    f"@{quote}",
+                    "Run pytest; UPDATE orders SET status = 'done'",
+                    'Use "Set-Content" in the Worker instructions',
+                    f"{quote}@",
+                ))
+                dispatch = '& "python.exe" ".agent-hub/bin/hub.py" dispatch --prompt'
+                for cmd in (f"$p = {prompt}; {dispatch} $p", f"{dispatch} {prompt}"):
+                    self.assertEqual(
+                        agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd)),
+                        {"decision": "allow"},
+                    )
+                    result = agy_hook.handle_pre_tool_use(
+                        self._run_cmd_payload(f"{cmd}; pytest apps/agent")
+                    )
+                    self.assertEqual(result["decision"], "deny")
 
     def test_run_command_allows_subagent(self) -> None:
         for cmd in (

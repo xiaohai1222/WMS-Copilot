@@ -607,6 +607,53 @@ class AntigravityLiveScanTests(ProgressMonitorTestBase):
         self.assertNotIn(f"agy-live:{chat_id[:12]}", ids)
         self.assertEqual(scanned, [])
 
+    def test_plain_user_message_clears_previous_turn_progress(self) -> None:
+        now = 3_500.0
+        conv_dir = self._write_live_conversation(
+            "oldturn00112233445566778899",
+            now=now,
+            user_title="旧轮次库存对账",
+            write_task_log=False,
+            tool_calls=[
+                {"name": "update_steps", "args": {"steps": [{"status": "in_progress", "title": "库存对账"}]}},
+                {"name": "update_focus", "args": {"focus": "检查库存"}},
+            ],
+        )
+        transcript = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
+        head = transcript.read_text(encoding="utf-8")
+        tail = json.dumps({"role": "user", "content": "现在几点了？"}, ensure_ascii=False)
+        transcript.write_text(head + tail + "\n", encoding="utf-8")
+        os.utime(transcript, (now, now))
+
+        self.assertEqual(hub._scan_antigravity_live_progress(now), [])
+        self.assertEqual(hub._extract_latest_agy_user_title(head, tail), "现在几点了？")
+        signals = hub._parse_agy_transcript_live_signals(head, tail)
+        self.assertIsNone(signals["steps"])
+        self.assertEqual(signals["focus"], "")
+        self.assertEqual(signals["last_tool"], "")
+        self.assertFalse(signals["turn_completed"])
+
+    def test_final_reply_hides_running_steps_without_recent_task_log(self) -> None:
+        now = 3_600.0
+        conv_dir = self._write_live_conversation(
+            "finalturn001122334455667788",
+            now=now,
+            task_mtime=now - 16,
+            tool_calls=[
+                {"name": "update_steps", "args": {"steps": [{"status": "in_progress", "title": "检查库存"}]}},
+            ],
+        )
+        transcript = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
+        final_reply = {"type": "PLANNER_RESPONSE", "content": "库存已核对。", "tool_calls": []}
+        with transcript.open("a", encoding="utf-8") as fp:
+            fp.write(json.dumps(final_reply, ensure_ascii=False) + "\n")
+        os.utime(transcript, (now, now))
+
+        self.assertEqual(hub._scan_antigravity_live_progress(now), [])
+        task_log = conv_dir / ".system_generated" / "tasks" / "task-16.log"
+        os.utime(task_log, (now - 5, now - 5))
+        self.assertEqual(len(hub._scan_antigravity_live_progress(now)), 1)
+
     def test_prefers_latest_user_title_not_conversation_head(self) -> None:
         now = 4_000.0
         conv_id = "latest00112233445566778899aa"
@@ -705,6 +752,44 @@ class AntigravityLiveScanTests(ProgressMonitorTestBase):
         self.assertNotIn(f"agy-live:{stop_id[:12]}", ids)
         self.assertNotIn(f"agy-live:{stale_id[:12]}", ids)
 
+    def test_bound_subagent_uses_run_title_and_live_progress(self) -> None:
+        now = time.time()
+        conv_id = "shared-prefix-123456"
+        run_id = "subagent:card-progress"
+        self._write_live_conversation(
+            conv_id, now=now, task_lines=["正在核对实时日志"],
+            tool_calls=[{"name": "update_steps", "args": {"steps": [
+                {"title": "检查绑定记录", "status": "done"},
+                {"title": "验证卡片合并", "status": "running"},
+            ]}}],
+        )
+        (self.runs_dir / ".subagent_state.json").write_text(
+            json.dumps({"bindings": {conv_id: run_id}}), encoding="utf-8"
+        )
+        self.active_runs_path.write_text(json.dumps({"runs": [{
+            "run_id": run_id, "status": "running", "started_ts": now - 10,
+            "title": "合并重复任务卡片", "detail": "按会话绑定合并实时进度",
+        }]}), encoding="utf-8")
+
+        card, = hub.list_progress_items(now=now)["items"]
+        self.assertEqual(card["id"], run_id)
+        self.assertEqual(card["source"], "antigravity_live")
+        self.assertEqual(card["title"], "合并重复任务卡片")
+        self.assertEqual(card["detail"], "按会话绑定合并实时进度")
+        self.assertEqual(card["percent"], 50)
+        self.assertEqual(card["sub_items"][1]["name"], "验证卡片合并")
+        self.assertEqual(card["log_tail"], ["正在核对实时日志"])
+
+    def test_unbound_subagent_uses_task_log_summary(self) -> None:
+        now = time.time()
+        self._write_live_conversation(
+            "unbound", now=now, user_title="子任务执行中",
+            task_lines=["sandbox: workspace-write", "任务摘要：合并重复任务卡片。", "正在执行"],
+        )
+        card, = hub.list_progress_items(now=now)["items"]
+        self.assertEqual(card["title"], "合并重复任务卡片")
+        self.assertEqual(card["detail"], "合并重复任务卡片")
+
     def test_progress_reconciles_bound_and_unbound_subagents(self) -> None:
         now = float(int(time.time()))
         bindings = {}
@@ -763,6 +848,42 @@ class AntigravityLiveScanTests(ProgressMonitorTestBase):
 
 
 class DispatchProgressTests(ProgressMonitorTestBase):
+    def test_codex_model_reaches_summary_output(self) -> None:
+        total, breakdown = hub._extract_cli_token_usage(
+            "codex", "OpenAI Codex\r\nMoDeL: gpt-example\r\ntokens used\r\n1,234\r\n"
+        )
+        self.assertEqual(total, 1234)
+        self.assertEqual(breakdown["model"], "gpt-example")
+        self.assertFalse(breakdown["estimated"])
+        _, estimated = hub._extract_cli_token_usage("codex", "model: gpt-example\n")
+        self.assertEqual(estimated["model"], "gpt-example")
+        self.assertTrue(estimated["estimated"])
+        self.active_runs_path.write_text(json.dumps({"runs": [{
+            "run_id": "codex-test", "agent": "codex", "status": "done",
+            "tokens_used": total, "token_breakdown": breakdown,
+        }]}), encoding="utf-8")
+        output = io.StringIO()
+        with mock.patch("sys.stdout", output):
+            hub.cmd_summary(hub.build_parser().parse_args(["summary", "--last", "1"]))
+        self.assertIn("| codex | gpt-example |", output.getvalue())
+
+    def test_eta_uses_latest_fifteen_successes_for_each_agent(self) -> None:
+        runs = [
+            {"agent": "codex", "status": "done", "started_ts": index,
+             "duration_seconds": index * 10 if index > 5 else 1000}
+            for index in range(1, 21)
+        ]
+        runs.extend([
+            {"agent": "codex", "status": "failed", "started_ts": 21, "duration_seconds": 1000},
+            {"agent": "cursor", "status": "done", "started_ts": 22, "duration_seconds": 1000},
+        ])
+        self.active_runs_path.write_text(json.dumps({"runs": runs}), encoding="utf-8")
+        for supplied, expected in ((None, 140), (83, 140), (84, 84), (200, 200)):
+            with self.subTest(supplied=supplied):
+                self.assertEqual(hub._estimate_agent_eta_seconds("codex", supplied), expected)
+        for agent, expected in (("cursor", 150), ("claude", 150), ("antigravity_subagent", 45)):
+            self.assertEqual(hub._estimate_agent_eta_seconds(agent, None), expected)
+
     def test_dispatch_title_and_eta_reach_live_progress(self) -> None:
         title = "校验跨境仓库库存同步及异常订单处理结果"
         parser = hub.build_parser()
@@ -779,16 +900,13 @@ class DispatchProgressTests(ProgressMonitorTestBase):
                 self.assertEqual(args.title, title if flags else None)
                 self.assertEqual(args.eta_seconds, eta)
                 expected_title = title if flags else "检查派单链路"
-                expected_eta = eta if eta is not None and eta > 0 else None
+                expected_eta = 120 if eta == 120 else 150
 
                 def inspect_run(*_args, **_kwargs):
                     state = json.loads(self.active_runs_path.read_text(encoding="utf-8"))
                     run = next(run for run in state["runs"] if run["status"] == "running")
                     self.assertEqual(run["title"], expected_title)
-                    if expected_eta is None:
-                        self.assertNotIn("eta_seconds", run)
-                    else:
-                        self.assertEqual(run["eta_seconds"], expected_eta)
+                    self.assertEqual(run["eta_seconds"], expected_eta)
                     card, = hub.list_progress_items()["items"]
                     self.assertEqual(card["title"], expected_title)
                     self.assertEqual(card["eta_seconds"], expected_eta)
@@ -813,7 +931,7 @@ class CleanHumanTitleTests(ProgressMonitorTestBase):
     def test_live_title_fallback_is_human_readable(self) -> None:
         self.assertEqual(hub._resolve_agy_live_title(
             sub_items=[], focus_text="", head_text="", tail_text="", conv_id="3b3955e9",
-        ), "子任务执行中")
+        ), "协同任务")
 
     def test_progress_titles_localize_roles_and_prefer_chinese_waiting_intent(self) -> None:
         for english, chinese in {

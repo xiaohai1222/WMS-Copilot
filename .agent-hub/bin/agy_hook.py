@@ -59,6 +59,11 @@ REPORTING_TABLES_RULE = (
     "派单 `hub.py dispatch` 时必传中文 `--title` 与 `--eta-seconds`；"
     "收工必跑 `python .agent-hub/bin/hub.py summary --last <N>` 输出「收官结算表」（耗时/Token/结果）。"
 )
+SUBAGENT_TITLE_RULE = (
+    "调用 `invoke_subagent` 时，Role 必须是 6–14 字的中文动宾任务标题，"
+    "例如「新增卡片预计耗时」「复核预计耗时与残留过滤改动」。"
+    "禁止使用「变更复核」「测试与变更复核」「修复单测」「后端开发」「前端开发」「子任务执行中」等泛化角色名。"
+)
 ROLLING_BACKFILL_RULE = (
     "空闲槽位补位：发车前维护待办补位池（超出槽位的独立分片或仅依赖单路的局部核验/单测/文档）；"
     "先收工的路立即触发局部复核或校验，与慢路并行，无需等全部收齐。"
@@ -69,7 +74,16 @@ POST_WAVE_REVIEW_RULE = (
     "收口轻量二次审核：全部开发收齐并跑完基础测试后，按复杂度派只读子 Agent 复核 git diff"
     "（微小改动 0 路跳过；常规 2-4 文件 1 路 flash_lite/flash；复杂或跨栈大 Wave 2-3 路并行分盯契约/逻辑安全/前端去AI味）。"
     "审核员严禁改代码、禁通读全仓、只输出 <=5 条精简结论；与已有 reviewer 不重复审同切面；仅发现 P0/P1 阻断项才定向派修，无阻断直接对齐用户。"
-    "派发子 Agent 时，Role 请直接使用简短中文，如「修复单测」「变更复核」。"
+    "小改动（单文件/轻量修改）优先派内置 flash 子 Agent，Worker 完工前仅跑局部单测。"
+)
+_HUB_DISPATCH_RE = re.compile(
+    r"""^\s*&?\s*["']?(?:python[\d.]*|py)(?:\.exe)?["']?\s+(?:-[\w-]+\s+)*"""
+    r"""(?:"[^"]*hub\.py"|'[^']*hub\.py'|[^"'\s]*hub\.py)\s+dispatch(?=\s|$)""",
+    re.IGNORECASE,
+)
+_POWERSHELL_HERE_STRING_RE = re.compile(
+    r"""@(?P<quote>['"])[ \t]*\r?\n.*?^(?P=quote)@""",
+    re.MULTILINE | re.DOTALL,
 )
 _COMMANDER_WHITELIST_RES = (
     re.compile(
@@ -584,6 +598,7 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
     lines.append(MODEL_TIER_RULE)
     lines.append(_format_quota_summary())
     lines.append(REPORTING_TABLES_RULE)
+    lines.append(SUBAGENT_TITLE_RULE)
     lines.extend([ROLLING_BACKFILL_RULE, POST_WAVE_REVIEW_RULE])
     concurrency_rule = _format_concurrency_pool_rule(plan, external_first)
     if concurrency_rule:
@@ -766,6 +781,13 @@ def _lookup_subagent_run_id(conv_id: str) -> str:
     return str(state["bindings"].get(conv_id) or "").strip()
 
 
+def _extract_subagent_title(role: str, prompt: str) -> tuple[str, str]:
+    title, detail = hub._summarize_subagent_task(prompt)
+    if hub._is_specific_subagent_title(role):
+        return role, detail
+    return title or SUBAGENT_ROLE_TITLES["subagent"], detail
+
+
 def _record_invoke_subagent(payload: dict[str, Any], tool_call: dict[str, Any]) -> None:
     """Record subagent spawn from PreToolUse(invoke_subagent) and queue pending binding."""
     args = tool_call.get("args") or {}
@@ -774,14 +796,7 @@ def _record_invoke_subagent(payload: dict[str, Any], tool_call: dict[str, Any]) 
     role = str(args.get("Role") or args.get("role") or "subagent").strip() or "subagent"
     model = str(args.get("Model") or args.get("model") or "inherit").strip() or "inherit"
     prompt = str(args.get("Prompt") or args.get("prompt") or "")
-    first_sentence = re.split(r"[。！？!?；;\r\n]", prompt.strip(), maxsplit=1)[0]
-    first_sentence = first_sentence.strip(" #*「」")
-    if re.search(r"[\u3400-\u9fff]", role):
-        title = role
-    elif len(first_sentence) <= 16 and re.fullmatch(r"[\u3400-\u9fff][\u3400-\u9fff\d ]*", first_sentence):
-        title = first_sentence
-    else:
-        title = SUBAGENT_ROLE_TITLES.get(role.casefold(), role)
+    title, detail = _extract_subagent_title(role, prompt)
     owned_files = _extract_owned_files_from_prompt(prompt, limit=8)
 
     tool_call_id = str(
@@ -799,6 +814,7 @@ def _record_invoke_subagent(payload: dict[str, Any], tool_call: dict[str, Any]) 
         role=title,
         model=model,
         owned_files=owned_files,
+        prompt_preview=detail,
     )
 
     state = _load_subagent_state()
@@ -830,6 +846,7 @@ def _record_invoke_subagent(payload: dict[str, Any], tool_call: dict[str, Any]) 
 
 def _split_unquoted_segments(command_line: str) -> list[str]:
     """Split a command line on unquoted `;`, newlines, `&&` and `||`, keeping quoted text intact."""
+    command_line = _POWERSHELL_HERE_STRING_RE.sub("''", command_line)
     segments: list[str] = []
     buf: list[str] = []
     quote = ""
@@ -870,7 +887,9 @@ def _classify_commander_command_violation(command_line: str) -> str | None:
         return None
     segments = _split_unquoted_segments(command_line)
     for segment in segments:
-        if any(rule.match(segment) for rule in _COMMANDER_WHITELIST_RES):
+        if _HUB_DISPATCH_RE.match(segment) or any(
+            rule.match(segment) for rule in _COMMANDER_WHITELIST_RES
+        ):
             continue
         for category, pattern in _COMMANDER_VIOLATION_RULES:
             if pattern.search(segment):
@@ -881,12 +900,7 @@ def _classify_commander_command_violation(command_line: str) -> str | None:
 def _dispatch_reminders(command: str) -> list[str]:
     reminders: list[str] = []
     for segment in _split_unquoted_segments(command):
-        match = re.match(
-            r"""^\s*&?\s*["']?(?:python[\d.]*|py)(?:\.exe)?["']?\s+(?:-[\w-]+\s+)*"""
-            r"""(?:"[^"]*hub\.py"|'[^']*hub\.py'|[^"'\s]*hub\.py)\s+dispatch(?=\s|$)""",
-            segment,
-            re.IGNORECASE,
-        )
+        match = _HUB_DISPATCH_RE.match(segment)
         if not match:
             continue
         # Keep quoted paths and option values together without interpreting Windows backslashes.
@@ -1196,6 +1210,7 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
                 MODEL_TIER_RULE,
                 _format_quota_summary(),
                 REPORTING_TABLES_RULE,
+                SUBAGENT_TITLE_RULE,
                 ROLLING_BACKFILL_RULE,
                 POST_WAVE_REVIEW_RULE,
             ]

@@ -330,6 +330,8 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
 .pg-steps .done-txt{color:var(--ink3)}
 .pg-foot{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:auto;padding-top:4px;border-top:1px solid var(--line2);font-size:12px;color:var(--ink3)}
 .pg-foot .sp{flex:1}
+.pg-foot .pg-eta.muted{color:var(--ink3);opacity:.78}
+.pg-foot .pg-eta.over{color:var(--warn)}
 .pg-log{margin-top:0;border:1px solid var(--line);border-radius:6px;background:#fff;width:100%}
 .pg-log > summary{cursor:pointer;padding:4px 8px;font-size:12px;color:var(--ink2);list-style:none;user-select:none}
 .pg-log > summary::-webkit-details-marker{display:none}
@@ -2487,14 +2489,59 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       return rm ? `约剩 ${h} 小时 ${rm} 分钟` : `约剩 ${h} 小时`;
     }
 
-    function formatEtaEstimate(sec) {
-      if (sec == null || sec === "" || !Number.isFinite(Number(sec))) return "预计 -";
-      const n = Math.floor(Number(sec));
-      if (n <= 0) return "预计 -";
-      if (n < 60) return `预计 ~${n}s`;
+    function formatEtaCompact(sec) {
+      const n = Math.max(0, Math.floor(Number(sec)));
+      if (n < 60) return `~${n}s`;
       const m = Math.floor(n / 60);
       const rem = n % 60;
-      return rem ? `预计 ~${m}m ${rem}s` : `预计 ~${m}m`;
+      return rem ? `~${m}m ${rem}s` : `~${m}m`;
+    }
+
+    /** 进度卡片底栏 ETA：终态隐藏；进行中无 ETA 显示「估算中」；按 source 区分总预计/剩余 */
+    function formatEtaEstimate(item) {
+      const st = String((item && item.status) || "").toLowerCase();
+      if (
+        st === "done" || st === "completed" || st === "success" ||
+        st === "failed" || st === "error" || st === "fail" ||
+        st === "stopped" || st === "cancelled" || st === "canceled"
+      ) {
+        return null;
+      }
+
+      const src = String((item && item.source) || "").toLowerCase();
+      const etaRaw = item && item.eta_seconds;
+      const etaNum = Number(etaRaw);
+      const hasEta = etaRaw != null && etaRaw !== "" && Number.isFinite(etaNum) && etaNum > 0;
+
+      if (!hasEta) {
+        return { text: "预计 估算中", cls: "pg-eta muted" };
+      }
+
+      const elapsedNum = Number(item && item.elapsed_seconds);
+      const hasElapsed = Number.isFinite(elapsedNum) && elapsedNum >= 0;
+
+      if (src === "active_run") {
+        const compact = formatEtaCompact(etaNum);
+        if (hasElapsed && elapsedNum > etaNum) {
+          const markedStale = !!(item && (item.stale || item.is_stale));
+          const heartbeatAge = Number(
+            item && (item.heartbeat_age_seconds != null ? item.heartbeat_age_seconds : item.stale_seconds)
+          );
+          const heartbeatTimedOut = Number.isFinite(heartbeatAge) && heartbeatAge >= 90;
+          if (markedStale || heartbeatTimedOut) {
+            return { text: `预计 ${compact}（可能停滞）`, cls: "pg-eta over" };
+          }
+          return { text: `预计 ${compact}（推进中）`, cls: "pg-eta" };
+        }
+        let text = `预计 ${compact}`;
+        if (hasElapsed && etaNum - elapsedNum > 5) {
+          text += ` · 约剩 ${formatEtaCompact(etaNum - elapsedNum)}`;
+        }
+        return { text, cls: "pg-eta" };
+      }
+
+      // reported / antigravity_live 等：eta_seconds 为剩余估算
+      return { text: `约剩 ${formatEtaCompact(etaNum)}`, cls: "pg-eta" };
     }
 
     function progressExecutorLabel(raw) {
@@ -2540,18 +2587,64 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       return "";
     }
 
-    function progressDoingText(item) {
-      const detail = item && item.detail != null ? String(item.detail).trim() : "";
+    function normalizeProgressCompareText(s) {
+      return String(s || "")
+        .trim()
+        .replace(/^(任务[:：]\s*)+/g, "")
+        .replace(/\s+/g, " ")
+        .toLowerCase();
+    }
+
+    /** 副标题与主标题相同或完全冗余时返回 true，用于隐藏重复文案 */
+    function isRedundantProgressSubtitle(title, subtitle) {
+      const t = normalizeProgressCompareText(title);
+      const s = normalizeProgressCompareText(subtitle);
+      if (!s) return true;
+      if (!t) return false;
+      if (s === t) return true;
+      const stripTrail = (extra) => String(extra || "").replace(/^[\s\-–—|:：·.。,，、]+|[\s\-–—|:：·.。,，、]+$/g, "");
+      if (s.startsWith(t) && !stripTrail(s.slice(t.length))) return true;
+      if (t.startsWith(s) && !stripTrail(t.slice(s.length))) return true;
+      // 副标题仅由标题重复拼接构成（如 "标题 · 标题"）
+      const stripped = s.split(t).join("");
+      if (s.includes(t) && !stripTrail(stripped)) return true;
+      return false;
+    }
+
+    function progressDoingText(item, titleForDedup) {
+      const titleRef = titleForDedup != null
+        ? String(titleForDedup)
+        : String((item && item.title) || "").trim().replace(/^(任务[:：])\s*/, "");
+      const pick = (text) => {
+        const v = text != null ? String(text).trim() : "";
+        if (!v) return "";
+        if (isRedundantProgressSubtitle(titleRef, v)) return "";
+        return v;
+      };
+      const detail = pick(item && item.detail);
       if (detail) return detail;
-      const stage = item && item.stage != null ? String(item.stage).trim() : "";
+      const stage = pick(item && item.stage);
       if (stage) return stage;
-      const msg = item && item.message != null ? String(item.message).trim() : "";
+      const msg = pick(item && item.message);
       if (msg) return msg;
+      // 优先展示子步骤中正在进行的摘要（与标题不同维度）
+      const subs = item && Array.isArray(item.sub_items) ? item.sub_items : [];
+      for (const sub of subs) {
+        const st = String((sub && sub.status) || "").toLowerCase();
+        const running = ["running", "in_progress", "active", "doing", "progress"].includes(st);
+        const name = pick(sub && (sub.detail || sub.name || sub.title));
+        if (running && name) return name;
+      }
+      for (const sub of subs) {
+        const name = pick(sub && (sub.detail || sub.name || sub.title));
+        if (name) return name;
+      }
       const st = String((item && item.status) || "").toLowerCase();
       if (st === "stopped" || st === "cancelled" || st === "canceled") return "已停止";
       if (st === "done" || st === "completed" || st === "success") return "已完成";
       if (st === "failed" || st === "error" || st === "fail") return "执行失败";
       if (item && item.is_stale === true) return "疑似停滞，等待心跳";
+      // 无独立步骤信息时不重复标题，保留轻量状态摘要
       return "正在执行…";
     }
 
@@ -2686,12 +2779,19 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
         const busy = !!PROGRESS_ITEM_BUSY[id];
         const safeIdAttr = escapeHtml(id);
         const showRemove = src !== ["antigravity", "live"].join("_") || isStopped;
-        const doing = progressDoingText(item);
+        const doing = progressDoingText(item, rawTitle);
         const elapsed = formatProgressMmSs(item && item.elapsed_seconds);
         const updated = formatStaleAgo(item && item.stale_seconds);
+        const etaInfo = formatEtaEstimate(item);
+        const etaHtml = etaInfo
+          ? `<span class="${escapeHtml(etaInfo.cls)}">${escapeHtml(etaInfo.text)}</span>`
+          : "";
         const logHtml = progressLogTailHtml(item && item.log_tail, { open: OPEN_PROGRESS_LOGS.has(id) });
         const clearLabel = (isStopped || st === "done" || st === "completed" || st === "success" || st === "failed" || st === "error" || st === "fail")
           ? "移除" : "移除";
+        const doingHtml = doing
+          ? `<div class="pg-doing">${escapeHtml(doing)}</div>`
+          : "";
         return `<div class="${cardCls}" data-progress-id="${safeIdAttr}">
           <div class="pg-h">
             <b>任务：${escapeHtml(title)}</b>
@@ -2700,12 +2800,12 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
               <span class="pg-exec">${escapeHtml(executorLabel)}</span>
             </div>
           </div>
-          <div class="pg-doing${doing ? "" : " empty"}">${escapeHtml(doing)}</div>
+          ${doingHtml}
           ${progressBarHtml(item)}
           ${progressSubItemsHtml(item && item.sub_items)}
           <div class="pg-foot">
             <span>本轮耗时 ${escapeHtml(elapsed)}</span>
-            <span>${escapeHtml(formatEtaEstimate(item && item.eta_seconds))}</span>
+            ${etaHtml}
             <span>更新 ${escapeHtml(updated)}</span>
             <span class="sp"></span>
             ${showRemove ? `<button type="button" class="btn sm ghost" data-progress-remove="${safeIdAttr}" ${busy || !id ? "disabled" : ""}>${clearLabel}</button>` : ""}

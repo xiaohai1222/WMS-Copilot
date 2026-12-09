@@ -60,7 +60,7 @@ AGY_LIVE_WINDOW_SECONDS = 900  # 只扫描 15 分钟内有活动的会话
 AGY_TRANSCRIPT_LIVE_SECONDS = 180  # transcript 近 3 分钟有写入才视为活跃
 AGY_TRANSCRIPT_SLICE_BYTES = 32 * 1024  # 严禁全量读大 transcript，只取首尾各 32KB
 AGY_SEND_MESSAGE_IDLE_SECONDS = 5  # send_message 后空闲超过该秒数视为已收工
-AGY_TASK_LOG_RECENT_SECONDS = 120  # 无 update_steps 时，需近 2 分钟 task 日志才算真任务
+AGY_TASK_LOG_RECENT_SECONDS = 15
 AGY_MANUAL_STOP_IDLE_SECONDS = 45  # 无活跃 task 日志且 transcript 超此时长未更新 → 视为已停止
 AGY_PROGRESS_TITLE_MAX_CHARS = 16
 SUBAGENT_UNBOUND_IDLE_SECONDS = 120
@@ -72,10 +72,7 @@ _AGY_USER_REQUEST_RE = re.compile(
     r"<USER_REQUEST>\s*(.+?)\s*</USER_REQUEST>",
     re.DOTALL | re.IGNORECASE,
 )
-_AGY_INVOKE_SUBAGENT_RE = re.compile(
-    r"invoke_subagent[^\"\n]{0,80}|\"name\"\s*:\s*\"invoke_subagent\"",
-    re.IGNORECASE,
-)
+
 _AGY_STOP_SIGNAL_RE = re.compile(
     r"(?i)("
     r"\bcancel(?:led|ed)?\b|\binterrupted?\b|\bstopped\b|"
@@ -322,6 +319,27 @@ def load_active_runs(limit: int = 30) -> dict[str, Any]:
         "plan_id": raw["plan_id"],
         "runs": runs[:eff_limit],
     }
+
+
+def _estimate_agent_eta_seconds(agent_id: str, passed_eta: int | None) -> int:
+    defaults = {"codex": 180, "cursor": 150, "claude": 150, "antigravity_subagent": 45}
+    baseline = defaults.get(agent_id, 150)
+    durations = []
+    for run in load_active_runs(limit=sys.maxsize)["runs"]:
+        if run.get("agent") != agent_id or run.get("status") != "done":
+            continue
+        duration = run.get("duration_seconds")
+        if type(duration) in (int, float) and math.isfinite(duration) and duration > 0:
+            durations.append(duration)
+            if len(durations) == 15:
+                break
+    if len(durations) >= 3:
+        # Nearest-rank P60 over the most recent successful runs.
+        durations.sort()
+        baseline = math.ceil(durations[math.ceil(len(durations) * 0.6) - 1])
+    if type(passed_eta) is int and passed_eta > 0 and passed_eta >= int(baseline * 0.6):
+        return passed_eta
+    return baseline
 
 
 def _remove_inactive_runs(predicate: Callable[[dict[str, Any]], bool]) -> list[str]:
@@ -912,15 +930,15 @@ def _estimate_progress_from_sub_items(
 
 
 def _iter_agy_transcript_objects(head_text: str, tail_text: str) -> list[dict[str, Any]]:
-    """按时间顺序尽量解析首尾切片中的 JSON 对象（去重）。"""
+    """按切片顺序解析 transcript 中的 JSON 对象。"""
     objects: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for blob in (head_text, tail_text):
+    # 小文件的首尾切片相同。保留各片段中内容相同但实际重复发生的事件。
+    for blob in (head_text, tail_text if tail_text != head_text else ""):
         if not blob:
             continue
         for raw in blob.replace("\r\n", "\n").split("\n"):
             line = raw.strip()
-            if not line or line in seen:
+            if not line:
                 continue
             start = line.find("{")
             end = line.rfind("}")
@@ -933,9 +951,21 @@ def _iter_agy_transcript_objects(head_text: str, tail_text: str) -> list[dict[st
                 continue
             if not isinstance(obj, dict):
                 continue
-            seen.add(line)
             objects.append(obj)
     return objects
+
+
+def _agy_transcript_message(obj: dict[str, Any]) -> tuple[set[str], str]:
+    kinds = {str(obj.get(key) or "").strip().lower() for key in ("type", "role")}
+    for key in ("content", "text"):
+        value = obj.get(key)
+        if isinstance(value, str) and value.strip():
+            return kinds, value.strip()
+    return kinds, ""
+
+
+def _is_agy_user_message(kinds: set[str], message: str) -> bool:
+    return bool(kinds & {"user", "user_input"} or "<USER_REQUEST>" in message.upper())
 
 
 def _parse_agy_transcript_live_signals(head_text: str, tail_text: str) -> dict[str, Any]:
@@ -944,8 +974,21 @@ def _parse_agy_transcript_live_signals(head_text: str, tail_text: str) -> dict[s
     last_focus = ""
     last_tool = ""
     subagent_role = ""
+    last_turn_completed = False
     for obj in _iter_agy_transcript_objects(head_text, tail_text):
+        kinds, message = _agy_transcript_message(obj)
+        if _is_agy_user_message(kinds, message):
+            last_steps = None
+            last_focus = ""
+            last_tool = ""
+            subagent_role = ""
+            last_turn_completed = False
+            continue
         calls = obj.get("tool_calls")
+        if calls:
+            last_turn_completed = False
+        elif message and kinds & {"assistant", "model", "planner_response"}:
+            last_turn_completed = True
         if not isinstance(calls, list):
             continue
         for call in calls:
@@ -987,66 +1030,17 @@ def _parse_agy_transcript_live_signals(head_text: str, tail_text: str) -> dict[s
         "last_tool": last_tool,
         "has_update_steps": last_steps is not None,
         "subagent_role": subagent_role,
+        "turn_completed": last_turn_completed,
     }
-
-
-def _collect_agy_user_request_titles(blob: str) -> list[str]:
-    titles: list[str] = []
-    if not blob:
-        return titles
-    for raw_line in blob.replace("\r\n", "\n").split("\n"):
-        raw_line = raw_line.strip()
-        if not raw_line or "USER_REQUEST" not in raw_line:
-            continue
-        content = ""
-        try:
-            start = raw_line.find("{")
-            end = raw_line.rfind("}")
-            if start >= 0 and end > start:
-                obj = json.loads(raw_line[start : end + 1])
-                if isinstance(obj, dict):
-                    content = str(obj.get("content") or "")
-        except (json.JSONDecodeError, TypeError, ValueError):
-            content = raw_line
-        match = _AGY_USER_REQUEST_RE.search(content) or _AGY_USER_REQUEST_RE.search(raw_line)
-        if not match:
-            continue
-        frag = _clean_agy_title_fragment(match.group(1))
-        if frag:
-            titles.append(frag)
-    if not titles:
-        for match in _AGY_USER_REQUEST_RE.finditer(blob):
-            frag = _clean_agy_title_fragment(match.group(1))
-            if frag:
-                titles.append(frag)
-    return titles
 
 
 def _extract_latest_agy_user_title(head_text: str, tail_text: str) -> str:
     """优先取最新一轮用户提问（先 tail 后 head 的最后一条），严禁固定抓对话开头旧题。"""
-    for blob in (tail_text, head_text):
-        titles = _collect_agy_user_request_titles(blob)
-        if titles:
-            return titles[-1]
-    return ""
-
-
-def _extract_agy_subagent_role(head_text: str, tail_text: str, signals: dict[str, Any] | None = None) -> str:
-    role = ""
-    if isinstance(signals, dict):
-        role = str(signals.get("subagent_role") or "").strip()
-    if role:
-        return role
-    for blob in (tail_text, head_text):
-        if not blob or not _AGY_INVOKE_SUBAGENT_RE.search(blob):
-            continue
-        prompt_match = re.search(
-            r'"(?:role|Role|agent_role|subagent_type)"\s*:\s*"([^"]{2,80})"',
-            blob,
-            re.IGNORECASE,
-        )
-        if prompt_match:
-            return prompt_match.group(1).strip()
+    for obj in reversed(_iter_agy_transcript_objects("", tail_text or head_text)):
+        kinds, message = _agy_transcript_message(obj)
+        if _is_agy_user_message(kinds, message):
+            match = _AGY_USER_REQUEST_RE.search(message)
+            return _clean_agy_title_fragment(match.group(1) if match else message)
     return ""
 
 
@@ -1093,21 +1087,46 @@ def _transcript_indicates_manual_stop(tail_text: str) -> bool:
     ))
 
 
-def _extract_agy_title_from_slice(head_text: str, tail_text: str) -> str:
-    """从 transcript 提取本轮短标题（优先最新用户提问，不抓开头旧题）。"""
-    latest = _extract_latest_agy_user_title(head_text, tail_text)
-    if latest:
-        return latest[:80]
-    for blob in (tail_text, head_text):
-        if _AGY_INVOKE_SUBAGENT_RE.search(blob):
-            prompt_match = re.search(
-                r'"(?:prompt|task|title|description)"\s*:\s*"([^"]{4,120})"',
-                blob,
-                re.IGNORECASE,
-            )
-            if prompt_match:
-                return re.sub(r"\s+", " ", prompt_match.group(1)).strip()[:80]
-    return "子任务执行中"
+_GENERIC_SUBAGENT_ROLES = {
+    "后端开发", "前端开发", "变更复核", "测试与变更复核", "修复单测", "单测验证",
+    "工具维护", "资料调研", "协同任务", "子任务", "子任务执行中", "进行中", "正在执行",
+    "执行任务", "执行子任务", "完成任务", "处理任务", "任务执行", "开发", "测试", "复核",
+    "协同执行", "请继续", "继续执行", "请按要求执行",
+}
+_SUBAGENT_ACTION_RE = re.compile(
+    r"^(?:新增|添加|补充|补齐|实现|修改|调整|更新|完善|改造|修复|解决|优化|重构|"
+    r"移除|删除|合并|去重|过滤|提炼|检查|复核|验证|校验|测试|排查|定位|分析|梳理|"
+    r"运行|执行|处理|整理|编写|生成|接入|支持|统一|记录|读取|保留|展示|修正)"
+)
+
+
+def _is_specific_subagent_title(text: str) -> bool:
+    title = _strip_progress_task_prefix(text).strip(" 「」")
+    return bool(
+        _PROGRESS_CHINESE_RE.search(title)
+        and title not in _GENERIC_SUBAGENT_ROLES
+        and _localize_progress_label(title) not in _GENERIC_SUBAGENT_ROLES
+    )
+
+
+def _summarize_subagent_task(text: str) -> tuple[str, str]:
+    for line in text.splitlines():
+        line = re.sub(r"^\s*(?:(?:[#>*-]+|\d+[.、)])\s*)*", "", line)
+        line = re.sub(r"^(?:\[[^\]]+\]\s*)+", "", line)
+        line = re.sub(r"^(?:具体任务|本次任务|任务说明|任务摘要|目标|任务)\s*[：:]\s*", "", line)
+        if re.match(r"^(?:修改范围|允许|禁止|只允许|仅允许|执行约束|验收要求|负责文件)\s*[：:]", line):
+            continue
+        line = re.sub(r"^(?:请你|请|需要|负责)\s*", "", line)
+        sentence = re.split(r"[。！？!?；;]", line, maxsplit=1)[0].strip()
+        if not _SUBAGENT_ACTION_RE.match(sentence):
+            continue
+        # 路径和命令保留在原始任务里，卡片只展示可读摘要。
+        sentence = re.sub(r"`[^`]*`|\S*[/\\]\S*", " ", sentence)
+        sentence = " ".join(sentence.split()).strip(" ，、：:")
+        title = re.split(r"[，、,:：]", sentence, maxsplit=1)[0][:14].rstrip()
+        if len(title) >= 4 and _is_specific_subagent_title(title):
+            return title, sentence[:40].rstrip(" ，、：:")
+    return "", ""
 
 
 def _resolve_agy_live_title(
@@ -1118,6 +1137,7 @@ def _resolve_agy_live_title(
     tail_text: str,
     conv_id: str,
     signals: dict[str, Any] | None = None,
+    task_log: str = "",
 ) -> str:
     """标题优先级：进行中步骤 / focus → 最新用户提问 → 子 Agent Role。"""
     running_step = next(
@@ -1132,13 +1152,22 @@ def _resolve_agy_live_title(
     latest_user = _extract_latest_agy_user_title(head_text, tail_text)
     if latest_user:
         candidates.append(latest_user)
-    role = _extract_agy_subagent_role(head_text, tail_text, signals)
+    role = str((signals or {}).get("subagent_role") or "").strip()
     if role:
         candidates.append(role)
-    title = _select_progress_task_title(candidates)
+    title = _select_progress_task_title([
+        candidate for candidate in candidates
+        if _localize_progress_label(candidate) not in _GENERIC_SUBAGENT_ROLES
+    ])
     if title != "进行中":
         return title
-    return _format_progress_task_title(_extract_agy_title_from_slice(head_text, tail_text))
+    for obj in _iter_agy_transcript_objects(head_text, tail_text):
+        kinds, message = _agy_transcript_message(obj)
+        if _is_agy_user_message(kinds, message):
+            title, _ = _summarize_subagent_task(message)
+            if title:
+                return title
+    return _summarize_subagent_task(task_log)[0] or "协同任务"
 
 
 def _extract_agy_stage_detail(
@@ -1321,6 +1350,8 @@ def _scan_antigravity_live_progress(now: float) -> list[dict[str, Any]]:
             for path, mt in task_logs
             if now - mt <= float(AGY_TASK_LOG_RECENT_SECONDS)
         ]
+        if signals.get("turn_completed") and not recent_task_logs:
+            continue
 
         # 精准过滤假进行中：已全部收工 / send_message 闲置 / 普通闲聊
         if sub_items and all(str(item.get("status") or "") == "done" for item in sub_items):
@@ -1344,6 +1375,9 @@ def _scan_antigravity_live_progress(now: float) -> list[dict[str, Any]]:
         else:
             started_at = float(updated_at)
 
+        task_head = ""
+        if latest_task_path is not None:
+            task_head, _ = _read_bytes_head_tail(latest_task_path, AGY_TRANSCRIPT_SLICE_BYTES)
         title = _resolve_agy_live_title(
             sub_items=sub_items,
             focus_text=focus_text,
@@ -1351,6 +1385,7 @@ def _scan_antigravity_live_progress(now: float) -> list[dict[str, Any]]:
             tail_text=tail_text,
             conv_id=conv_id,
             signals=signals,
+            task_log=task_head,
         )
 
         running_step = next(
@@ -1366,6 +1401,8 @@ def _scan_antigravity_live_progress(now: float) -> list[dict[str, Any]]:
             detail = _truncate_log_line(_clean_human_title(focus_text), 240)
         elif running_step:
             detail = _truncate_log_line(str(running_step.get("name") or ""), 240)
+        if not detail:
+            detail = _summarize_subagent_task(task_head)[1]
 
         elapsed_seconds = max(0.0, now - float(started_at))
         percent: float | None = None
@@ -1384,6 +1421,7 @@ def _scan_antigravity_live_progress(now: float) -> list[dict[str, Any]]:
         items.append(
             {
                 "id": f"agy-live:{conv_id[:12]}",
+                "_conversation_id": conv_id,
                 "title": title,
                 "executor": "antigravity_subagent",
                 "source": "antigravity_live",
@@ -1498,6 +1536,14 @@ def _active_run_to_progress_item(run: dict[str, Any], now: float) -> dict[str, A
         title = _select_progress_task_title(
             [str(run.get(key) or "") for key in ("title", "task_id", "stage", "role")] + [run_id]
         )
+    detail = str(run.get("detail") or "").strip()
+    if run_id.startswith("subagent:"):
+        if not _is_specific_subagent_title(title):
+            recovered_title, recovered_detail = _summarize_subagent_task(detail or "\n".join(log_tail))
+            title = recovered_title or "协同任务"
+            detail = detail or recovered_detail
+    else:
+        detail = detail or str(run.get("task_id") or "").strip()
     executor = str(run.get("agent") or run.get("executor") or "").strip()
     raw_stage = str(run.get("stage") or run.get("role") or run.get("capability") or "").strip()
     stage = _humanize_progress_stage(raw_stage) if raw_stage else ""
@@ -1509,7 +1555,7 @@ def _active_run_to_progress_item(run: dict[str, Any], now: float) -> dict[str, A
         "status": "running",
         "percent": None,
         "stage": stage,
-        "detail": str(run.get("task_id") or "").strip(),
+        "detail": detail,
         "eta_seconds": run.get("eta_seconds"),
         "sub_items": [],
         "log_tail": log_tail,
@@ -1550,6 +1596,11 @@ def list_progress_items(now: float | None = None) -> dict[str, Any]:
     except Exception:
         active_raw = {"runs": []}
 
+    state = _load_progress_payload(ACTIVE_RUNS_PATH.parent / ".subagent_state.json") or {}
+    bindings = state.get("bindings")
+    if not isinstance(bindings, dict):
+        bindings = {}
+
     known_ids = set(reported_ids)
     for run in active_raw.get("runs") or []:
         if not isinstance(run, dict):
@@ -1574,15 +1625,31 @@ def list_progress_items(now: float | None = None) -> dict[str, Any]:
         scanned = _scan_antigravity_live_progress(ts)
     except Exception:
         scanned = []
+    fallback_by_id = {item["id"]: item for item in fallback_items}
+    merged_ids: set[str] = set()
     for raw_item in scanned:
+        raw_item = dict(raw_item)
+        conv_id = raw_item.pop("_conversation_id", "")
         item_id = str(raw_item.get("id") or "").strip()
-        if not item_id or item_id in known_ids or item_id in reported_ids:
+        run_id = bindings.get(conv_id)
+        bound = fallback_by_id.get(run_id) if isinstance(run_id, str) and run_id.startswith("subagent:") else None
+        if bound:
+            item_id = run_id
+            if item_id in merged_ids:
+                continue
+            merged_ids.add(item_id)
+            raw_item["id"] = item_id
+            if _is_specific_subagent_title(bound["title"]):
+                raw_item["title"] = bound["title"]
+            if bound["detail"]:
+                raw_item["detail"] = bound["detail"]
+        elif not item_id or item_id in known_ids:
             continue
         annotated_agy = _annotate_progress_item(raw_item, ts)
         agy_items.append(annotated_agy)
         known_ids.add(item_id)
 
-    items = reported_items + fallback_items + agy_items
+    items = reported_items + [item for item in fallback_items if item["id"] not in merged_ids] + agy_items
     items.sort(
         key=lambda item: (
             0 if str(item.get("status") or "") == "running" else 1,
@@ -1759,6 +1826,7 @@ def record_subagent_start(
         "run_id": clean_run_id,
         "task_id": clean_role,
         "title": clean_role,
+        "detail": preview_text,
         "agent": "antigravity_subagent",
         "model": clean_model,
         "capability": "subagent",
@@ -2550,6 +2618,7 @@ def _build_scoped_prompt(
     lines.extend([
         "- 禁止修改 docs/04_V2_AI执行大纲与阶段任务清单.md 与 docs/05_AgentHub_智能额度调度总纲.md（由总控统一回写）",
         "- 你是按单执行的 Worker，任务说明已给出完整范围，严禁再去读取 docs/ 大纲与 HANDOFF.md，直接操作目标文件并跑测。",
+        "- 局部自测铁律：完工前仅运行本次改动对应的局部单测或语法检查，严禁在 Worker 内反复跑全量测试套件。",
         "- 后端自测零污染铁律：若需跑接口冒烟或写库测试，必须在结束前清理/回滚所有临时测试数据（会话/案例/日志），严禁在本地开发库留存任何测试脏数据。",
         "- 请使用简体中文汇报完成内容、修改文件列表及实测结果。",
         "",
@@ -3366,7 +3435,11 @@ def _extract_cli_token_usage(
     """提取单次 CLI 的 Token 消耗：Codex 精确值 > 输出 usage JSON > 中英混排估算。"""
     output_text = output_text or ""
     prompt_text = prompt_text or ""
+    model_fields = {}
     if agent_id == "codex":
+        model_match = re.search(r"^model:\s*(\S+)", output_text, re.MULTILINE | re.IGNORECASE)
+        if model_match:
+            model_fields["model"] = model_match.group(1)
         matches = list(_CODEX_TOKENS_USED_RE.finditer(output_text.replace("\r\n", "\n")))
         if matches:
             try:
@@ -3374,7 +3447,9 @@ def _extract_cli_token_usage(
             except ValueError:
                 total = None
             if total is not None:
-                return total, {"total": total, "estimated": False, "source": "codex_stdout"}
+                return total, {
+                    "total": total, "estimated": False, "source": "codex_stdout", **model_fields,
+                }
     else:
         _, usage_dict, model_name = _extract_stream_json_result(output_text)
         if isinstance(usage_dict, dict):
@@ -3425,6 +3500,7 @@ def _extract_cli_token_usage(
             "total": inp + out,
             "estimated": True,
             "source": "estimated",
+            **model_fields,
         }
     return None, None
 
@@ -3620,8 +3696,7 @@ def execute_dispatch(
     }
     if title_is_explicit:
         active_entry["title_is_explicit"] = True
-    if type(eta_seconds) is int and eta_seconds > 0:
-        active_entry["eta_seconds"] = eta_seconds
+    active_entry["eta_seconds"] = _estimate_agent_eta_seconds(target_agent, eta_seconds)
     use_worktree = worktree
     if worktree:
         active_entry["workspace_mode"] = "worktree"
