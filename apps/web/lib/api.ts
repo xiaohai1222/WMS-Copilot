@@ -12,8 +12,10 @@ import type {
   KbDocMeta,
   SessionGroupOut,
   SqlDryRunOut,
+  SqlDryRunScopeContext,
   ThreadMetaOut,
   ThreadStateMessage,
+  UserDataScope,
   UserOut,
   UserRole,
   WorkspaceDatasourceCreateIn,
@@ -248,6 +250,7 @@ export async function adminCreateUser(payload: {
   password: string;
   role: UserRole;
   allowed_tenants?: string[];
+  data_scope?: UserDataScope;
 }): Promise<UserOut> {
   const response = await authFetch(`${AGENT_API_URL}/api/admin/users`, {
     method: "POST",
@@ -266,6 +269,7 @@ export async function adminPatchUser(
     is_active?: boolean;
     password?: string;
     allowed_tenants?: string[];
+    data_scope?: UserDataScope;
   },
 ): Promise<UserOut> {
   const response = await authFetch(`${AGENT_API_URL}/api/admin/users/${userId}`, {
@@ -622,11 +626,23 @@ export async function adminDryRunDatasourceSql(
   workspaceId: number,
   datasourceId: number,
   sql: string,
+  scopeContext?: SqlDryRunScopeContext,
 ): Promise<SqlDryRunOut> {
+  const body: { sql: string; scope_context?: SqlDryRunScopeContext } = { sql };
+  if (scopeContext) {
+    // 兼容旧 tenant_id 与新 tenant_ids：两者可并存，优先透传调用方原样字段
+    body.scope_context = {
+      scope_type: scopeContext.scope_type,
+      warehouse_ids: scopeContext.warehouse_ids,
+      seller_ids: scopeContext.seller_ids,
+      ...(scopeContext.tenant_ids != null ? { tenant_ids: scopeContext.tenant_ids } : {}),
+      ...(scopeContext.tenant_id != null ? { tenant_id: scopeContext.tenant_id } : {}),
+    };
+  }
   const response = await authFetch(`${datasourceBase(workspaceId)}/${datasourceId}/dry-run`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ sql }),
+    body: JSON.stringify(body),
   });
   if (!response.ok) throw new Error(await readErrorMessage(response, "护栏试跑失败"));
   return (await response.json()) as SqlDryRunOut;

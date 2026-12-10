@@ -14,6 +14,7 @@ import type {
   ChatMessage,
   CitationItem,
   TicketPayload,
+  UserRole,
 } from "@/lib/types";
 
 function runMeta(message: AssistantMessage): string {
@@ -38,6 +39,7 @@ function precedingUserQuery(messages: ChatMessage[], index: number): string {
 
 export function MessageList({
   messages,
+  userRole,
   activeCite,
   caseActionBusy = false,
   onCite,
@@ -50,6 +52,7 @@ export function MessageList({
   onCaptureCase,
 }: {
   messages: ChatMessage[];
+  userRole?: UserRole | null;
   activeCite?: number | null;
   caseActionBusy?: boolean;
   onCite: (items: CitationItem[], index: number) => void;
@@ -108,7 +111,7 @@ export function MessageList({
                   }
                 />
               ) : null}
-              <ActivityCapsule message={message} />
+              <ActivityCapsule message={message} userRole={userRole} />
               {message.content ? (
                 <MarkdownMessage
                   content={message.content}

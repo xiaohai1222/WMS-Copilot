@@ -43,6 +43,8 @@ export interface ToolStartData {
   call_id: string;
   tool: string;
   args: Record<string, unknown>;
+  display_label?: string;
+  hidden_details?: boolean;
 }
 
 export interface ToolEndData {
@@ -50,6 +52,8 @@ export interface ToolEndData {
   tool: string;
   duration_ms: number;
   summary: Record<string, unknown>;
+  display_label?: string;
+  hidden_details?: boolean;
 }
 
 export interface CitationsData {
@@ -215,6 +219,8 @@ export interface ToolCallView {
   status: "running" | "done";
   durationMs?: number;
   summary?: Record<string, unknown>;
+  display_label?: string;
+  hidden_details?: boolean;
 }
 
 export type ApprovalDecision = "approve" | "reject" | "edit";
@@ -277,6 +283,13 @@ export type ChatMessage = UserMessage | AssistantMessage;
 
 export type UserRole = "operator" | "developer" | "admin";
 
+export interface UserDataScope {
+  scope_type: "all" | "warehouse" | "seller";
+  tenant_ids: string[];
+  warehouse_ids: string[];
+  seller_ids: string[];
+}
+
 export interface UserOut {
   id: number;
   username: string;
@@ -284,6 +297,7 @@ export interface UserOut {
   role: UserRole;
   is_active: boolean;
   allowed_tenants: string[];
+  data_scope?: UserDataScope;
   created_at: string;
 }
 
@@ -466,6 +480,16 @@ export interface DatasourceHealthCheckOut {
   server_version?: string | null;
   message?: string | null;
   checked_at?: string | null;
+}
+
+/** SQL 试跑数据范围上下文：兼容旧 tenant_id 与新 tenant_ids */
+export interface SqlDryRunScopeContext {
+  scope_type: "all" | "warehouse" | "seller";
+  /** @deprecated 请优先使用 tenant_ids */
+  tenant_id?: string;
+  tenant_ids?: string[];
+  warehouse_ids?: string[];
+  seller_ids?: string[];
 }
 
 export interface SqlDryRunOut {

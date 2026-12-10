@@ -36,6 +36,8 @@ function reduceAssistant(message: AssistantMessage, event: SseEvent): AssistantM
             tool: event.data.tool,
             args: event.data.args,
             status: "running",
+            display_label: event.data.display_label,
+            hidden_details: event.data.hidden_details,
           },
         ],
       };
@@ -50,6 +52,8 @@ function reduceAssistant(message: AssistantMessage, event: SseEvent): AssistantM
                   status: "done" as const,
                   durationMs: event.data.duration_ms,
                   summary: event.data.summary,
+                  display_label: event.data.display_label ?? tool.display_label,
+                  hidden_details: event.data.hidden_details ?? tool.hidden_details,
                 }
               : tool,
           )
@@ -62,6 +66,8 @@ function reduceAssistant(message: AssistantMessage, event: SseEvent): AssistantM
               status: "done" as const,
               durationMs: event.data.duration_ms,
               summary: event.data.summary,
+              display_label: event.data.display_label,
+              hidden_details: event.data.hidden_details,
             },
           ];
       let approval = message.approval;

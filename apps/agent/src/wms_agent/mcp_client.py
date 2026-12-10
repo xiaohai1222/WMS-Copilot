@@ -32,6 +32,34 @@ READ_ONLY_TOOLS: frozenset[str] = frozenset(
 HIGH_RISK_WRITE_TOOLS: frozenset[str] = frozenset({"create_compensation_ticket"})
 DATASOURCE_READ_TOOLS = frozenset({"inspect_datasource_schema", "safe_readonly_query"})
 DATASOURCE_TOOLS = DATASOURCE_READ_TOOLS | {"test_datasource_readonly", "test_datasource_config_readonly"}
+DATASOURCE_CHAT_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_datasource_schema",
+            "description": "查看当前工作区已启用数据源的表和字段。",
+            "parameters": {
+                "type": "object",
+                "properties": {"datasource_id": {"type": "integer"}},
+                "required": ["datasource_id"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "safe_readonly_query",
+            "description": "在当前工作区已启用的数据源执行受账号权限约束的只读 SELECT 查询。",
+            "parameters": {
+                "type": "object",
+                "properties": {"datasource_id": {"type": "integer"}, "sql": {"type": "string"}},
+                "required": ["datasource_id", "sql"],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
 
 
 class MCPToolsetClient:

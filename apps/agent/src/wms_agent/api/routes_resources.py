@@ -378,7 +378,7 @@ async def dry_run_datasource(
         "actor_user_id": admin.id, "actor_username": admin.username,
     }
     if request.scope_context is not None:
-        arguments["scope_context"] = request.scope_context.model_dump()
+        arguments["scope_context"] = request.scope_context.model_dump(exclude_unset=True)
     result, duration_ms = await _call_datasource_tool("safe_readonly_query", arguments)
     guard_code = result.get("guardrail_code") or result.get("error_code")
     allowed = result.get("decision") == "allowed" and result.get("ok") is True

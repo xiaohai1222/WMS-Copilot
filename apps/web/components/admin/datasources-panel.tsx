@@ -59,7 +59,7 @@ const MOCK_PERSPECTIVE_LABEL: Record<MockPerspective, string> = {
 
 interface ScopeContextPayload {
   scope_type: "all" | "warehouse" | "seller";
-  tenant_id: string;
+  tenant_ids: string[];
   warehouse_ids: string[];
   seller_ids: string[];
 }
@@ -695,7 +695,7 @@ function DryRunDrawer({
 }) {
   const [sql, setSql] = useState(DRY_RUN_PRESETS[0].sql);
   const [perspective, setPerspective] = useState<MockPerspective>("off");
-  const [tenantId, setTenantId] = useState("");
+  const [tenantIds, setTenantIds] = useState("");
   const [warehouseIds, setWarehouseIds] = useState("");
   const [sellerIds, setSellerIds] = useState("");
   const [running, setRunning] = useState(false);
@@ -721,11 +721,7 @@ function DryRunDrawer({
 
     let scope_context: ScopeContextPayload | undefined;
     if (perspective !== "off") {
-      const tid = tenantId.trim();
-      if (!tid) {
-        setError("请填写服务商 ID");
-        return;
-      }
+      const tenants = parseCsvList(tenantIds);
       const wh = parseCsvList(warehouseIds);
       const sellers = parseCsvList(sellerIds);
       if (perspective === "warehouse" && wh.length === 0) {
@@ -738,7 +734,7 @@ function DryRunDrawer({
       }
       scope_context = {
         scope_type: perspective,
-        tenant_id: tid,
+        tenant_ids: tenants,
         warehouse_ids: perspective === "warehouse" ? wh : [],
         seller_ids: perspective === "seller" ? sellers : [],
       };
@@ -752,7 +748,11 @@ function DryRunDrawer({
       setResult(out);
       setLastPerspective(perspective);
       if (scope_context) {
-        const bits = [`服务商 ${scope_context.tenant_id}`];
+        const bits = [
+          scope_context.tenant_ids.length
+            ? `服务商 ${scope_context.tenant_ids.join(",")}`
+            : "不限服务商",
+        ];
         if (scope_context.warehouse_ids.length) bits.push(`仓库 ${scope_context.warehouse_ids.join(",")}`);
         if (scope_context.seller_ids.length) bits.push(`卖家 ${scope_context.seller_ids.join(",")}`);
         setLastScopeSummary(bits.join(" · "));
@@ -841,11 +841,11 @@ function DryRunDrawer({
             {perspective !== "off" ? (
               <div className="grid gap-2 sm:grid-cols-2">
                 <label className="block sm:col-span-2">
-                  <span className="mb-1 block text-xs text-muted">服务商 ID</span>
+                  <span className="mb-1 block text-xs text-muted">服务商 ID（逗号分隔，留空不限）</span>
                   <Input
-                    value={tenantId}
-                    onChange={(e) => setTenantId(e.target.value)}
-                    placeholder="例如 SUP-001"
+                    value={tenantIds}
+                    onChange={(e) => setTenantIds(e.target.value)}
+                    placeholder="例如 1001, 1021（留空表示不限服务商）"
                     className="font-mono text-xs"
                   />
                 </label>

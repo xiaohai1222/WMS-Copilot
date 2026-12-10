@@ -30,7 +30,6 @@ from wms_mcp.guardrails import (
     check_query,
     redact_sql,
     resolve_dsn,
-    scope_selects,
     validate_scope_guardrail,
 )
 
@@ -266,7 +265,8 @@ def _query(conn, engine: str, query: CheckedQuery, dry_run: bool, max_rows: int)
         names = [str(column[0]) for column in cur.description]
         safe_names = [DSN_WITH_PASSWORD.sub("[连接串已隐藏]", name) for name in names]
         result["columns"] = list(safe_names)
-        result["masked_columns"] = sorted({safe_names[pos] for pos in query.sensitive_positions})
+        masked_names = {safe_names[pos] for pos in query.sensitive_positions}
+        result["masked_columns"] = sorted(masked_names)
         row_count = 0
         row = first if engine == "postgresql" else cur.fetchone()
         while row is not None:
@@ -275,8 +275,8 @@ def _query(conn, engine: str, query: CheckedQuery, dry_run: bool, max_rows: int)
                 raise GuardrailError("G2_LIMIT_EXCEEDED", "结果行数超过上限", estimated)
             values = [row[name] for name in names] if isinstance(row, dict) else row
             masked = {
-                name: "***" if i in query.sensitive_positions else _clean_value(value)
-                for i, (name, value) in enumerate(zip(safe_names, values))
+                name: "***" if name in masked_names else _clean_value(value)
+                for name, value in zip(safe_names, values)
             }
             encoded = json.dumps(masked, ensure_ascii=False, default=str, allow_nan=False, separators=(",", ":"))
             result["result_bytes"] += len(encoded.encode("utf-8")) + (row_count > 1)
@@ -412,7 +412,7 @@ async def safe_readonly_query(
         normalized = query.audit_sql
         _charge_turn(workspace_id, thread_id)
         scope_rules = shard_rule.get("scope_rules")
-        scoped = scope_context is not None and bool(scope_rules)
+        scoped = scope_context is not None
         if not dry_run and not scoped:
             cache_key = (workspace_id, datasource_id, query.sql, datasource["updated_at"])
         with _state_lock:
@@ -422,14 +422,10 @@ async def safe_readonly_query(
         else:
             def execute(conn):
                 if scoped:
-                    dialect = DIALECTS[engine]
-                    columns = {}
-                    for _, tables, _ in scope_selects(query.sql, dialect):
-                        for table in tables:
-                            key = (table.db, table.name)
-                            if key not in columns:
-                                columns[key] = _scope_columns(conn, datasource, table)
-                    validate_scope_guardrail(query.sql, columns, scope_rules, scope_context, dialect=dialect)
+                    validate_scope_guardrail(
+                        query.sql, {}, scope_rules, scope_context, dialect=DIALECTS[engine],
+                        load_columns=lambda table: _scope_columns(conn, datasource, table),
+                    )
                 return _query(conn, engine, query, dry_run, max_rows)
 
             result = await _run(datasource, execute)

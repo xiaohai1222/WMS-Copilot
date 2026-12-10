@@ -66,6 +66,22 @@ def _format_sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
+def _chat_event_data(event: str, data: dict[str, Any], role: str) -> dict[str, Any]:
+    if role in ("admin", "developer") or event not in ("tool_start", "tool_end"):
+        return data
+    visible = {
+        "call_id": data["call_id"],
+        "tool": data["tool"],
+        "display_label": "正在核查业务数据" if event == "tool_start" else "业务数据核查完成",
+        "hidden_details": True,
+        "args": {},
+    }
+    if event == "tool_end":
+        visible["duration_ms"] = data.get("duration_ms", 0)
+        visible["summary"] = {"ok": (data.get("summary") or {}).get("ok") is True}
+    return visible
+
+
 def _extract_interrupt_payload(updates_chunk: dict[str, Any]) -> dict[str, Any] | None:
     """从 LangGraph updates 流块中提取 __interrupt__ 暂停数据。"""
     interrupts = updates_chunk.get("__interrupt__")
@@ -473,6 +489,8 @@ def create_app() -> FastAPI:
                 "allowed_tenants": operator.allowed_tenants,
                 "workspace_id": workspace_id,
                 "user_id": operator.user_id,
+                "user_role": operator.role,
+                "data_scope": operator.data_scope,
                 "bypass_l1": bool(req.bypass_l1),
             }
 
@@ -491,7 +509,7 @@ def create_app() -> FastAPI:
                             ev = payload.get("event")
                             dt = payload.get("data")
                             if isinstance(ev, str) and isinstance(dt, dict):
-                                yield _format_sse(ev, dt)
+                                yield _format_sse(ev, _chat_event_data(ev, dt, operator.role))
                         elif mode_name == "updates" and isinstance(payload, dict):
                             intr = _extract_interrupt_payload(payload)
                             if intr is not None and not interrupted:
@@ -630,7 +648,10 @@ def create_app() -> FastAPI:
         base_config: dict[str, Any] = {
             "configurable": {"thread_id": req.thread_id},
             "run_name": "wms_copilot_chat_resume",
-            "metadata": {"thread_id": req.thread_id, "trace_id": trace_id, "decision": req.decision},
+            "metadata": {
+                "thread_id": req.thread_id, "trace_id": trace_id,
+                "decision": req.decision, "user_role": operator.role,
+            },
         }
 
         # 前置核验 Checkpointer 中的权威挂起提案与操作人权限（P1-#1 收口）
@@ -730,7 +751,7 @@ def create_app() -> FastAPI:
                             ev = payload.get("event")
                             dt = payload.get("data")
                             if isinstance(ev, str) and isinstance(dt, dict):
-                                yield _format_sse(ev, dt)
+                                yield _format_sse(ev, _chat_event_data(ev, dt, operator.role))
 
                 final_state = await graph.aget_state(run_config)
                 final_vals = dict(final_state.values or {}) if final_state else {}

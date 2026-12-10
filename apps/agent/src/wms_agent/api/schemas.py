@@ -148,6 +148,14 @@ class ChatGroupUpdateRequest(BaseModel):
     sort_order: int | None = None
 
 
+class UserDataScope(BaseModel):
+    scope_type: Literal["all", "warehouse", "seller"] = "all"
+    tenant_ids: list[str] = Field(default_factory=list)
+    tenant_id: str | None = None
+    warehouse_ids: list[str] = Field(default_factory=list)
+    seller_ids: list[str] = Field(default_factory=list)
+
+
 class AdminCreateUserRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -156,6 +164,7 @@ class AdminCreateUserRequest(BaseModel):
     password: str = Field(min_length=6, max_length=128)
     role: UserRole
     allowed_tenants: list[str] = Field(default_factory=list)
+    data_scope: UserDataScope | None = None
 
     @field_validator("password")
     @classmethod
@@ -171,6 +180,7 @@ class AdminUpdateUserRequest(BaseModel):
     is_active: bool | None = None
     password: str | None = Field(default=None, min_length=6, max_length=128)
     allowed_tenants: list[str] | None = None
+    data_scope: UserDataScope | None = None
 
     @field_validator("password")
     @classmethod
@@ -352,7 +362,8 @@ class DatasourceHealthCheckOut(BaseModel):
 
 class SqlDryRunScopeContext(BaseModel):
     scope_type: Literal["all", "warehouse", "seller"]
-    tenant_id: str
+    tenant_id: str | None = None
+    tenant_ids: list[str] = Field(default_factory=list)
     warehouse_ids: list[str]
     seller_ids: list[str]
 

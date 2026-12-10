@@ -55,6 +55,8 @@ class AgentState(TypedDict, total=False):
     l1_hit_case: dict[str, Any] | None
     operator_id: str
     allowed_tenants: list[str]
+    user_role: str
+    data_scope: dict[str, Any]
 
     # 路由决策与显式写操作意图门控
     route_intent: str          # rule_only | ops_diagnose

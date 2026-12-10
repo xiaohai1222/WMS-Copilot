@@ -15,6 +15,7 @@ from psycopg.errors import UniqueViolation
 from wms_agent.api.auth import (
     ACCESS_TOKEN_COOKIE_NAME,
     AuthenticatedUser,
+    normalize_data_scope,
     normalize_tenants,
     require_admin_user,
     require_chat_user,
@@ -411,7 +412,7 @@ async def auth_login(req: LoginRequest, response: Response) -> dict[str, Any]:
     row = await db.fetch_one(
         """
         SELECT id, username, display_name, password_hash, role, is_active,
-               allowed_tenants, created_at, token_version
+               allowed_tenants, created_at, token_version, data_scope
         FROM users
         WHERE username = %s
         LIMIT 1
@@ -470,7 +471,7 @@ async def auth_register(req: RegisterRequest, response: Response) -> dict[str, A
                 """
                 INSERT INTO users (username, display_name, password_hash, role, is_active, allowed_tenants)
                 VALUES (%s, %s, %s, 'operator', TRUE, '[]'::jsonb)
-                RETURNING id, username, display_name, role, is_active, allowed_tenants, created_at, token_version
+                RETURNING id, username, display_name, role, is_active, allowed_tenants, created_at, token_version, data_scope
                 """,
                 (username, display_name, pw_hash),
             )
@@ -933,7 +934,7 @@ async def admin_list_users(
 ) -> dict[str, Any]:
     rows = await db.fetch_all(
         """
-        SELECT id, username, display_name, role, is_active, allowed_tenants, created_at, token_version
+        SELECT id, username, display_name, role, is_active, allowed_tenants, created_at, token_version, data_scope
         FROM users
         ORDER BY id ASC
         """
@@ -949,17 +950,21 @@ async def admin_create_user(
     username = req.username.strip()
     display_name = req.display_name.strip()
     tenants = normalize_tenants(req.allowed_tenants)
+    data_scope = normalize_data_scope(req.data_scope.model_dump() if req.data_scope else None)
     pw_hash = hash_password(req.password)
 
     def _create_tx(conn: Connection[Any]) -> dict[str, Any]:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO users (username, display_name, password_hash, role, is_active, allowed_tenants)
-                VALUES (%s, %s, %s, %s, TRUE, %s::jsonb)
-                RETURNING id, username, display_name, role, is_active, allowed_tenants, created_at, token_version
+                INSERT INTO users (username, display_name, password_hash, role, is_active, allowed_tenants, data_scope)
+                VALUES (%s, %s, %s, %s, TRUE, %s::jsonb, %s::jsonb)
+                RETURNING id, username, display_name, role, is_active, allowed_tenants, created_at, token_version, data_scope
                 """,
-                (username, display_name, pw_hash, req.role, json.dumps(tenants, ensure_ascii=False)),
+                (
+                    username, display_name, pw_hash, req.role,
+                    json.dumps(tenants, ensure_ascii=False), json.dumps(data_scope, ensure_ascii=False),
+                ),
             )
             row = cur.fetchone()
             assert row is not None
@@ -1063,6 +1068,9 @@ async def admin_update_user(
             if "allowed_tenants" in fields_set and req.allowed_tenants is not None:
                 set_clauses.append("allowed_tenants = %s::jsonb")
                 params.append(json.dumps(normalize_tenants(req.allowed_tenants), ensure_ascii=False))
+            if req.data_scope is not None:
+                set_clauses.append("data_scope = %s::jsonb")
+                params.append(json.dumps(normalize_data_scope(req.data_scope.model_dump()), ensure_ascii=False))
             if new_pw_hash is not None:
                 set_clauses.append("password_hash = %s")
                 params.append(new_pw_hash)
@@ -1077,7 +1085,7 @@ async def admin_update_user(
                 UPDATE users
                 SET {', '.join(set_clauses)}
                 WHERE id = %s
-                RETURNING id, username, display_name, role, is_active, allowed_tenants, created_at, token_version
+                RETURNING id, username, display_name, role, is_active, allowed_tenants, created_at, token_version, data_scope
                 """,
                 [*params, user_id],
             )

@@ -616,6 +616,40 @@ def test_g5_alias_and_expression_of_sensitive_columns_are_masked():
     assert q.sensitive_positions == frozenset({0})
 
 
+@pytest.mark.parametrize("engine", ["postgresql", "mysql"])
+def test_g5_sensitive_column_words_are_masked(monkeypatch, engine):
+    monkeypatch.setattr(safe_db, "_explain", lambda cur, engine, sql: 1)
+    sensitive = [
+        "bindPhone", "apiToken", "orderTokenJson", "address1", "agency_mobile", "defaultPassword",
+        "contactTEL", "office telephone", "contactEmail", "backupPasswd", "appPwd", "appSecret",
+        "backupApiKey", "idCardNumber", "bank_card_no", "integrationCredential", "signingPrivateKey",
+        "recipientCity", "consigneeName", "identity2IDCARD", "customerName", "internalMemo",
+    ]
+    ordinary = ["status", "stockSku", "hotel", "tokenized", "addressable"]
+    names = sensitive + ordinary
+    quote = '"' if engine == "postgresql" else "`"
+    projections = ", ".join(f"{quote}{name}{quote}" for name in names)
+    query = run_check(
+        f"SELECT {projections} FROM wms_orders WHERE order_no = 'SO1' LIMIT 1",
+        engine=engine, sensitive=["Internal Memo"],
+    )
+    conn = _fake_query_conn(names, [tuple("fixture" for _ in names)])
+    result = safe_db._query(conn, engine, query, False, 50)
+    assert result["masked_columns"] == sorted(sensitive)
+    assert result["rows"] == [{**dict.fromkeys(sensitive, "***"), **dict.fromkeys(ordinary, "fixture")}]
+
+
+def test_g5_duplicate_result_label_keeps_sensitive_value_masked(monkeypatch):
+    monkeypatch.setattr(safe_db, "_explain", lambda cur, engine, sql: 1)
+    query = run_check(
+        'SELECT "bindPhone" AS label, status AS label FROM wms_orders WHERE order_no = \'SO1\' LIMIT 1',
+    )
+    conn = _fake_query_conn(["label", "label"], [{"label": "fixture-phone"}])
+    result = safe_db._query(conn, "postgresql", query, False, 50)
+    assert result["masked_columns"] == ["label"]
+    assert result["rows"] == [{"label": "***"}]
+
+
 @pytest.mark.parametrize("scheme", ["postgresql", "mysql", "MySQL+PyMySQL"])
 def test_g5_connection_string_in_values_and_columns_is_hidden(monkeypatch, scheme):
     monkeypatch.setattr(safe_db, "_explain", lambda cur, engine, sql: 1)
@@ -1200,7 +1234,7 @@ def test_normalize_col_name(name):
 
 @pytest.mark.parametrize(("perspective", "predicate", "allowed"), [
     ("all", "d.account_key = 7", True),
-    ("all", "d.account_key IN (7)", False),
+    ("all", "d.account_key IN (7)", True),
     ("all", "d.account_key = 8", False),
     ("warehouse", "d.account_key = 7 AND d.warehouse_id IN (11, 12)", True),
     ("warehouse", "d.account_key = 7 AND 11 = d.stockwarehouseid", True),
@@ -1242,6 +1276,55 @@ def test_scope_checks_each_join_source():
     validate_scope_guardrail(sql + " AND b.account_key = 7", SCOPE_COLUMNS, SCOPE_RULES, context)
 
 
+@pytest.mark.parametrize(("predicate", "allowed"), [
+    ("account_key = 't-east'", True),
+    ("account_key IN ('t-east', 't-west', 't-legacy')", True),
+    ("account_key = 't-west' OR account_key = 't-legacy'", True),
+    ("account_key IN ('t-east', 't-outside')", False),
+    ("account_key = 't-outside'", False),
+    ("account_key = 't-east' OR warehouse_id = 11", False),
+    ("account_key IN (SELECT 't-east')", False),
+    ("warehouse_id = 11", False),
+])
+def test_multi_tenant_scope_merges_legacy_id(predicate, allowed):
+    sql = f"SELECT warehouse_id FROM scope_demo WHERE {predicate} LIMIT 1"
+    context = {"scope_type": "all", "tenant_ids": ["t-east", "t-west"], "tenant_id": "t-legacy"}
+    if allowed:
+        validate_scope_guardrail(sql, SCOPE_COLUMNS, SCOPE_RULES, context)
+    else:
+        with pytest.raises(GuardrailError, match="WHERE"):
+            validate_scope_guardrail(sql, SCOPE_COLUMNS, SCOPE_RULES, context)
+
+
+@pytest.mark.parametrize(("scope_type", "ids_key", "ids", "predicate"), [
+    ("warehouse", "warehouse_ids", ["11"], "warehouse_id = 11"),
+    ("seller", "seller_ids", ["demo"], "merchant_key = 'demo'"),
+])
+def test_warehouse_and_seller_cannot_use_an_empty_scope(scope_type, ids_key, ids, predicate):
+    sql = f"SELECT account_key FROM scope_demo WHERE {predicate} LIMIT 1"
+    context = {"scope_type": scope_type, "tenant_ids": [], ids_key: ids}
+    validate_scope_guardrail(sql, SCOPE_COLUMNS, SCOPE_RULES, context)
+    with pytest.raises(GuardrailError, match="授权范围不能为空"):
+        validate_scope_guardrail(sql, {}, SCOPE_RULES, {**context, ids_key: []})
+
+
+@pytest.mark.parametrize("invalid_ids", ["t-east", [None], [""], [True]])
+def test_invalid_tenant_ids_do_not_unlock_global_scope(invalid_ids):
+    with pytest.raises(GuardrailError, match="租户授权范围"):
+        validate_scope_guardrail(
+            "SELECT warehouse_id FROM scope_demo WHERE warehouse_id = 11", SCOPE_COLUMNS, SCOPE_RULES,
+            {"scope_type": "all", "tenant_ids": invalid_ids},
+        )
+
+
+def test_multi_tenant_scope_requires_a_configured_tenant_column():
+    with pytest.raises(GuardrailError, match="租户隔离列"):
+        validate_scope_guardrail(
+            "SELECT warehouse_id FROM scope_demo WHERE warehouse_id = 11",
+            {"scope_demo": ["warehouse_id"]}, SCOPE_RULES, {"scope_type": "all", "tenant_ids": ["t-east"]},
+        )
+
+
 @pytest.mark.parametrize("engine", ["mysql", "postgresql"])
 async def test_scope_columns_cache_for_query_and_dry_run(monkeypatch, engine):
     dsn = PG_DSN if engine == "postgresql" else "mysql://reader@db.example.test/demo"
@@ -1272,6 +1355,9 @@ async def test_scope_columns_cache_for_query_and_dry_run(monkeypatch, engine):
     sql = "SELECT account_key FROM scope_demo WHERE account_key = 7 LIMIT 1"
     context = {**SCOPE_CONTEXT, "scope_type": "all"}
     assert (await safe_db.safe_readonly_query(1, 7, sql))["ok"]
+    global_context = {"scope_type": "all", "tenant_ids": []}
+    global_sql = "SELECT account_key FROM scope_demo WHERE warehouse_id = 11 LIMIT 1"
+    assert (await safe_db.safe_readonly_query(1, 7, global_sql, scope_context=global_context))["ok"]
     assert not metadata_reads
     assert (await safe_db.safe_readonly_query(1, 7, sql, scope_context=context))["ok"]
     now[0] += 599
@@ -1280,7 +1366,7 @@ async def test_scope_columns_cache_for_query_and_dry_run(monkeypatch, engine):
     assert blocked["guardrail_code"] == "G2_SCOPE_REQUIRED"
     assert audit_field(harness, "decision") == "blocked"
     assert len(metadata_reads) == 1
-    assert executions == [False, False, True]
+    assert executions == [False, False, False, True]
     now[0] += 1
     assert (await safe_db.safe_readonly_query(1, 7, sql, scope_context=context))["ok"]
     assert len(metadata_reads) == 2

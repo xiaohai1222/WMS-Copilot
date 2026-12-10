@@ -10,6 +10,7 @@ import { Composer } from "@/components/chat/composer";
 import { MessageList } from "@/components/chat/message-list";
 import { WelcomePanel } from "@/components/chat/welcome-panel";
 import { InspectorPanel } from "@/components/inspector/inspector-panel";
+import { useAuth } from "@/components/providers/auth-provider";
 import { useShellChrome } from "@/components/providers/shell-chrome";
 import { useWorkbenchState } from "@/components/providers/workbench-state";
 import {
@@ -41,6 +42,7 @@ function persistInspectorWidth(width: number) {
 
 export function Workbench() {
   const desk = useWorkbenchState();
+  const { user } = useAuth();
   const shell = useShellChrome();
   const setInspectorOpen = shell.setInspectorOpen;
   const [focus, setFocus] = useState<{ items: CitationItem[]; index: number } | null>(null);
@@ -194,6 +196,7 @@ export function Workbench() {
         ) : (
           <MessageList
             messages={messages}
+            userRole={user?.role}
             caseActionBusy={caseActionBusy}
             onCite={openCitation}
             onCiteHover={hoverCitation}

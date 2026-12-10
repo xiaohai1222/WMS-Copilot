@@ -23,6 +23,14 @@ SENSITIVE_COLUMNS = frozenset({
     "phone", "mobile", "tel", "recipient_name", "customer_name", "address",
     "id_card", "password", "password_hash", "api_key", "secret", "token", "dsn_ref",
 })
+SENSITIVE_ROOTS = frozenset({
+    "phone", "mobile", "tel", "telephone", "address", "email", "password", "passwd", "pwd",
+    "secret", "token", "apikey", "idcard", "bankcard", "credential", "privatekey", "recipient", "consignee",
+})
+SENSITIVE_COMPOUNDS = {("api", "key"), ("id", "card"), ("bank", "card"), ("private", "key")}
+COLUMN_WORD_BOUNDARIES = re.compile(
+    r"[_\s\d]+|(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])"
+)
 PRIVATE_TABLES = frozenset({"workspace_datasources", "db_query_audit_logs", "users", "schema_migrations", "pg_user", "pg_roles"})
 SYSTEM_SCHEMAS = frozenset({"pg_catalog", "information_schema", "mysql", "performance_schema", "sys"})
 SAFE_FUNCTIONS = frozenset({
@@ -135,6 +143,14 @@ def normalize_col_name(col: str) -> str:
     return re.sub(r'[_\s]+', '', col.strip()).lower()
 
 
+def _is_sensitive_column(name: str, sensitive_columns: set[str]) -> bool:
+    if normalize_col_name(name) in sensitive_columns:
+        return True
+    words = COLUMN_WORD_BOUNDARIES.split(name)
+    words = [word.casefold() for word in words if word]
+    return not SENSITIVE_ROOTS.isdisjoint(words) or not SENSITIVE_COMPOUNDS.isdisjoint(zip(words, words[1:]))
+
+
 def scope_selects(sql: str, dialect: str | None = None):
     statements = _parse(sql, dialect)
     if len(statements) != 1 or not isinstance(statements[0], exp.Select):
@@ -149,12 +165,12 @@ def scope_selects(sql: str, dialect: str | None = None):
             yield scope.expression, tables, len(sources) == 1
 
 
-def _matches_scope(predicate, table, columns, values, allow_unqualified, allow_in, dialect):
+def _matches_scope(predicate, table, columns, values, allow_unqualified, dialect):
     predicate = predicate.unnest()
     if isinstance(predicate, (exp.And, exp.Or)):
         combine = all if isinstance(predicate, exp.Or) else any
         return combine(
-            _matches_scope(part, table, columns, values, allow_unqualified, allow_in, dialect)
+            _matches_scope(part, table, columns, values, allow_unqualified, dialect)
             for part in (predicate.left, predicate.right)
         )
     if isinstance(predicate, exp.EQ):
@@ -162,7 +178,7 @@ def _matches_scope(predicate, table, columns, values, allow_unqualified, allow_i
         if isinstance(value, exp.Column):
             column, value = value, column
         operands = [value]
-    elif allow_in and isinstance(predicate, exp.In) and not predicate.args.get("query"):
+    elif isinstance(predicate, exp.In) and not predicate.args.get("query"):
         column, operands = predicate.this.unnest(), predicate.expressions
     else:
         return False
@@ -179,17 +195,33 @@ def _matches_scope(predicate, table, columns, values, allow_unqualified, allow_i
     return bool(operands) and all(isinstance(value, exp.Literal) and value.this in values for value in operands)
 
 
-def validate_scope_guardrail(sql, table_columns_map, scope_rules, scope_context, *, dialect=None):
-    if scope_context is None or not scope_rules:
+def validate_scope_guardrail(sql, table_columns_map, scope_rules, scope_context, *, dialect=None, load_columns=None):
+    if scope_context is None:
         return
     code = "G2_SCOPE_REQUIRED"
     scope_type = scope_context.get("scope_type")
     if scope_type not in ("all", "warehouse", "seller"):
         raise GuardrailError(code, "查询视角无效")
 
-    dimensions = ["tenant"] if scope_type == "all" else ["tenant", scope_type]
+    labels = {"tenant": "租户", "warehouse": "仓库", "seller": "卖家"}
+    dimensions = {}
+    for dimension in ("tenant",) if scope_type == "all" else ("tenant", scope_type):
+        ids = scope_context.get(f"{dimension}_ids", [])
+        if not isinstance(ids, list):
+            raise GuardrailError(code, f"{labels[dimension]}授权范围格式无效")
+        if dimension == "tenant" and scope_context.get("tenant_id") not in (None, ""):
+            ids = [*ids, scope_context["tenant_id"]]
+        if any(type(value) not in (int, str) or not str(value).strip() for value in ids):
+            raise GuardrailError(code, f"{labels[dimension]}授权范围包含无效 ID")
+        if ids:
+            dimensions[dimension] = {str(value) for value in ids}
+        elif dimension != "tenant":
+            raise GuardrailError(code, f"{labels[dimension]}授权范围不能为空")
+    if not dimensions:
+        return
+
     aliases = {
-        dimension: {normalize_col_name(name) for name in scope_rules.get(f"{dimension}_cols", [])}
+        dimension: {normalize_col_name(name) for name in (scope_rules or {}).get(f"{dimension}_cols", [])}
         for dimension in dimensions
     }
     try:
@@ -201,9 +233,11 @@ def validate_scope_guardrail(sql, table_columns_map, scope_rules, scope_context,
                     raise GuardrailError(code, "隔离查询不支持在表别名中重命名列")
                 key = (table.db, table.name)
                 columns = table_columns_map.get(key, table_columns_map.get(".".join(filter(None, key))))
+                if columns is None and load_columns is not None:
+                    columns = table_columns_map[key] = load_columns(table)
                 if not columns:
                     raise GuardrailError(code, "无法确认查询表的隔离列")
-                for dimension in dimensions:
+                for dimension, values in dimensions.items():
                     actual = {
                         name if dialect == "postgres" else name.lower()
                         for name in columns if normalize_col_name(name) in aliases[dimension]
@@ -211,15 +245,13 @@ def validate_scope_guardrail(sql, table_columns_map, scope_rules, scope_context,
                     if not actual:
                         if dimension == "seller":
                             raise GuardrailError(code, "卖家视角禁止查询无卖家隔离列的纯仓管表")
-                        continue
-                    allow_in = dimension != "tenant"
-                    ids = scope_context.get(f"{dimension}_ids", []) if allow_in else [scope_context.get(f"{dimension}_id")]
-                    values = {str(value) for value in (ids or []) if type(value) in (int, str)}
+                        if dimension == "warehouse" and "tenant" in dimensions:
+                            continue
+                        raise GuardrailError(code, f"无法确认查询表的{labels[dimension]}隔离列")
                     if where is None or not _matches_scope(
-                        where.this, table, actual, values, allow_unqualified, allow_in, dialect,
+                        where.this, table, actual, values, allow_unqualified, dialect,
                     ):
-                        label = {"tenant": "租户", "warehouse": "仓库", "seller": "卖家"}[dimension]
-                        raise GuardrailError(code, f"WHERE 必须限定在授权的{label}范围内")
+                        raise GuardrailError(code, f"WHERE 必须限定在授权的{labels[dimension]}范围内")
     except (SqlglotError, RecursionError, ValueError, OverflowError):
         raise GuardrailError(code, "无法确认查询的隔离范围") from None
 
@@ -375,14 +407,14 @@ def check_query(sql: str, engine: str, max_rows: int, rules: dict, sensitive_col
         if not isinstance(value, exp.Literal) or not value.is_int or not 1 <= int(value.this) <= min(max_rows, 50):
             raise GuardrailError("G2_LIMIT_EXCEEDED", "LIMIT 缺失或超出数据源行数上限")
         _check_shards(tree, rules)
-        sensitive = SENSITIVE_COLUMNS | {name.casefold() for name in sensitive_columns}
+        sensitive = {normalize_col_name(name) for name in SENSITIVE_COLUMNS.union(sensitive_columns)}
         positions = {
             idx for idx, projection in enumerate(tree.expressions)
-            if projection.alias_or_name.casefold() in sensitive
-            or any(column.name.casefold() in sensitive for column in projection.find_all(exp.Column))
+            if _is_sensitive_column(projection.alias_or_name, sensitive)
+            or any(_is_sensitive_column(column.name, sensitive) for column in projection.find_all(exp.Column))
         }
         if sum(1 for _ in tree.find_all(exp.Select)) > 1 and any(
-            column.name.casefold() in sensitive for column in tree.find_all(exp.Column)
+            _is_sensitive_column(column.name, sensitive) for column in tree.find_all(exp.Column)
         ):
             positions.update(range(len(tree.expressions)))
         return CheckedQuery(

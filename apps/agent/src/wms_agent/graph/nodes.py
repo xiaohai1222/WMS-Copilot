@@ -21,7 +21,7 @@ from langgraph.types import interrupt
 from wms_agent.config import settings
 from wms_agent.db import db
 from wms_agent.graph.state import AgentState
-from wms_agent.mcp_client import mcp_client
+from wms_agent.mcp_client import DATASOURCE_CHAT_TOOL_SCHEMAS, DATASOURCE_READ_TOOLS, mcp_client
 from wms_agent.observability import log_event
 from wms_agent.rag.case_retriever import (
     check_case_capture_suggestion,
@@ -108,6 +108,11 @@ _OPS_KEYWORD_HINTS = (
     "历史工单",
     "快照偏差",
     "仓库库存",
+    "数据源",
+    "入库统计",
+    "出库统计",
+    "库存统计",
+    "订单统计",
 )
 
 
@@ -373,13 +378,13 @@ async def router_node(state: AgentState) -> dict[str, Any]:
 
 
 # ============================================================
-# Node 2: diagnose_agent_node（仅挂载 5 个只读 MCP 工具的 ReAct 排障）
+# Node 2: diagnose_agent_node（通过只读 MCP 工具排障）
 # ============================================================
 _DIAGNOSE_SYSTEM_PROMPT = """你是跨境云仓智能运维 Copilot（WMS-Copilot）的只读排障引擎。
 你的唯一职责是：按需调用【只读 MCP 业务工具】收集客观数据事实。
 
 严格约束：
-1. 你只有 6 个只读查询工具（get_order_detail, get_inventory_ledger, get_billing_diff, get_logistics_tracking, list_related_tickets, get_operation_logs）。
+1. 只使用本次绑定的只读查询工具。
 2. 严禁臆造任何订单状态、金额、SKU、轨迹节点、操作日志或天数；一切以工具真实返回为准。
 3. 工具调用要精准克制，不要调用与问题无关的工具：
    - 问订单状态、外部单号、SKU 映射、租户余额、热表查不到/归档单 -> 调 get_order_detail(order_no=...)
@@ -401,12 +406,43 @@ async def diagnose_agent_node(
     )
 
     read_schemas = await mcp_client.list_read_only_tool_schemas()
+    workspace_id = state.get("workspace_id")
+    scope_context = state.get("data_scope")
+    datasources: dict[int, dict[str, Any]] = {}
+    if workspace_id is not None and state.get("user_id") is not None and scope_context is not None:
+        rows = await db.fetch_all(
+            """
+            SELECT id, name, engine, sharding_rules FROM workspace_datasources
+            WHERE workspace_id = %s AND is_active = TRUE
+            ORDER BY id
+            """,
+            (workspace_id,),
+        )
+        datasources = {
+            row["id"]: {
+                "id": row["id"],
+                "name": row["name"],
+                "engine": row["engine"],
+                "sharding_rules": row["sharding_rules"] or {},
+            }
+            for row in rows
+        }
+    system_prompt = _DIAGNOSE_SYSTEM_PROMPT
+    if datasources:
+        system_prompt += (
+            "\n\n【当前工作区已启用的数据源】\n"
+            + json.dumps(list(datasources.values()), ensure_ascii=False)
+            + "\n工作区业务数据优先从适用的数据源查证。先查看表和字段，再用对应数据库方言编写只读 SELECT。"
+            "按分表规则及其中的 scope_rules，在每个相关表上添加账号范围的精确过滤条件。"
+            "\n【账号数据范围】\n" + json.dumps(scope_context, ensure_ascii=False)
+        )
+        read_schemas = [*read_schemas, *DATASOURCE_CHAT_TOOL_SCHEMAS]
     llm = _build_llm(streaming=False, temperature=0.0, max_tokens=256).bind_tools(read_schemas)
 
     query = state["user_query"]
     allowed_tenants = list(state.get("allowed_tenants") or [])
     convo: list[Any] = [
-        SystemMessage(content=_DIAGNOSE_SYSTEM_PROMPT),
+        SystemMessage(content=system_prompt),
         HumanMessage(content=query),
     ]
 
@@ -427,6 +463,25 @@ async def diagnose_agent_node(
         tool_name: str, tool_args: dict[str, Any]
     ) -> tuple[dict[str, Any], int]:
         try:
+            if tool_name in DATASOURCE_READ_TOOLS:
+                datasource_id = tool_args.get("datasource_id")
+                if type(datasource_id) is not int or datasource_id not in datasources:
+                    return {"ok": False, "message": "该数据源未在当前工作区启用。"}, 1
+                arguments = {"workspace_id": workspace_id, "datasource_id": datasource_id}
+                if tool_name == "safe_readonly_query":
+                    sql = tool_args.get("sql")
+                    if not isinstance(sql, str) or not sql.strip():
+                        return {"ok": False, "message": "缺少有效的只读查询语句。"}, 1
+                    arguments.update(
+                        sql=sql,
+                        actor_user_id=state.get("user_id"),
+                        actor_username=state.get("operator_id"),
+                        thread_id=state.get("thread_id"),
+                        source="mcp",
+                        scope_context=scope_context,
+                    )
+                summary, duration_ms = await mcp_client.call_datasource_tool(tool_name, arguments)
+                return {**summary, "datasource_name": datasources[datasource_id]["name"]}, duration_ms
             summary, duration_ms = await mcp_client.call_tool(
                 tool_name, tool_args, allow_write=False
             )
@@ -1077,7 +1132,6 @@ _SYNTHESIZE_SYSTEM_PROMPT = """你是「跨境云仓智能运维 Copilot（WMS-C
    - 重复扣费请说：“系统重复扣了 2 次包材费”（不要写 `charge_count = 2` 或“缺少幂等键”）；
    - 半年老单请说：“超过 6 个月的历史订单已自动归档，常规订单列表默认不展示”（不要写“热表/冷表/归档表”）；
    - 仓位快照少计请说：“历史仓位明细记录不完整，导致系统快照少计了部分库存与体积”（不要写 `raw_bin_detail` 截断）；
-   - （仅当用户明确追问表名、数据来源或后台模块归属时，才可在对应说明中据实给出。）
 2. **严禁泄露内部函数名**：绝不出现 `create_compensation_ticket`、`trigger_track_resync`、`get_order_detail`、`get_billing_diff`、`get_logistics_tracking`、`get_inventory_ledger`、`list_related_tickets`、`get_operation_logs`。
 3. **英文枚举全译中文**：禁止裸甩未解释的英文状态/工单枚举，统一译成中文主语（如“待审核”“未绑定仓内货号”“账单调账工单”“物流赔付工单”“仓位快照补数核销工单”“延误停滞”“已妥投签收”）。
 4. **客观事实零编造**：业务单号、货号、承运商、仓库号及精确金额、件数、体积、天数必须严格按事实原文保留，绝不编造；若未真正落库工单，严禁宣称“已创建工单”或“已退款”。
@@ -1099,6 +1153,51 @@ _SYNTHESIZE_SYSTEM_PROMPT = """你是「跨境云仓智能运维 Copilot（WMS-C
    - **运营操作**：具体核对点或后台操作路径；
    - **人工审批**：说明是否需要提交审批、已驳回或无需建单；
    - **客服话术**：另起一段，把可直接发给卖家的回复单独放进一段 `>` 引用块中，方便前端一键复制。"""
+
+
+_OPERATOR_SYNTHESIS_RULE = (
+    "\n【运营视图】所有段落均禁止输出 SQL、数据源名、数据库表名和字段名。"
+    "即使用户要求查看，也只能用中文业务含义说明查证结果。"
+)
+_TECHNICAL_SYNTHESIS_RULE = (
+    "\n【技术视图】先给业务结论；有助于复核时，可附上工具证据中简要的数据源、表和关键字段线索。"
+)
+_SQL_ANSWER_RE = re.compile(
+    r"```(?:sql|mysql|postgresql|tsql)\b|\bSELECT\b[\s\S]*?\bFROM\b"
+    r"|(?:^|[`\n])\s*(?:SELECT|EXPLAIN|SHOW\s+(?:TABLES|COLUMNS)|INSERT\s+INTO|DELETE\s+FROM)\s",
+    re.IGNORECASE,
+)
+_OPERATOR_RETRY_ANSWER = "> 当前排查结果暂时无法汇总。请稍后重试，或在业务后台核查相关记录。"
+
+
+def _hide_operator_technical_details(answer: str, state: AgentState) -> str:
+    """校验完整答复，防止跨多个模型输出片段的语句或标识符提前送达客户端。"""
+    if _SQL_ANSWER_RE.search(answer):
+        return _OPERATOR_RETRY_ANSWER
+
+    identifiers = {"orders_archive", "charge_count", "raw_bin_detail"}
+    for trace in state.get("tool_traces") or []:
+        if trace.get("tool") not in DATASOURCE_READ_TOOLS:
+            continue
+        summary = trace.get("summary") or {}
+        identifiers.update(
+            name for name in (summary.get("datasource_name"),) if isinstance(name, str) and name
+        )
+        for column in summary.get("columns") or []:
+            if isinstance(column, str) and column:
+                identifiers.add(column)
+            elif isinstance(column, dict):
+                identifiers.update(
+                    name for name in (column.get("table_name"), column.get("column_name"))
+                    if isinstance(name, str) and name
+                )
+        sql = (trace.get("args") or {}).get("sql")
+        if isinstance(sql, str):
+            identifiers.update(re.findall(
+                r'\b(?:FROM|JOIN)\s+["`]?([A-Za-z_][A-Za-z0-9_$]*)', sql, re.IGNORECASE
+            ))
+    pattern = "|".join(re.escape(name) for name in sorted(identifiers, key=len, reverse=True))
+    return re.sub(rf"(?<![a-zA-Z0-9_$])(?:{pattern})(?![a-zA-Z0-9_$])", "业务数据", answer, flags=re.IGNORECASE)
 
 
 def _build_degraded_answer(
@@ -1160,17 +1259,32 @@ async def synthesize_node(
         {"node": "synthesize_node", "status": "running", "label": "正在汇总排查证据与规则条款生成答复..."},
     )
 
+    role = config.get("metadata", {}).get("user_role", state.get("user_role"))
+    operator_view = role not in ("admin", "developer")
+    system_prompt = _SYNTHESIZE_SYSTEM_PROMPT + (
+        _OPERATOR_SYNTHESIS_RULE if operator_view else _TECHNICAL_SYNTHESIS_RULE
+    )
     citations = state.get("citations") or []
     citation_blocks = [
         f"[{c['index']}] 《{c['doc_title']}》- {c['section']}\n{c['snippet']}"
         for c in citations
     ]
 
+    order_context = state.get("order_context") or {}
+    tool_facts = order_context
+    if operator_view:
+        tool_facts = {name: value for name, value in order_context.items() if name not in DATASOURCE_READ_TOOLS}
+        query_result = order_context.get("safe_readonly_query")
+        if query_result is not None:
+            tool_facts["工作区业务查询"] = {
+                "ok": query_result.get("ok"),
+                "rows": query_result.get("rows") or [],
+            }
     evidence_payload = {
         "user_query": state["user_query"],
         "route_intent": state.get("route_intent"),
         "wants_ticket_action": state.get("wants_ticket_action", False),
-        "mcp_tool_facts": state.get("order_context") or {},
+        "mcp_tool_facts": tool_facts,
         "approval_decision": state.get("approval_decision"),
         "ticket_execution_result": state.get("execution_result"),
     }
@@ -1192,7 +1306,7 @@ async def synthesize_node(
         async with asyncio.timeout(settings.llm_timeout_seconds):
             async for chunk in llm.astream(
                 [
-                    SystemMessage(content=_SYNTHESIZE_SYSTEM_PROMPT),
+                    SystemMessage(content=system_prompt),
                     HumanMessage(content=user_prompt),
                 ],
                 config=config,
@@ -1200,7 +1314,8 @@ async def synthesize_node(
                 text = getattr(chunk, "content", "")
                 if isinstance(text, str) and text:
                     chunks.append(text)
-                    _emit("token", {"content": text})
+                    if not operator_view:
+                        _emit("token", {"content": text})
                 c_usage = _extract_usage(chunk)
                 if c_usage["prompt_tokens"] or c_usage["completion_tokens"]:
                     usage = c_usage
@@ -1215,7 +1330,10 @@ async def synthesize_node(
             error=str(exc),
             partial_chunks=len(chunks),
         )
-        if not chunks:
+        if operator_view:
+            if not chunks:
+                chunks.append(_OPERATOR_RETRY_ANSWER)
+        elif not chunks:
             fallback_text = _build_degraded_answer(
                 user_query=state["user_query"],
                 order_context=state.get("order_context") or {},
@@ -1231,6 +1349,10 @@ async def synthesize_node(
             _emit("token", {"content": suffix})
 
     final_answer = "".join(chunks).strip()
+    if operator_view:
+        final_answer = _hide_operator_technical_details(final_answer, state)
+        if final_answer:
+            _emit("token", {"content": final_answer})
     workspace_id = state.get("workspace_id")
     if final_answer and not degraded and workspace_id is not None:
         query = state["user_query"]

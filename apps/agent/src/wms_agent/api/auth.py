@@ -15,6 +15,25 @@ from wms_agent.security import decode_access_token
 ACCESS_TOKEN_COOKIE_NAME = "wms_access_token"
 
 
+def normalize_data_scope(raw: Any) -> dict[str, Any]:
+    """规范化授权范围，兼容单个旧租户 ID，保留业务 ID 的原始大小写。"""
+    scope = raw if isinstance(raw, dict) else {}
+    scope_type = str(scope.get("scope_type") or "all").strip().lower()
+    normalized: dict[str, Any] = {
+        "scope_type": scope_type if scope_type in ("all", "warehouse", "seller") else "all"
+    }
+    for field_name in ("tenant_ids", "warehouse_ids", "seller_ids"):
+        values = scope.get(field_name)
+        ids = list(values) if isinstance(values, list) else []
+        if field_name == "tenant_ids":
+            ids.append(scope.get("tenant_id"))
+        normalized[field_name] = list(dict.fromkeys(
+            str(value).strip() for value in ids
+            if type(value) in (str, int) and str(value).strip()
+        ))
+    return normalized
+
+
 @dataclass(slots=True)
 class AuthenticatedUser:
     """已通过 JWT 验签、token_version 核验并经数据库确认活跃的登录账号。"""
@@ -27,6 +46,7 @@ class AuthenticatedUser:
     allowed_tenants: list[str] = field(default_factory=list)
     created_at: str = ""
     token_version: int = 1
+    data_scope: dict[str, Any] = field(default_factory=lambda: normalize_data_scope(None))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -36,6 +56,7 @@ class AuthenticatedUser:
             "role": self.role,
             "is_active": self.is_active,
             "allowed_tenants": list(self.allowed_tenants),
+            "data_scope": self.data_scope,
             "created_at": self.created_at,
         }
 
@@ -49,6 +70,7 @@ class VerifiedOperator:
     auth_source: str = "default_local"
     user_id: int | None = None
     role: str = "operator"
+    data_scope: dict[str, Any] = field(default_factory=lambda: normalize_data_scope(None))
 
 
 def normalize_tenants(raw: Any) -> list[str]:
@@ -66,6 +88,9 @@ def normalize_tenants(raw: Any) -> list[str]:
 
 
 def row_to_authenticated_user(row: dict[str, Any]) -> AuthenticatedUser:
+    data_scope = normalize_data_scope(row.get("data_scope"))
+    if not data_scope["tenant_ids"]:
+        data_scope["tenant_ids"] = normalize_tenants(row.get("allowed_tenants"))
     return AuthenticatedUser(
         id=int(row["id"]),
         username=str(row["username"]),
@@ -75,6 +100,7 @@ def row_to_authenticated_user(row: dict[str, Any]) -> AuthenticatedUser:
         allowed_tenants=normalize_tenants(row.get("allowed_tenants")),
         created_at=str(row.get("created_at") or ""),
         token_version=int(row.get("token_version", 1) or 1),
+        data_scope=data_scope,
     )
 
 
@@ -116,7 +142,7 @@ async def _resolve_user_from_token(token: str | None) -> AuthenticatedUser | Non
 
     row = await db.fetch_one(
         """
-        SELECT id, username, display_name, role, is_active, allowed_tenants, created_at, token_version
+        SELECT id, username, display_name, role, is_active, allowed_tenants, created_at, token_version, data_scope
         FROM users
         WHERE id = %s
         LIMIT 1
@@ -237,6 +263,7 @@ async def get_verified_operator(request: Request) -> VerifiedOperator:
             auth_source="jwt_user",
             user_id=user.id,
             role=user.role,
+            data_scope=user.data_scope,
         )
 
     hdr_operator = (request.headers.get("X-WMS-Operator-Id") or "").strip()
@@ -264,6 +291,7 @@ async def get_verified_operator(request: Request) -> VerifiedOperator:
         auth_source=auth_source,
         user_id=None,
         role="operator",
+        data_scope=normalize_data_scope({"tenant_ids": allowed_tenants}),
     )
 
 

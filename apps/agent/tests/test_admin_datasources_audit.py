@@ -7,17 +7,22 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from langchain_core.messages import AIMessage
 
 from wms_agent.api.app import create_app
+from wms_agent.api.auth import VerifiedOperator, get_optional_chat_user, get_verified_operator
 from wms_agent.config import settings
 from wms_agent.db import db
+from wms_agent.graph import nodes
 from wms_agent.mcp_client import DATASOURCE_TOOLS, MCPToolsetClient
 from wms_agent.migrations import DEFAULT_DEMO_PASSWORD, run_pending_migrations
 from wms_agent.security import create_access_token
@@ -649,6 +654,20 @@ async def test_datasource_dry_run_proxy_allowed_and_blocked_fields() -> None:
                     headers=admin,
                 )
             assert _call_args(mock)[1]["scope_context"] == scope_context
+            multi_tenant_scope = {
+                "scope_type": "seller",
+                "tenant_ids": ["tenant-demo", "tenant-other"],
+                "warehouse_ids": [],
+                "seller_ids": ["seller-demo"],
+            }
+            with _patch_mcp(lambda *_a, **_k: (allowed_payload, 3)) as mock:
+                multi = await client.post(
+                    f"{base}/{ds_id}/dry-run",
+                    json={"sql": sql, "scope_context": multi_tenant_scope},
+                    headers=admin,
+                )
+            assert multi.status_code == 200, multi.text
+            assert _call_args(mock)[1]["scope_context"] == multi_tenant_scope
             assert bad_resp.status_code == 200, bad_resp.text
             bad_body = bad_resp.json()
             assert contract_keys <= set(bad_body)
