@@ -145,118 +145,33 @@ class TestAgyHook(unittest.TestCase):
         self.assertIn("cursor", msg)
         self.assertIn("codex", msg)
 
-    def test_pre_tool_use_denies_live_external_lease(self) -> None:
-        target = str(hub.REPO_ROOT / "scripts" / "leased.py")
-        payload = {"toolCall": {"name": "edit_file", "args": {"Path": target}}}
-        hub.acquire_file_lock("live-lease", "tooling", "codex", ["scripts/leased.py"])
-        with mock.patch.object(agy_hook, "get_cached_plan", return_value={"assignments": {}}):
-            result = agy_hook.handle_pre_tool_use(payload)
-            self.assertEqual(result["decision"], "deny")
-            self.assertIn("live-lease", result["reason"])
-            self.assertIn("8200", result["reason"])
-            with mock.patch.object(hub, "_is_pid_alive", return_value=False):
-                self.assertEqual(agy_hook.handle_pre_tool_use(payload)["decision"], "allow")
-            hub.force_release_lock("live-lease")
-            self.assertEqual(agy_hook.handle_pre_tool_use(payload)["decision"], "allow")
-
-    def test_pre_tool_use_denies_online_frontend_cli(self) -> None:
-        target = str(hub.REPO_ROOT / "apps" / "web" / "app" / "login" / "page.tsx")
-        with mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()):
-            res = agy_hook.handle_pre_tool_use(
-                {"toolCall": {"name": "edit_file", "args": {"Path": target}}}
-            )
-        self.assertEqual(res.get("decision"), "deny")
-        self.assertIn("cursor", res.get("reason", ""))
-
-    def test_pre_tool_use_denies_online_reviewer_cli(self) -> None:
-        target = str(hub.REPO_ROOT / "evals" / "test_eval.py")
-        with mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()):
-            res = agy_hook.handle_pre_tool_use(
-                {"toolCall": {"name": "write_file", "args": {"Path": target}}}
-            )
-        self.assertEqual(res.get("decision"), "deny")
-        self.assertIn("codex", res.get("reason", ""))
-
-    def test_pre_tool_use_allows_when_cli_offline_fallback(self) -> None:
-        target = str(hub.REPO_ROOT / "apps" / "web" / "app" / "login" / "page.tsx")
-        with mock.patch.object(
-            agy_hook, "get_cached_plan", return_value=_mock_plan(frontend_mode="host_self")
+    def test_pre_tool_use_allows_edits_in_routed_directories(self) -> None:
+        for path, frontend_mode in (
+            ("apps/web/app/login/page.tsx", "dispatch_cli"),
+            ("apps/web/app/login/page.tsx", "host_self"),
+            ("apps/agent/src/wms_agent/api/app.py", "dispatch_cli"),
+            ("evals/test_eval.py", "dispatch_cli"),
         ):
-            res_commander = agy_hook.handle_pre_tool_use(
-                {
-                    "conversationId": "root-1",
-                    "rootConversationId": "root-1",
-                    "toolCall": {"name": "edit_file", "args": {"Path": target}},
-                }
-            )
-            res_subagent = agy_hook.handle_pre_tool_use(
-                {
-                    "conversationId": "sub-2",
-                    "rootConversationId": "root-1",
-                    "toolCall": {"name": "edit_file", "args": {"Path": target}},
-                }
-            )
-        self.assertEqual(res_commander.get("decision"), "deny")
-        self.assertIn("invoke_subagent", res_commander.get("reason", ""))
-        self.assertEqual(res_subagent, {"decision": "allow"})
+            with mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan(frontend_mode)):
+                for conversation in ("root-1", "sub-2"):
+                    for tool in ("edit_file", "write_file", "read_file"):
+                        with self.subTest(path=path, mode=frontend_mode, conversation=conversation, tool=tool):
+                            result = agy_hook.handle_pre_tool_use(
+                                {
+                                    "conversationId": conversation,
+                                    "rootConversationId": "root-1",
+                                    "toolCall": {"name": tool, "args": {"Path": str(hub.REPO_ROOT / path)}},
+                                }
+                            )
+                            self.assertEqual(result, {"decision": "allow"})
 
-    def test_pre_tool_use_allows_backend_and_outside_repo(self) -> None:
-        backend_target = str(hub.REPO_ROOT / "apps" / "agent" / "src" / "wms_agent" / "api" / "app.py")
-        docs_target = str(hub.REPO_ROOT / "docs" / "04_V2_AI执行大纲与阶段任务清单.md")
-        with mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()):
-            res_commander_backend = agy_hook.handle_pre_tool_use(
-                {
-                    "conversationId": "root-1",
-                    "rootConversationId": "root-1",
-                    "toolCall": {"name": "edit_file", "args": {"Path": backend_target}},
-                }
-            )
-            res_subagent_backend = agy_hook.handle_pre_tool_use(
-                {
-                    "conversationId": "sub-2",
-                    "rootConversationId": "root-1",
-                    "toolCall": {"name": "edit_file", "args": {"Path": backend_target}},
-                }
-            )
-            res_docs = agy_hook.handle_pre_tool_use(
-                {
-                    "conversationId": "root-1",
-                    "rootConversationId": "root-1",
-                    "toolCall": {"name": "edit_file", "args": {"Path": docs_target}},
-                }
-            )
-            res_outside = agy_hook.handle_pre_tool_use(
-                {"toolCall": {"name": "write_file", "args": {"Path": "C:/temp/scratch.md"}}}
-            )
-        self.assertEqual(res_commander_backend.get("decision"), "deny")
-        self.assertIn("invoke_subagent", res_commander_backend.get("reason", ""))
-        self.assertEqual(res_subagent_backend, {"decision": "allow"})
-        self.assertEqual(res_docs, {"decision": "allow"})
-        self.assertEqual(res_outside, {"decision": "allow"})
-
-    def test_pre_tool_use_follows_dynamic_override_routing(self) -> None:
-        backend_target = str(hub.REPO_ROOT / "apps" / "agent" / "src" / "wms_agent" / "api" / "app.py")
-        dynamic_plan = _mock_plan()
-        dynamic_plan["assignments"]["backend"]["assigned_to"] = "codex"
-        dynamic_plan["assignments"]["backend"]["execution_mode"] = "dispatch_cli"
-        with mock.patch.object(agy_hook, "get_cached_plan", return_value=dynamic_plan):
-            res = agy_hook.handle_pre_tool_use(
-                {
-                    "conversationId": "sub-2",
-                    "rootConversationId": "root-1",
-                    "toolCall": {"name": "edit_file", "args": {"Path": backend_target}},
-                }
-            )
-        self.assertEqual(res.get("decision"), "deny")
-        self.assertIn("codex", res.get("reason", ""))
-
-    def test_pre_tool_use_ignores_read_only_tools_on_frontend_scope(self) -> None:
-        target = str(hub.REPO_ROOT / "apps" / "web" / "app" / "login" / "page.tsx")
-        with mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()):
-            res = agy_hook.handle_pre_tool_use(
-                {"toolCall": {"name": "read_file", "args": {"Path": target}}}
-            )
-        self.assertEqual(res, {"decision": "allow"})
+    def test_pre_tool_use_allows_edit_with_live_external_lease(self) -> None:
+        path = "scripts/leased.py"
+        hub.acquire_file_lock("live-lease", "tooling", "codex", [path])
+        result = agy_hook.handle_pre_tool_use(
+            {"toolCall": {"name": "edit_file", "args": {"Path": str(hub.REPO_ROOT / path)}}}
+        )
+        self.assertEqual(result, {"decision": "allow"})
 
     def test_pre_invocation_heartbeat_only_on_long_chat(self) -> None:
         with mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()):
@@ -264,8 +179,23 @@ class TestAgyHook(unittest.TestCase):
             long_init = agy_hook.handle_pre_invocation({"invocationNum": 1, "initialNumSteps": 20})
             periodic = agy_hook.handle_pre_invocation({"invocationNum": 12, "initialNumSteps": 2})
         self.assertEqual(short_res, {})
-        self.assertIn("injectSteps", long_init)
-        self.assertIn("injectSteps", periodic)
+        for result in (long_init, periodic):
+            message = result["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertLessEqual(len(message), 100)
+            quota, principle = message.split("\n")
+            self.assertEqual(quota, "水位 antigravity绿 cursor绿 codex绿 claude绿")
+            self.assertEqual(
+                principle,
+                "极小主会话直改，中小派内置 flash 子 Agent，大模块多文件并发 hub.py dispatch",
+            )
+
+    def test_pre_invocation_with_all_tools_cooling_down_stays_within_limit(self) -> None:
+        cooldowns = dict.fromkeys(agy_hook.DEFAULT_QUOTA_TOOLS, 4_000_000_000)
+        agy_hook.LOCAL_OVERRIDE_FILE.write_text(json.dumps({"cooldowns": cooldowns}), encoding="utf-8")
+        result = agy_hook.handle_pre_invocation({"invocationNum": 12})
+        message = result["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertLessEqual(len(message), 100)
+        self.assertEqual(message.splitlines()[0].count("冷却"), len(cooldowns))
 
     def test_fail_open_on_invalid_json_stdin(self) -> None:
         proc = subprocess.run(
@@ -303,7 +233,7 @@ class TestAgyHook(unittest.TestCase):
             titles = {run["run_id"]: run["title"] for run in hub._read_active_runs_raw()["runs"]}
             self.assertEqual(titles[f"subagent:{role}"], role)
 
-    def test_session_start_and_pre_invocation_default_quota_when_missing_override(self) -> None:
+    def test_session_start_default_quota_when_missing_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             missing_override = Path(tmp_dir) / "local.override.json"
             with (
@@ -311,19 +241,17 @@ class TestAgyHook(unittest.TestCase):
                 mock.patch.object(agy_hook, "LOCAL_OVERRIDE_FILE", missing_override),
             ):
                 ss_res = agy_hook.handle_session_start({"hookEventName": "SessionStart"})
-                pi_res = agy_hook.handle_pre_invocation({"invocationNum": 12, "initialNumSteps": 2})
 
-        for res in (ss_res, pi_res):
-            msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertIn("子 Agent 模型建议", msg)
-            self.assertIn("可用 flash_lite", msg)
-            self.assertIn("常规开发可用 flash", msg)
-            self.assertIn("inherit 或 pro", msg)
-            self.assertIn("antigravity=green", msg)
-            self.assertIn("cursor=green", msg)
-            self.assertIn("codex=green", msg)
-            self.assertIn("claude=green", msg)
-            self.assertNotIn("冷却中", msg)
+        msg = ss_res["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("子 Agent 模型建议", msg)
+        self.assertIn("可用 flash_lite", msg)
+        self.assertIn("常规开发可用 flash", msg)
+        self.assertIn("inherit 或 pro", msg)
+        self.assertIn("antigravity=green", msg)
+        self.assertIn("cursor=green", msg)
+        self.assertIn("codex=green", msg)
+        self.assertIn("claude=green", msg)
+        self.assertNotIn("冷却中", msg)
 
     def test_session_start_and_pre_invocation_reflect_yellow_and_cooldown(self) -> None:
         now = 1_700_000_000.0
@@ -350,12 +278,14 @@ class TestAgyHook(unittest.TestCase):
                 ss_res = agy_hook.handle_session_start({"hookEventName": "SessionStart"})
                 pi_res = agy_hook.handle_pre_invocation({"invocationNum": 1, "initialNumSteps": 20})
 
-        for res in (ss_res, pi_res):
-            msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertIn("cursor=yellow", msg)
-            self.assertIn("codex=yellow(冷却中,剩10m)", msg)
-            self.assertIn("claude=red", msg)
-            self.assertNotIn("claude=red(冷却中", msg)
+        msg = ss_res["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("cursor=yellow", msg)
+        self.assertIn("codex=yellow(冷却中,剩10m)", msg)
+        self.assertIn("claude=red", msg)
+        self.assertNotIn("claude=red(冷却中", msg)
+
+        quota = pi_res["injectSteps"][0]["systemMessage"]["systemMessage"].splitlines()[0]
+        self.assertEqual(quota, "水位 antigravity绿 cursor黄 codex黄冷却 claude红")
 
     def test_invalid_override_json_does_not_break_hooks_or_gating(self) -> None:
         target = str(hub.REPO_ROOT / "apps" / "web" / "app" / "login" / "page.tsx")
@@ -373,10 +303,10 @@ class TestAgyHook(unittest.TestCase):
                 )
 
         self.assertIn("antigravity=green", ss_res["injectSteps"][0]["systemMessage"]["systemMessage"])
-        self.assertIn("codex=green", pi_res["injectSteps"][0]["systemMessage"]["systemMessage"])
-        self.assertEqual(gate_res.get("decision"), "deny")
+        self.assertIn("codex绿", pi_res["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertEqual(gate_res, {"decision": "allow"})
 
-    def test_session_start_and_pre_invocation_iso_cooldown_and_reject_bool(self) -> None:
+    def test_session_start_iso_cooldown_and_reject_bool(self) -> None:
         now = 1_700_000_000.0
         future_iso = dt.datetime.fromtimestamp(now + 600, tz=dt.timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%SZ"
@@ -405,15 +335,13 @@ class TestAgyHook(unittest.TestCase):
                 mock.patch.object(agy_hook.time, "time", return_value=now),
             ):
                 ss_res = agy_hook.handle_session_start({"hookEventName": "SessionStart"})
-                pi_res = agy_hook.handle_pre_invocation({"invocationNum": 12, "initialNumSteps": 2})
 
-            for res in (ss_res, pi_res):
-                msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
-                self.assertIn("codex=yellow(冷却中,剩10m)", msg)
-                self.assertIn("claude=red", msg)
-                self.assertNotIn("claude=red(冷却中", msg)
-                self.assertNotIn("cursor=yellow(冷却中", msg)
-                self.assertNotIn("antigravity=green(冷却中", msg)
+            msg = ss_res["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("codex=yellow(冷却中,剩10m)", msg)
+            self.assertIn("claude=red", msg)
+            self.assertNotIn("claude=red(冷却中", msg)
+            self.assertNotIn("cursor=yellow(冷却中", msg)
+            self.assertNotIn("antigravity=green(冷却中", msg)
 
             with (
                 mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()),
@@ -421,10 +349,8 @@ class TestAgyHook(unittest.TestCase):
                 mock.patch.object(agy_hook.time, "time", return_value=0.5),
             ):
                 ss_early = agy_hook.handle_session_start({"hookEventName": "SessionStart"})
-                pi_early = agy_hook.handle_pre_invocation({"invocationNum": 1, "initialNumSteps": 20})
-            for res in (ss_early, pi_early):
-                msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
-                self.assertNotIn("claude=red(冷却中", msg)
+            msg = ss_early["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertNotIn("claude=red(冷却中", msg)
 
     def test_parse_cooldown_prefers_hub_and_rejects_invalid_values(self) -> None:
         self.assertEqual(agy_hook._parse_cooldown_until(True), 0.0)
@@ -651,154 +577,6 @@ class TestAgyHook(unittest.TestCase):
         self.assertIn("codex=yellow", summary)
         self.assertNotIn("codex=yellow(自动降档)", summary)
 
-    def test_pre_invocation_context_80k_warning(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            brain_root = Path(tmp_dir)
-            state_file = brain_root / "runs" / ".hook_ctx_warn_state.json"
-
-            # 1. Transcript with 95K (<150K): no warning
-            logs_95k = brain_root / "conv-95k" / ".system_generated" / "logs"
-            logs_95k.mkdir(parents=True, exist_ok=True)
-            (logs_95k / "transcript_full.jsonl").write_text(
-                json.dumps({"input_tokens": 80_000, "cache_read_tokens": 15_000}) + "\n",
-                encoding="utf-8",
-            )
-
-            # 2. Transcript with 130K (<150K): no warning
-            logs_130k = brain_root / "conv-130k" / ".system_generated" / "logs"
-            logs_130k.mkdir(parents=True, exist_ok=True)
-            (logs_130k / "transcript_full.jsonl").write_text(
-                json.dumps({"input_tokens": 100_000, "cache_read_tokens": 30_000}) + "\n",
-                encoding="utf-8",
-            )
-
-            # 3. Transcript with 165K (>=150K): triggers tier 150K
-            logs_165k = brain_root / "conv-165k" / ".system_generated" / "logs"
-            logs_165k.mkdir(parents=True, exist_ok=True)
-            transcript_165k = logs_165k / "transcript_full.jsonl"
-            transcript_165k.write_text(
-                json.dumps({"input_tokens": 120_000, "cache_read_tokens": 45_000}) + "\n",
-                encoding="utf-8",
-            )
-
-            with (
-                mock.patch.dict(os.environ, {"AGY_BRAIN_DIR": str(brain_root)}),
-                mock.patch.object(agy_hook, "CTX_WARN_STATE_FILE", state_file),
-                mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()),
-            ):
-                # 1) 95K (<150K) not triggering
-                res_95k = agy_hook.handle_pre_invocation(
-                    {
-                        "conversationId": "conv-95k",
-                        "rootConversationId": "conv-95k",
-                    }
-                )
-                self.assertEqual(res_95k, {})
-
-                # 2) 130K (<150K) does not trigger
-                res_130k = agy_hook.handle_pre_invocation(
-                    {
-                        "conversationId": "conv-130k",
-                        "rootConversationId": "conv-130k",
-                    }
-                )
-                self.assertEqual(res_130k, {})
-
-                # 3) 165K triggers 150K tier warning once
-                res_165k_1 = agy_hook.handle_pre_invocation(
-                    {
-                        "conversationId": "conv-165k",
-                        "rootConversationId": "conv-165k",
-                    }
-                )
-                warning_step = None
-                for step in res_165k_1.get("injectSteps", []):
-                    msg = step.get("systemMessage", {}).get("systemMessage", "")
-                    if "[.agent-hub 上下文膨胀预警]" in msg:
-                        warning_step = msg
-                        break
-                self.assertIsNotNone(warning_step)
-                self.assertIn("165K", warning_step)
-                self.assertIn("120K", warning_step)
-                self.assertIn("150K 档位", warning_step)
-
-                # Same tier (165K) silence
-                res_165k_2 = agy_hook.handle_pre_invocation(
-                    {
-                        "conversationId": "conv-165k",
-                        "rootConversationId": "conv-165k",
-                    }
-                )
-                self.assertEqual(res_165k_2, {})
-
-                # 4) Cross over 220K (mock 235K) triggers 220K tier warning once, then silence
-                with mock.patch.object(
-                    agy_hook, "_get_conversation_context_usage", return_value=(235_000, 190_000)
-                ):
-                    res_235k_1 = agy_hook.handle_pre_invocation(
-                        {
-                            "conversationId": "conv-165k",
-                            "rootConversationId": "conv-165k",
-                        }
-                    )
-                    msg2 = res_235k_1["injectSteps"][0]["systemMessage"]["systemMessage"]
-                    self.assertIn("235K", msg2)
-                    self.assertIn("190K", msg2)
-                    self.assertIn("220K 档位", msg2)
-
-                    res_235k_2 = agy_hook.handle_pre_invocation(
-                        {
-                            "conversationId": "conv-165k",
-                            "rootConversationId": "conv-165k",
-                        }
-                    )
-                    self.assertNotIn("injectSteps", res_235k_2)
-
-                # 5) Compacted back to 30K (<150K) resets state, then rewriting 165K triggers again
-                transcript_165k.write_text(
-                    json.dumps({"input_tokens": 20_000, "cache_read_tokens": 10_000}) + "\n",
-                    encoding="utf-8",
-                )
-                res_30k = agy_hook.handle_pre_invocation(
-                    {
-                        "conversationId": "conv-165k",
-                        "rootConversationId": "conv-165k",
-                    }
-                )
-                self.assertNotIn("injectSteps", res_30k)
-                self.assertNotIn("conv-165k", json.loads(state_file.read_text(encoding="utf-8")))
-
-                transcript_165k.write_text(
-                    json.dumps({"input_tokens": 120_000, "cache_read_tokens": 45_000}) + "\n",
-                    encoding="utf-8",
-                )
-                res_again = agy_hook.handle_pre_invocation(
-                    {
-                        "conversationId": "conv-165k",
-                        "rootConversationId": "conv-165k",
-                    }
-                )
-                again_msg = res_again["injectSteps"][0]["systemMessage"]["systemMessage"]
-                self.assertIn("[.agent-hub 上下文膨胀预警]", again_msg)
-                self.assertIn("165K", again_msg)
-                self.assertIn("120K", again_msg)
-                self.assertIn("150K 档位", again_msg)
-
-                # 6) Subagent does not trigger
-                sub_logs = brain_root / "conv-sub" / ".system_generated" / "logs"
-                sub_logs.mkdir(parents=True, exist_ok=True)
-                (sub_logs / "transcript_full.jsonl").write_text(
-                    json.dumps({"input_tokens": 200_000, "cache_read_tokens": 50_000}) + "\n",
-                    encoding="utf-8",
-                )
-                res_sub = agy_hook.handle_pre_invocation(
-                    {
-                        "conversationId": "conv-sub",
-                        "rootConversationId": "root-parent",
-                    }
-                )
-                self.assertNotIn("injectSteps", res_sub)
-
     def test_subagent_gate_uses_quota_and_disabled_state(self) -> None:
         with mock.patch.object(agy_hook, "_record_invoke_subagent") as record:
             for level, disabled in (("green", False), ("yellow", False), ("red", False), ("green", True)):
@@ -827,14 +605,12 @@ class TestAgyHook(unittest.TestCase):
                 )
                 expected = f"省主控模式: external_first={'ON' if enabled else 'OFF'}"
                 session = agy_hook.handle_session_start({})
-                heartbeat = agy_hook.handle_pre_invocation({"invocationNum": 12})
-                for result in (session, heartbeat):
-                    message = result["injectSteps"][0]["systemMessage"]["systemMessage"]
-                    self.assertIn(expected, message)
-                    if enabled:
-                        self.assertIn("外部 CLI 高权重优先，总控子 Agent 按小权重协同分担", message)
+                message = session["injectSteps"][0]["systemMessage"]["systemMessage"]
+                self.assertIn(expected, message)
+                if enabled:
+                    self.assertIn("外部 CLI 高权重优先，总控子 Agent 按小权重协同分担", message)
 
-    def test_session_start_and_pre_invocation_inject_concurrency_pool_rule(self) -> None:
+    def test_session_start_inject_concurrency_pool_rule(self) -> None:
         plan = _mock_plan()
         plan["concurrency_pool"] = {"antigravity": 2, "cursor": 2, "codex": 1}
         for enabled in (True, False):
@@ -843,48 +619,40 @@ class TestAgyHook(unittest.TestCase):
             )
             with mock.patch.object(agy_hook, "get_cached_plan", return_value=plan):
                 session = agy_hook.handle_session_start({})
-                heartbeat = agy_hook.handle_pre_invocation({"invocationNum": 12})
-            for result in (session, heartbeat):
-                with self.subTest(external_first=enabled, result=result):
-                    message = result["injectSteps"][0]["systemMessage"]["systemMessage"]
-                    self.assertIn("本机可用并发池共 5 槽位（cursor×2, codex×1, antigravity×2）", message)
-                    self.assertIn("3-5 路同回合并发发车", message)
-                    self.assertIn("并发 dispatch 必传 --owned-files", message)
-                    priority = "省主控模式优先填满外部 CLI 前 3 槽，第 4-5 路自动分给反重力子 Agent"
-                    self.assertEqual(priority in message, enabled)
+            with self.subTest(external_first=enabled):
+                message = session["injectSteps"][0]["systemMessage"]["systemMessage"]
+                self.assertIn("本机可用并发池共 5 槽位（cursor×2, codex×1, antigravity×2）", message)
+                self.assertIn("3-5 路同回合并发发车", message)
+                self.assertIn("并发 dispatch 必传 --owned-files", message)
+                priority = "省主控模式优先填满外部 CLI 前 3 槽，第 4-5 路自动分给反重力子 Agent"
+                self.assertEqual(priority in message, enabled)
 
-    def test_session_start_and_pre_invocation_accept_legacy_plan(self) -> None:
+    def test_session_start_accept_legacy_plan(self) -> None:
         plan = _mock_plan()
         with mock.patch.object(agy_hook, "get_cached_plan", return_value=plan):
             session = agy_hook.handle_session_start({})
-            heartbeat = agy_hook.handle_pre_invocation({"invocationNum": 12})
-        for result in (session, heartbeat):
-            message = result["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertNotIn("本机可用并发池", message)
+        message = session["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertNotIn("本机可用并发池", message)
 
-    def test_session_start_and_pre_invocation_inject_backfill_and_review_rules(self) -> None:
+    def test_session_start_inject_backfill_and_review_rules(self) -> None:
         legacy_plan = _mock_plan()
         plan_with_pool = {**legacy_plan, "concurrency_pool": {"antigravity": 2, "cursor": 2, "codex": 1}}
         for plan in (legacy_plan, plan_with_pool):
             with mock.patch.object(agy_hook, "get_cached_plan", return_value=plan):
-                results = {
-                    "SessionStart": agy_hook.handle_session_start({}),
-                    "PreInvocation": agy_hook.handle_pre_invocation({"invocationNum": 12}),
-                }
-            for event, result in results.items():
-                with self.subTest(event=event, has_pool="concurrency_pool" in plan):
-                    message = result["injectSteps"][0]["systemMessage"]["systemMessage"]
-                    self.assertIn("空闲槽位补位：发车前维护待办补位池", message)
-                    self.assertIn("前置已完且与在跑路 --owned-files 无冲突", message)
-                    self.assertIn("立即补派给空闲槽位，严禁半路抢占在跑路文件", message)
-                    self.assertIn("先收工的路立即触发局部复核或校验，与慢路并行", message)
-                    self.assertIn(
-                        "`python .agent-hub/bin/run_tests.py`，传具体测试文件名可局部跑，默认并发跑全量",
-                        message,
-                    )
-                    self.assertIn("收口轻量二次审核：全部开发收齐并跑完基础测试后", message)
-                    self.assertIn("按复杂度派只读子 Agent 复核 git diff", message)
-                    self.assertIn("仅发现 P0/P1 阻断项才定向派修", message)
+                result = agy_hook.handle_session_start({})
+            with self.subTest(has_pool="concurrency_pool" in plan):
+                message = result["injectSteps"][0]["systemMessage"]["systemMessage"]
+                self.assertIn("空闲槽位补位：发车前维护待办补位池", message)
+                self.assertIn("前置已完且与在跑路 --owned-files 无冲突", message)
+                self.assertIn("立即补派给空闲槽位，严禁半路抢占在跑路文件", message)
+                self.assertIn("先收工的路立即触发局部复核或校验，与慢路并行", message)
+                self.assertIn(
+                    "`python .agent-hub/bin/run_tests.py`，传具体测试文件名可局部跑，默认并发跑全量",
+                    message,
+                )
+                self.assertIn("收口轻量二次审核：全部开发收齐并跑完基础测试后", message)
+                self.assertIn("按复杂度派只读子 Agent 复核 git diff", message)
+                self.assertIn("仅发现 P0/P1 阻断项才定向派修", message)
 
     def test_format_concurrency_pool_rule_for_small_or_empty_pool(self) -> None:
         self.assertEqual(agy_hook._format_concurrency_pool_rule({"concurrency_pool": {}}, True), "")
@@ -1027,26 +795,19 @@ class TestAgyHook(unittest.TestCase):
                 self.assertEqual(res["decision"], "deny")
                 self.assertIn("数据库写操作", res["reason"])
 
-    def test_run_command_denies_test_build_install_for_commander(self) -> None:
+    def test_run_command_allows_test_build_install_and_shell_file_write(self) -> None:
         for cmd in (
-            "python -m unittest discover -s .agent-hub/bin",
+            "python .agent-hub/bin/test_agy_hook.py",
             "pytest apps/agent",
             "pnpm build",
-        ):
-            with self.subTest(cmd=cmd):
-                res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd))
-                self.assertEqual(res["decision"], "deny")
-                self.assertIn("测试/构建/安装命令", res["reason"])
-
-    def test_run_command_denies_shell_file_write_for_commander(self) -> None:
-        for cmd in (
+            "pip install example",
             "Set-Content -Path a.txt -Value hi",
             "python -c \"from pathlib import Path; Path('a').write_text('x')\"",
         ):
-            with self.subTest(cmd=cmd):
-                res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd))
-                self.assertEqual(res["decision"], "deny")
-                self.assertIn("Shell 写文件绕过", res["reason"])
+            for subagent in (False, True):
+                with self.subTest(cmd=cmd, subagent=subagent):
+                    result = agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd, subagent=subagent))
+                    self.assertEqual(result, {"decision": "allow"})
 
     def test_run_command_allows_hub_and_manager_and_readonly_git(self) -> None:
         for cmd in (
@@ -1063,9 +824,9 @@ class TestAgyHook(unittest.TestCase):
                 res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd))
                 self.assertEqual(res, {"decision": "allow"})
 
-    def test_run_command_denies_destructive_chain_after_whitelist(self) -> None:
+    def test_run_command_denies_database_write_after_whitelisted_command(self) -> None:
         res = agy_hook.handle_pre_tool_use(
-            self._run_cmd_payload("python .agent-hub/bin/hub.py status; pytest apps/agent")
+            self._run_cmd_payload('python .agent-hub/bin/hub.py status; sqlite3 a.db "DELETE FROM orders"')
         )
         self.assertEqual(res["decision"], "deny")
 
@@ -1085,7 +846,7 @@ class TestAgyHook(unittest.TestCase):
                         {"decision": "allow"},
                     )
                     result = agy_hook.handle_pre_tool_use(
-                        self._run_cmd_payload(f"{cmd}; pytest apps/agent")
+                        self._run_cmd_payload(f'{cmd}; sqlite3 a.db "DELETE FROM orders"')
                     )
                     self.assertEqual(result["decision"], "deny")
 
@@ -1101,11 +862,9 @@ class TestAgyHook(unittest.TestCase):
     def test_reporting_tables_rule_injected(self) -> None:
         with mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()):
             ss = agy_hook.handle_session_start({"hookEventName": "SessionStart"})
-            pi = agy_hook.handle_pre_invocation({"invocationNum": 12, "initialNumSteps": 2})
-        for res in (ss, pi):
-            msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertIn("派单明细表", msg)
-            self.assertIn("收官结算表", msg)
+        msg = ss["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("派单明细表", msg)
+        self.assertIn("收官结算表", msg)
 
 
 if __name__ == "__main__":
