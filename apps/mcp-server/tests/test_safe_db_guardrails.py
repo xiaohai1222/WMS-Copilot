@@ -1370,3 +1370,78 @@ async def test_scope_columns_cache_for_query_and_dry_run(monkeypatch, engine):
     now[0] += 1
     assert (await safe_db.safe_readonly_query(1, 7, sql, scope_context=context))["ok"]
     assert len(metadata_reads) == 2
+
+
+def test_mcp_tool_exposes_table_pattern_parameter():
+    import inspect
+
+    from wms_mcp.server import create_mcp_server
+
+    tool = create_mcp_server(host="127.0.0.1", port=0)._tool_manager.get_tool("inspect_datasource_schema")
+    assert tool is not None
+    assert "table_pattern" in tool.parameters["properties"]
+    assert "table_pattern" in inspect.signature(safe_db.inspect_datasource_schema).parameters
+    assert "table_pattern" in inspect.signature(tool.fn).parameters
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("table_pattern", "expected_like"),
+    [
+        (None, None),
+        ("   ", None),
+        ("tb_task_order", "%tb_task_order%"),
+        ("tb_task_order%", "tb_task_order%"),
+    ],
+)
+async def test_inspect_datasource_schema_table_pattern_and_tables_summary(
+    monkeypatch, table_pattern, expected_like
+):
+    source = make_datasource(engine="mysql")
+    monkeypatch.setattr(safe_db, "_lookup", lambda *_a: asyncio.sleep(0, result=source))
+    recorded: dict[str, Any] = {}
+
+    rows = [
+        {"table_schema": "wms_db", "table_name": f"tb_task_order{i}", "column_name": "id", "data_type": "bigint"}
+        for i in range(60)
+    ]
+    rows.append({"table_schema": "wms_db", "table_name": "tb_task_order0", "column_name": "order_no", "data_type": "varchar"})
+    rows.append({"table_schema": "wms_db", "table_name": "users", "column_name": "password", "data_type": "varchar"})
+
+    class SchemaCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql, params=None):
+            recorded["sql"] = sql
+            recorded["params"] = params
+
+        def fetchall(self):
+            return rows
+
+    class SchemaConn:
+        def cursor(self):
+            return SchemaCursor()
+
+    async def fake_run(_source, operation):
+        return operation(SchemaConn())
+
+    monkeypatch.setattr(safe_db, "_run", fake_run)
+
+    res = await safe_db.inspect_datasource_schema(1, 7, table_pattern=table_pattern)
+    assert res["ok"] is True
+    assert "LIMIT 501" in recorded["sql"]
+    if expected_like is None:
+        assert "table_name LIKE %s" not in recorded["sql"]
+        assert not recorded["params"]
+    else:
+        assert "AND table_name LIKE %s" in recorded["sql"]
+        assert recorded["params"] == (expected_like,)
+    assert res["table_count"] == 60
+    assert len(res["tables"]) == 50
+    assert res["tables"][0] == "tb_task_order0"
+    assert "users" not in res["tables"]
+    assert res["truncated"] is False

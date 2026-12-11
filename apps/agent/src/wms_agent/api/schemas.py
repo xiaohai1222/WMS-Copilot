@@ -12,7 +12,7 @@ from wms_agent.security import validate_password_strength
 
 from wms_agent.config import settings
 
-UserRole = Literal["operator", "developer", "admin"]
+UserRole = Literal["operator", "support", "developer", "admin"]
 RetrievalModeLiteral = Literal["vector_only", "hybrid", "hybrid_rerank"]
 CasePublishModeLiteral = Literal["direct", "review"]
 CaseFeedbackActionLiteral = Literal["confirm", "bypass"]

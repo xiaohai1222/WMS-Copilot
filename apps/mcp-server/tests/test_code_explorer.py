@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import shutil
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -57,11 +58,16 @@ class FakeDbHarness:
                     if r["workspace_id"] == ws_id and r["id"] == rid and r["is_active"]
                 ]
             ws_id = params[0]
-            return [
+            active = [
                 dict(r)
                 for r in self.repos
                 if r["workspace_id"] == ws_id and r["is_active"]
             ]
+            if "strpos" in sql:
+                _, symbol, limit = params
+                active.sort(key=lambda r: (symbol.lower() not in json.dumps(r["index_meta"]).lower(), r["id"]))
+                return active[:limit]
+            return active
 
         async def fetch_one(sql: str, params: Any = None, **_kwargs: Any) -> dict[str, Any] | None:
             ws_id, rid = params
@@ -75,7 +81,7 @@ class FakeDbHarness:
             meta_json, ws_id, rid = params
             for r in self.repos:
                 if r["workspace_id"] == ws_id and r["id"] == rid:
-                    r["index_meta"] = json.loads(meta_json)
+                    r["index_meta"] = {**(r["index_meta"] or {}), **json.loads(meta_json)}
                     r["last_indexed_at"] = datetime(2026, 12, 11, 8, 0, 0, tzinfo=timezone.utc).isoformat()
                     return {
                         "id": r["id"],
@@ -121,14 +127,17 @@ async def test_search_demo_sandbox_repos_python_fallback(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("engine", ["python", "git_grep"])
 async def test_search_ignores_sensitive_binary_large_and_custom_patterns(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    engine: str,
 ) -> None:
     """检索必须跳过敏感文件、忽略目录/后缀、>512KB 文件、二进制文件及自定义 ignore_patterns。"""
     repo_dir = tmp_path / "repo"
     (repo_dir / "src").mkdir(parents=True)
     (repo_dir / "node_modules" / "pkg").mkdir(parents=True)
+    (repo_dir / "src" / "vendor").mkdir()
     (repo_dir / "generated").mkdir(parents=True)
 
     # 正常命中文件（含超长行测试 preview <= 180）
@@ -155,6 +164,7 @@ async def test_search_ignores_sensitive_binary_large_and_custom_patterns(
 
     # 默认忽略目录与后缀
     (repo_dir / "node_modules" / "pkg" / "index.js").write_text("TOKEN_MARKER\n", encoding="utf-8")
+    (repo_dir / "src" / "vendor" / "index.js").write_text("TOKEN_MARKER\n", encoding="utf-8")
     (repo_dir / "src" / "bundle.min.js").write_text("TOKEN_MARKER\n", encoding="utf-8")
     (repo_dir / "src" / "poetry.lock").write_text("TOKEN_MARKER\n", encoding="utf-8")
 
@@ -171,13 +181,19 @@ async def test_search_ignores_sensitive_binary_large_and_custom_patterns(
         monkeypatch,
         [_make_repo(10, "filter-repo", repo_dir, ignore_patterns=["generated/**"])],
     )
-    monkeypatch.setattr(code_explorer.shutil, "which", lambda _cmd: None)
+    git_bin = shutil.which("git") if engine == "git_grep" else None
+    if engine == "git_grep" and git_bin is None:
+        pytest.skip("本机未安装 Git")
+    monkeypatch.setattr(code_explorer.shutil, "which", lambda cmd: git_bin if cmd == "git" else None)
 
-    res = await code_explorer.search_code_symbol(1, "TOKEN_MARKER", max_results=99)
+    res = await code_explorer.search_code_symbol(1, "token_marker", max_results=1)
     assert res["ok"] is True
+    assert res["engine"] == engine
+    assert res["truncated"] is False
     assert len(res["matches"]) == 1
     match = res["matches"][0]
     assert match["rel_path"] == "src/service.py"
+    assert match["line_no"] == 1
     assert len(match["preview"]) <= 180
 
 
@@ -212,6 +228,8 @@ async def test_search_rg_engine_and_timeout(
     """验证存在 rg 时优先走 rg 引擎，并能二次过滤敏感路径及处理 5s 超时。"""
     repo_dir = tmp_path / "rg_repo"
     repo_dir.mkdir()
+    (repo_dir / "src").mkdir()
+    (repo_dir / "src" / "App.java").write_text('String status = "OK";', encoding="utf-8")
 
     FakeDbHarness(monkeypatch, [_make_repo(1, "rg-repo", repo_dir)])
     monkeypatch.setattr(code_explorer.shutil, "which", lambda _cmd: "C:/tools/rg.exe")
@@ -245,19 +263,97 @@ async def test_search_rg_engine_and_timeout(
 
 
 @pytest.mark.asyncio
+async def test_locate_java_definition_ranks_implementation_and_keeps_annotations(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    sources = {
+        "Billing.java": "interface Billing {\n    void charge();\n}\n",
+        "BillingService.java": (
+            'class BillingService implements Billing {\n    @DS("demo")\n    @Transactional\n'
+            "    public void charge() {\n        ledger.record();\n    }\n}\n"
+        ),
+        "Caller.java": (
+            "class Caller {\n    Object run() {\n        billing.charge();\n"
+            "        charge();\n        return charge();\n    }\n}\n"
+        ),
+        "BillingTest.java": "class BillingTest {\n    public void charge() {}\n}\n",
+    }
+    for name, source in sources.items():
+        (tmp_path / name).write_text(source, encoding="utf-8")
+    FakeDbHarness(monkeypatch, [_make_repo(1, "demo", tmp_path)])
+    monkeypatch.setattr(code_explorer.shutil, "which", lambda _cmd: None)
+
+    result = await code_explorer.locate_symbol_definition(1, "charge")
+    assert result["ok"] and result["total_found"] == 3
+    assert [item["rel_path"] for item in result["definitions"]] == [
+        "BillingService.java", "Billing.java", "BillingTest.java",
+    ]
+    implementation = result["definitions"][0]
+    assert implementation["kind"] == "method"
+    assert implementation["definition_line"] == 4
+    assert all(text in implementation["content"] for text in ("@DS", "@Transactional", "ledger.record()"))
+
+    qualified = await code_explorer.locate_symbol_definition(1, " billingtest.charge ", max_definitions=0)
+    assert qualified["symbol_name"] == "billingtest.charge"
+    assert [item["rel_path"] for item in qualified["definitions"]] == ["BillingTest.java"]
+
+
+@pytest.mark.asyncio
+async def test_locate_xml_and_python_definitions_with_continuation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    (tmp_path / "Mapper.xml").write_text(
+        "<mapper>\n  <select resultType=\"int\" id='load_orders'>SELECT 1</select>\n</mapper>\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "orders.py").write_text(
+        "async def load_orders():\n" + "    pass\n" * 30, encoding="utf-8"
+    )
+    FakeDbHarness(monkeypatch, [
+        _make_repo(1, "demo", tmp_path),
+        _make_repo(2, "inactive", tmp_path, is_active=False),
+        _make_repo(3, "other", tmp_path, workspace_id=2),
+    ])
+
+    result = await code_explorer.locate_symbol_definition(1, "load_orders", repo_id=1, body_lines=5)
+    assert result["ok"] and result["total_found"] == 2
+    definitions = {item["kind"]: item for item in result["definitions"]}
+    assert definitions["xml_sql"]["definition_line"] == 2
+    assert definitions["xml_sql"]["total_lines"] == 3
+    assert definitions["xml_sql"]["next_start_line"] is None
+    assert definitions["function"]["has_more"]
+    assert definitions["function"]["next_start_line"] == definitions["function"]["end_line"] + 1 == 21
+
+    (tmp_path / "orders.py").write_text(
+        "# " + "x" * 5000 + "\nasync def load_orders():\n" + "    # " + "x" * 5000 + "\n",
+        encoding="utf-8",
+    )
+    oversized = await code_explorer.locate_symbol_definition(1, "load_orders")
+    python = next(item for item in oversized["definitions"] if item["kind"] == "function")
+    assert python["truncated"] and len(python["content"]) <= 4500
+    assert "async def load_orders():" in python["content"]
+    assert python["next_start_line"] == 3
+
+    assert (await code_explorer.locate_symbol_definition(1, "  "))["error_code"] == "INVALID_SYMBOL"
+    for unavailable_id in (2, 3):
+        rejected = await code_explorer.locate_symbol_definition(1, "load_orders", repo_id=unavailable_id)
+        assert rejected["error_code"] == "REPO_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
 async def test_read_code_slice_normal_and_truncations(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """验证行号前缀输出、80 行钳位截断与 4000 字符截断。"""
+    """验证行号前缀输出、150 行钳位截断与 6000 字符截断。"""
     repo_dir = tmp_path / "slice_repo"
     repo_dir.mkdir()
 
-    # 120 行短文本（测试 80 行截断）
-    short_lines = "\n".join(f"line_content_{i}" for i in range(1, 121))
+    # 180 行短文本（测试 150 行截断）
+    short_lines = "\n".join(f"line_content_{i}" for i in range(1, 181))
     (repo_dir / "long_lines.py").write_text(short_lines, encoding="utf-8")
 
-    # 30 行每行 260 字符（测试 4000 字符截断）
+    # 30 行每行 260 字符（测试 6000 字符截断）
     wide_lines = "\n".join(f"row_{i}_" + ("W" * 260) for i in range(1, 31))
     (repo_dir / "wide_lines.py").write_text(wide_lines, encoding="utf-8")
 
@@ -268,29 +364,49 @@ async def test_read_code_slice_normal_and_truncations(
     assert ok_res["ok"] is True
     assert ok_res["start_line"] == 2
     assert ok_res["end_line"] == 4
-    assert ok_res["total_lines"] == 120
+    assert ok_res["total_lines"] == 180
     assert ok_res["truncated"] is False
     assert "2: line_content_2" in ok_res["content"]
     assert "4: line_content_4" in ok_res["content"]
 
-    # 超过 80 行钳位
-    cap_lines_res = await code_explorer.read_code_slice(1, 1, "long_lines.py", 1, 120)
+    # 超过 150 行钳位
+    cap_lines_res = await code_explorer.read_code_slice(1, 1, "long_lines.py", 1, 180)
     assert cap_lines_res["ok"] is True
     assert cap_lines_res["start_line"] == 1
-    assert cap_lines_res["end_line"] == 80
+    assert cap_lines_res["end_line"] == 150
     assert cap_lines_res["truncated"] is True
 
-    # 超过 4000 字符截断
+    # 超过 6000 字符截断
     cap_chars_res = await code_explorer.read_code_slice(1, 1, "wide_lines.py", 1, 30)
     assert cap_chars_res["ok"] is True
     assert cap_chars_res["truncated"] is True
-    assert len(cap_chars_res["content"]) <= 4000
+    assert 4000 < len(cap_chars_res["content"]) <= 6000
     assert cap_chars_res["end_line"] < 30
 
     # 非法行号
     bad_range = await code_explorer.read_code_slice(1, 1, "long_lines.py", 0, 10)
     assert bad_range["ok"] is False
     assert bad_range["error_code"] == "INVALID_LINE_RANGE"
+
+
+@pytest.mark.asyncio
+async def test_read_code_slice_continuation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "sample.py").write_text("first\nsecond\nthird\n", encoding="utf-8")
+    FakeDbHarness(monkeypatch, [_make_repo(1, "slice-repo", tmp_path)])
+
+    first_slice = await code_explorer.read_code_slice(1, 1, "sample.py", 1, 2)
+    assert first_slice["has_more"] is True
+    assert first_slice["next_start_line"] == first_slice["end_line"] + 1 == 3
+
+    final_slice = await code_explorer.read_code_slice(
+        1, 1, "sample.py", first_slice["next_start_line"], 3
+    )
+    assert final_slice["end_line"] == final_slice["total_lines"] == 3
+    assert final_slice["has_more"] is False
+    assert final_slice["next_start_line"] is None
 
 
 # ---------------------------------------------------------------- 3. 越权与敏感文件拦截
@@ -368,15 +484,15 @@ async def test_index_workspace_repo_demo_and_limits(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """验证索引扫描统计文件数、语言分布、接口入口、表引用及数据库回写，并限制上限 40 条。"""
+    """验证演示仓索引与索引条数上限。"""
     big_repo = tmp_path / "big_repo"
     big_repo.mkdir()
-    ep_lines = "\n".join(f'@app.get("/api/v1/items/{i}")' for i in range(55))
-    sql_lines = "\n".join(f'sql_{i} = "SELECT * FROM demo_table_{i}"' for i in range(55))
+    ep_lines = "\n".join(f'@app.get("/api/v1/items/{i}")' for i in range(90))
+    sql_lines = "\n".join(f'sql_{i} = "SELECT * FROM demo_table_{i}"' for i in range(90))
     (big_repo / "routes.py").write_text(ep_lines + "\n" + sql_lines + "\n", encoding="utf-8")
 
     repos = [
-        _make_repo(1, "wms-exe-demo", DEMO_EXE_DIR),
+        _make_repo(1, "wms-exe-demo", DEMO_EXE_DIR, index_meta={"description": "演示仓"}),
         _make_repo(2, "wms-wms-demo", DEMO_WMS_DIR),
         _make_repo(3, "big-repo", big_repo),
         _make_repo(4, "missing-repo", tmp_path / "not_exists"),
@@ -395,6 +511,8 @@ async def test_index_workspace_repo_demo_and_limits(
     )
     assert res_exe["last_indexed_at"] is not None
     assert len(harness.updates) == 1
+    assert "COALESCE(index_meta, '{}'::jsonb) || %s::jsonb" in harness.updates[0][0]
+    assert meta_exe["description"] == "演示仓"
 
     # 2. Python 演示仓（不应把 from __future__ / dataclasses 误识别为表名）
     res_wms = await code_explorer.index_workspace_repo(1, 2)
@@ -406,11 +524,13 @@ async def test_index_workspace_repo_demo_and_limits(
         set(meta_wms["table_references"])
     )
 
-    # 3. 上限 40 条截断
+    # 3. 索引条数上限
     res_big = await code_explorer.index_workspace_repo(1, 3)
     assert res_big["ok"] is True
-    assert len(res_big["index_meta"]["entry_points"]) == 40
-    assert len(res_big["index_meta"]["table_references"]) == 40
+    assert len(res_big["index_meta"]["entry_points"]) == 80
+    assert len(res_big["index_meta"]["table_references"]) == 80
+    assert len(res_big["index_meta"]["table_rw_summary"]["read"]) == 40
+    assert res_big["index_meta"]["entry_counts_by_kind"]["http"] == 90
 
     # 4. 非本机有效目录拦截
     res_missing = await code_explorer.index_workspace_repo(1, 4)
@@ -425,11 +545,11 @@ async def test_index_workspace_repo_demo_and_limits(
 async def test_mcp_server_registers_code_explorer_tools_with_auth(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """验证 3 个 Code Explorer 工具已在 FastMCP 注册并强制经过 authorize_datasource_call。"""
+    """验证 Code Explorer 工具注册及授权。"""
     server = create_mcp_server()
     tools = await server.list_tools()
     tool_names = {t.name for t in tools}
-    assert {"search_code_symbol", "read_code_slice", "index_workspace_repo"}.issubset(tool_names)
+    assert {"search_code_symbol", "read_code_slice", "index_workspace_repo", "trace_cross_repo_flow"} <= tool_names
 
     repos = [_make_repo(1, "wms-exe-demo", DEMO_EXE_DIR)]
     FakeDbHarness(monkeypatch, repos)
@@ -458,6 +578,15 @@ async def test_mcp_server_registers_code_explorer_tools_with_auth(
 
     # 访问底层 FastMCP tool manager 验证授权拦截与正常透传
     tool_map = {t.name: t for t in server._tool_manager.list_tools()}
+    assert "locate_symbol_definition" in tool_names
+    locate = tool_map["locate_symbol_definition"].fn
+    with pytest.raises(PermissionError):
+        await locate(workspace_id=1, symbol_name="BillingChargeService", ctx=bad_ctx)
+    assert (await locate(workspace_id=0, symbol_name="BillingChargeService", ctx=good_ctx))["error_code"] == (
+        "INVALID_WORKSPACE_ID"
+    )
+    located = await locate(workspace_id=1, symbol_name="BillingChargeService", ctx=good_ctx)
+    assert located["definitions"][0]["kind"] == "class"
     with pytest.raises(PermissionError):
         await tool_map["search_code_symbol"].fn(
             workspace_id=1, query="PACKAGING", ctx=bad_ctx
@@ -485,3 +614,137 @@ async def test_mcp_server_registers_code_explorer_tools_with_auth(
         ctx=good_ctx,
     )
     assert ok_index["ok"] is True
+
+    trace = tool_map["trace_cross_repo_flow"].fn
+    with pytest.raises(PermissionError):
+        await trace(workspace_id=1, symbol="PACKAGING", ctx=bad_ctx)
+    assert (await trace(workspace_id=1, symbol="PACKAGING", ctx=good_ctx))["total_hits"] > 0
+
+
+def test_index_polyglot_entries_and_mapper_tables(tmp_path: Path) -> None:
+    files = {
+        "App.java": '@RequestMapping("/orders")\n@Table(name="order_base")\nSpringApplication.run(App.class);',
+        "Worker.kt": '@Scheduled(fixedRate=1)\n@Async\n@XxlJob("sync")\n@OrderConsumer\n'
+                     '@RabbitListener\n@KafkaListener\n@JmsListener\n@RocketMQMessageListener\n'
+                     '@TableName(value = "order_kotlin")\nclass Worker : IDynamicTableName',
+        "Order.vue": 'const route = {path: "/orders"};\nAPI.patch("/orders");',
+        "client.ts": 'axios.get("/orders");\nhttp.post("/orders");\nrequest.delete("/orders");',
+        "routes.go": 'router.get("/orders")',
+        "routes.php": 'app.post("/orders")',
+        "a.py": '\n'.join(f'@app.get("/orders/{i}")' for i in range(90)),
+        "Order.xml": """
+            <!-- <select>SELECT * FROM ignored_table</select> -->
+            <select id="read">SELECT * FROM tb_task_order01
+                <if test="join">JOIN tb_task_order02 ON 1=1</if>
+                JOIN tb_task_order ON 1=1
+            </select>
+            <insert id="copy">INSERT INTO ${targetTable} SELECT * FROM source_table</insert>
+            <update id="update">UPDATE tb_task_order03 SET state = 1</update>
+            <delete id="remove">DELETE
+                FROM ${prefix}_unused
+            </delete>
+            <sql id="fragment">SELECT * FROM ignored_fragment</sql>
+        """,
+    }
+    for name, source in files.items():
+        (tmp_path / name).write_text(source, encoding="utf-8")
+
+    meta = code_explorer._scan_repo_index_sync(tmp_path, [])
+    assert meta["language_distribution"]["vue"] == 1
+    assert len(meta["entry_points"]) == 80
+    assert {entry["kind"] for entry in meta["entry_points"]} == set(code_explorer.ENTRY_KINDS)
+    assert meta["entry_counts_by_kind"] == {
+        "http": 93, "scheduled": 2, "mq": 6, "bootstrap": 1,
+        "frontend_route": 1, "frontend_api": 4,
+    }
+    assert meta["dynamic_table_providers"] == ["Worker.kt"]
+    assert meta["table_references"][0] == "tb_task_order<N>"
+    assert set(meta["table_references"]) == {
+        "tb_task_order<N>", "tb_task_order", "${targetTable}", "source_table",
+        "${prefix}_unused", "order_base", "order_kotlin",
+    }
+    assert meta["table_rw_summary"] == {
+        "read": ["tb_task_order<N>", "tb_task_order", "source_table"],
+        "write": ["${targetTable}", "tb_task_order<N>", "${prefix}_unused"],
+    }
+
+
+@pytest.mark.asyncio
+async def test_trace_prioritizes_index_and_groups_safe_hits(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    preferred = tmp_path / "preferred"
+    preferred.mkdir()
+    files = {
+        "Route.vue": 'const route = {path: "/orderTrace"};',
+        "App.java": '@GetMapping("/orderTrace")\n@Scheduled(cron="orderTrace")',
+        "Mapper.xml": '<select id="orderTrace">\nSELECT * FROM orderTrace\n</select>\n'
+                      '<update id="write">UPDATE orderTrace SET state = 1</update>',
+        "notes.txt": "orderTrace " + "x" * 160,
+        ".env": "orderTrace",
+        "ignored/local.txt": "orderTrace",
+        "NODE_MODULES/local.js": "orderTrace",
+    }
+    for name, source in files.items():
+        file = preferred / name
+        file.parent.mkdir(exist_ok=True)
+        file.write_text(source, encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("orderTrace", encoding="utf-8")
+    try:
+        (preferred / "link.txt").symlink_to(outside)
+    except OSError:
+        pass  # Symlink creation can require privileges on Windows.
+
+    FakeDbHarness(monkeypatch, [
+        _make_repo(1, "secondary", tmp_path),
+        _make_repo(2, "preferred", preferred, index_meta={"description": "ORDERTRACE"}, ignore_patterns=["ignored"]),
+        _make_repo(3, "inactive", preferred, is_active=False),
+        _make_repo(4, "other-workspace", preferred, workspace_id=2),
+    ])
+    monkeypatch.setattr(code_explorer.shutil, "which", lambda _cmd: "rg")
+
+    def timeout(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert kwargs["timeout"] == 5.0
+        raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+
+    monkeypatch.setattr(code_explorer.subprocess, "run", timeout)
+    result = await code_explorer.trace_cross_repo_flow(1, "orderTrace", max_repos=0)
+    assert result["ok"] and result["truncated"]
+    assert result["matched_repos_count"] == 1
+    assert result["total_hits"] == 7
+    assert all(result["flow_stages"].values())
+    for hits in result["flow_stages"].values():
+        assert all(hit["repo_id"] == 2 and len(hit["preview"]) <= 140 for hit in hits)
+    assert {hit["line_no"] for hit in result["flow_stages"]["data_reads"]} == {1, 2}
+    limited = await code_explorer.trace_cross_repo_flow(1, "orderTrace", 0, 0)
+    assert limited["total_hits"] == 1 and limited["truncated"]
+    assert not (await code_explorer.trace_cross_repo_flow(1, "  "))["ok"]
+
+    def rg_success(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert kwargs["timeout"] == 5.0
+        return subprocess.CompletedProcess(
+            args, 0, '../outside.txt:1:orderTrace\n.env:1:orderTrace\n'
+                     'Route.vue:1:const route = {path: "/orderTrace"};\n', "",
+        )
+
+    monkeypatch.setattr(code_explorer.subprocess, "run", rg_success)
+    rg_result = await code_explorer.trace_cross_repo_flow(1, "orderTrace", 1)
+    assert rg_result["total_hits"] == 1
+    assert rg_result["flow_stages"]["frontend_entries"][0]["rel_path"] == "Route.vue"
+
+    def git_after_rg_failure(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if args[0] == "rg":
+            return subprocess.CompletedProcess(args, 2, "", "")
+        assert args[0] == "git"
+        assert args[1:4] == ["-C", str(preferred.resolve()), "grep"]
+        assert "--no-index" in args and ":(exclude,glob)**/node_modules/**" in args
+        return subprocess.CompletedProcess(
+            args, 0, ".env\x001\x00orderTrace\nRoute.vue\x001\x00orderTrace\n", "",
+        )
+
+    monkeypatch.setattr(code_explorer.shutil, "which", lambda cmd: cmd)
+    monkeypatch.setattr(code_explorer.subprocess, "run", git_after_rg_failure)
+    git_result = await code_explorer.trace_cross_repo_flow(1, "orderTrace", 1)
+    assert git_result["total_hits"] == 1
+    assert git_result["flow_stages"]["frontend_entries"][0]["rel_path"] == "Route.vue"

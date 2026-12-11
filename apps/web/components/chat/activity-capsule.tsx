@@ -6,6 +6,15 @@ import { ToolCallCard } from "@/components/chat/tool-call-card";
 import { resolveToolDisplayMeta } from "@/components/providers/workbench-state";
 import type { AssistantMessage, UserRole } from "@/lib/types";
 
+function normalizeCompactLabel(displayLabel?: string): string {
+  if (!displayLabel) return "";
+  return displayLabel
+    .trim()
+    .replace(/^(?:正在|已)/, "")
+    .replace(/[…]+$/, "")
+    .trim();
+}
+
 export function ActivityCapsule({
   message,
   userRole,
@@ -29,30 +38,45 @@ export function ActivityCapsule({
     toolCount > 0 && message.tools.every((tool) => resolveToolDisplayMeta(tool).hiddenDetails);
   const compactOnly = operatorView || allHidden;
 
-  const label = compactOnly
-    ? running
-      ? `正在进行 ${count} 项业务数据核查`
-      : `已完成 ${count} 项业务数据核查`
-    : running
-      ? `正在进行 ${count} 项系统排查`
-      : `已完成 ${count} 项系统排查${duration > 0 ? ` · ${duration}ms` : ""}`;
-
   if (compactOnly) {
+    const seen = new Set<string>();
+    const compactActions: string[] = [];
+    for (const tool of message.tools) {
+      const action = normalizeCompactLabel(resolveToolDisplayMeta(tool).displayLabel);
+      if (!action || seen.has(action)) continue;
+      seen.add(action);
+      compactActions.push(action);
+      if (compactActions.length >= 3) break;
+    }
+
+    const runningAction = [...message.tools]
+      .reverse()
+      .map((tool) =>
+        tool.status === "running"
+          ? normalizeCompactLabel(resolveToolDisplayMeta(tool).displayLabel)
+          : "",
+      )
+      .find(Boolean);
+    const currentAction = runningAction || compactActions[0];
+
+    const compactLabel = running
+      ? currentAction
+        ? `正在${currentAction}…`
+        : "正在核查业务信息…"
+      : compactActions.length > 0
+        ? `已核对：${compactActions.join("、")}`
+        : "已完成业务核查";
+
     return (
-      <div className="mb-3 text-[12.5px] leading-5 text-muted">
-        {label}
-        {!running && message.tools.some((tool) => resolveToolDisplayMeta(tool).displayLabel) ? (
-          <ul className="mt-1.5 space-y-0.5 text-[12px] text-ink-2">
-            {message.tools.map((tool) => {
-              const { displayLabel } = resolveToolDisplayMeta(tool);
-              if (!displayLabel) return null;
-              return <li key={tool.callId}>{displayLabel}</li>;
-            })}
-          </ul>
-        ) : null}
+      <div className="mb-3 truncate text-[12.5px] leading-5 text-muted" title={compactLabel}>
+        {compactLabel}
       </div>
     );
   }
+
+  const label = running
+    ? `正在进行 ${count} 项系统排查`
+    : `已完成 ${count} 项系统排查${duration > 0 ? ` · ${duration}ms` : ""}`;
 
   const visibleTools = message.tools.filter((tool) => !resolveToolDisplayMeta(tool).hiddenDetails);
   const hiddenTools = message.tools.filter((tool) => resolveToolDisplayMeta(tool).hiddenDetails);

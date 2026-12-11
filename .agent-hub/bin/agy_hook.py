@@ -110,6 +110,7 @@ DEFAULT_QUOTA_TOOLS = ("antigravity", "cursor", "codex", "claude")
 VALID_QUOTA_LEVELS = {"green", "yellow", "red"}
 CONTEXT_WARN_TIERS = (150_000, 220_000, 300_000)
 CONTEXT_WARN_TOKENS = CONTEXT_WARN_TIERS[0]
+CONTEXT_MAX_COMPACTIONS = 2
 CTX_WARN_STATE_FILE = hub.REPO_ROOT / ".agent-hub" / "runs" / ".hook_ctx_warn_state.json"
 MODEL_TIER_RULE = (
     "子 Agent 模型建议："
@@ -330,6 +331,22 @@ def _parse_nonneg_int(val: Any) -> int:
     except (TypeError, ValueError):
         return 0
     return parsed if parsed > 0 else 0
+
+
+def _count_conversation_compactions(conv_id: str, brain_dir: Path | None = None) -> int:
+    """Count CHECKPOINT compaction records in conversation transcript."""
+    try:
+        transcript_path = _resolve_transcript_path(conv_id, brain_dir)
+        if transcript_path is None or not transcript_path.exists():
+            return 0
+        count = 0
+        with transcript_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if '"type": "CHECKPOINT"' in line or '"type":"CHECKPOINT"' in line:
+                    count += 1
+        return count
+    except Exception:
+        return 0
 
 
 def _get_conversation_context_usage(conv_id: str, brain_dir: Path | None = None) -> tuple[int, int]:
@@ -574,17 +591,20 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
         assigned = info.get("assigned_to")
         mode = info.get("execution_mode")
         if mode == "dispatch_cli":
-            how = f"大模块/多文件优先通过 `hub.py dispatch --role {role_id}` 派给 `{assigned}`（改工程代码必派子 Agent/CLI）"
+            how = f"大模块/多文件优先通过 `hub.py dispatch --role {role_id}` 派给 `{assigned}`（≥3文件或跨栈大模块并发派单）"
         elif mode == "unavailable":
             how = "当前无可用执行者，请检查职责、水位和启用状态"
         else:
-            how = f"工程代码小中改动由 `{assigned}` 拉起 `invoke_subagent` 协同执行（非代码杂活主会话直做）"
+            how = f"≤2文件小改/微调直接修改不套娃；复杂子任务由 `{assigned}` 拉起 `invoke_subagent` 协同执行"
         lines.append(f"- [{role_id}] ({scope}) -> {how}")
 
     if external_first and online_cli:
         lines.append("多模块任务按体量、实时水位与连通性灵活混排外部 CLI 与内置子 Agent，不死板押注单一来源。")
     else:
         lines.append("多模块任务同回合并发派发给可用 CLI 或内置子 Agent。")
+    lines.append(
+        "方案输出前强制二次复核（新会话永久生效）: 每次给出技术方案、排障结论或执行计划前，必须先内部完成两遍评审（拆解根因后主动挑刺查漏），确认无明显坑点后再输出。"
+    )
     lines.append(
         "产品与视觉铁律: 前端 UI 与业务回复严守「去 AI 味」红线（克制企业级 B 端质感，禁用紫蓝渐变/Emoji 堆砌/AI 套话），派单给 Cursor 时必须附带此约束。"
     )
@@ -1014,18 +1034,24 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     if not rel_path or rel_path == ".":
         return {"decision": "allow"}
 
+    is_subagent = _is_subagent(payload)
+    conv_id = str(payload.get("conversationId") or "").strip()
+    self_run_id = _lookup_subagent_run_id(conv_id) if is_subagent and conv_id else ""
+
     if tool_name in WRITE_TOOL_NAMES:
         now = time.time()
         with hub._active_runs_file_lock():
             runs = hub._read_active_runs_raw()["runs"]
         for run in runs:
+            run_id = str(run.get("run_id") or "")
+            if run_id == self_run_id or run_id.startswith("subagent:"):
+                continue
             if (
                 run.get("status") == "running"
                 and run.get("agent") and run["agent"] != "antigravity"
                 and hub._lease_is_live(run, now)
                 and hub._files_overlap([rel_path], hub._run_lock_scope(run))
             ):
-                run_id = run["run_id"]
                 _append_audit("PreToolUse", {
                     "tool": tool_name, "path": rel_path, "run_id": run_id, "decision": "deny",
                 })
@@ -1034,12 +1060,9 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                     "reason": f"[.agent-hub 文件租约] `{rel_path}` 被任务 {run_id} 占用，请查看 8200 看板。",
                 }
 
-    is_subagent = _is_subagent(payload)
     if is_subagent:
-        conv_id = str(payload.get("conversationId") or "").strip()
-        run_id = _lookup_subagent_run_id(conv_id)
-        if run_id:
-            _call_hub_recorder("record_subagent_file", run_id, rel_path)
+        if self_run_id:
+            _call_hub_recorder("record_subagent_file", self_run_id, rel_path)
 
     _append_audit(
         "PreToolUse",
@@ -1135,12 +1158,18 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     if should_nudge:
         lines.append(_format_quota_summary(compact=True))
         lines.append(
-            "先纠偏与只读分析再估时派单；非代码直做，改工程代码必派子Agent（中小flash/大模块混排）；派单必报4列表，收工必报结算表。"
+            "方案输出前必做二次复核；≤2文件小改/微调直接动手不套娃，≥3文件大模块先报4列表再并发派单，收工报结算表。"
         )
     if should_warn_ctx:
-        lines.append(
-            f"[.agent-hub 上下文膨胀预警] 当前会话总上下文已达 {ctx_tokens // 1000}K（本轮新增输入 {new_input // 1000}K，触发 {current_tier // 1000}K 档位），请在回复末尾提醒用户执行 /compact 压缩上下文，或回复「交接」写入 .agent-hub/HANDOFF.md 后开新会话。"
-        )
+        compactions = _count_conversation_compactions(conv_id)
+        if compactions >= CONTEXT_MAX_COMPACTIONS:
+            lines.append(
+                f"[.agent-hub 上下文膨胀预警] 当前会话已压缩 {compactions} 次且总上下文再次达 {ctx_tokens // 1000}K（触发 {current_tier // 1000}K 档位），强烈建议直接回复「交接」或开新会话，不再继续 /compact。"
+            )
+        else:
+            lines.append(
+                f"[.agent-hub 上下文膨胀预警] 当前会话总上下文已达 {ctx_tokens // 1000}K（本轮新增输入 {new_input // 1000}K，触发 {current_tier // 1000}K 档位），请在回复末尾提醒用户执行 /compact 压缩上下文，或回复「交接」写入 .agent-hub/HANDOFF.md 后开新会话。"
+            )
     return {"injectSteps": [{"systemMessage": {"systemMessage": "\n".join(lines)}}]}
 
 

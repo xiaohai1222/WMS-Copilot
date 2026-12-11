@@ -9,7 +9,7 @@ const { tmpdir } = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { promisify } = require('node:util');
-const { TOKEN_FILE, tryDelegateToControlServer } = require('./manager.cjs');
+const { TOKEN_FILE, tryDelegateToControlServer, parseNetstatListening } = require('./manager.cjs');
 
 const busyError = { error: '正在执行：正在启动 MCP…，请稍候' };
 const accepted = { operation: { id: 2 } };
@@ -189,4 +189,33 @@ test('CLI 预先校验全部目标，串行执行并在首个失败时停止', a
   failingTarget = 'agent';
   await assert.rejects(runCli('mcp', 'agent', 'web'), { code: 1 });
   assert.deepEqual(calls, ['POST restart mcp', 'GET state', 'POST restart agent']);
+});
+
+test('parseNetstatListening 解析 IPv4/IPv6、去重、过滤非 LISTENING 及未命中端口', () => {
+  const sample = `
+Active Connections
+
+  Proto  Local Address          Foreign Address        State           PID
+  TCP    0.0.0.0:8100           0.0.0.0:0              LISTENING       1234
+  TCP    127.0.0.1:8100         0.0.0.0:0              LISTENING       1234
+  TCP    [::]:8100              [::]:0                 LISTENING       5678
+  TCP    [::1]:8101             [::]:0                 LISTENING       2345
+  TCP    127.0.0.1:8100         127.0.0.1:50123        ESTABLISHED     9999
+  TCP    127.0.0.1:8200         0.0.0.0:0              TIME_WAIT       0
+  TCP    127.0.0.1:9999         0.0.0.0:0              LISTENING       7777
+  UDP    0.0.0.0:8100           *:*                                    8888
+`;
+
+  assert.deepEqual(parseNetstatListening(sample, [8100, 8101, 8200]), [
+    { port: 8100, pid: 1234 },
+    { port: 8100, pid: 5678 },
+    { port: 8101, pid: 2345 },
+  ]);
+
+  assert.deepEqual(parseNetstatListening(sample, new Set([8101])), [
+    { port: 8101, pid: 2345 },
+  ]);
+
+  assert.deepEqual(parseNetstatListening(sample, [3001, 5435]), []);
+  assert.deepEqual(parseNetstatListening('', [8100]), []);
 });

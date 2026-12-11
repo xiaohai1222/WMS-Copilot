@@ -566,18 +566,32 @@ async def test_datasource_config_readonly(engine: str, dsn_ref: str, timeout_ms:
     }
 
 
-async def inspect_datasource_schema(workspace_id: int, datasource_id: int) -> dict:
+async def inspect_datasource_schema(
+    workspace_id: int,
+    datasource_id: int,
+    table_pattern: str | None = None,
+) -> dict:
     try:
         source = _active(await _lookup(workspace_id, datasource_id))
         engine = source["engine"]
+        pattern = table_pattern.strip() if isinstance(table_pattern, str) else ""
+        like_val = (pattern if "%" in pattern else f"%{pattern}%") if pattern else None
 
         def inspect(conn):
             with conn.cursor() as cur:
-                cur.execute(
+                sql = (
                     "SELECT table_schema, table_name, column_name, data_type "
-                    "FROM information_schema.columns WHERE " + _table_scope(engine) +
-                    " ORDER BY table_schema, table_name, ordinal_position LIMIT 501"
+                    "FROM information_schema.columns WHERE " + _table_scope(engine)
                 )
+                params: list[Any] = []
+                if like_val is not None:
+                    sql += " AND table_name LIKE %s"
+                    params.append(like_val)
+                sql += " ORDER BY table_schema, table_name, ordinal_position LIMIT 501"
+                if params:
+                    cur.execute(sql, tuple(params))
+                else:
+                    cur.execute(sql)
                 return cur.fetchall()
 
         rows = await _run(source, inspect)
@@ -585,7 +599,14 @@ async def inspect_datasource_schema(workspace_id: int, datasource_id: int) -> di
             row for row in rows[:500]
             if row["table_name"].casefold() not in PRIVATE_TABLES and row["table_schema"].casefold() not in SYSTEM_SCHEMAS
         ]
-        return {"ok": True, "columns": columns, "truncated": len(rows) > 500}
+        tables = list(dict.fromkeys(row["table_name"] for row in columns))
+        return {
+            "ok": True,
+            "columns": columns,
+            "table_count": len(tables),
+            "tables": tables[:50],
+            "truncated": len(rows) > 500,
+        }
     except GuardrailError as exc:
         return _blocked(exc)
     except Exception:

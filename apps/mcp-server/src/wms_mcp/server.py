@@ -17,8 +17,10 @@ from wms_mcp.db import db
 from wms_mcp.tools.billing import get_billing_diff as _get_billing_diff
 from wms_mcp.tools.code_explorer import (
     index_workspace_repo as _index_workspace_repo,
+    locate_symbol_definition as _locate_symbol_definition,
     read_code_slice as _read_code_slice,
     search_code_symbol as _search_code_symbol,
+    trace_cross_repo_flow as _trace_cross_repo_flow,
 )
 from wms_mcp.tools.inventory import get_inventory_ledger as _get_inventory_ledger
 from wms_mcp.tools.logistics import (
@@ -343,10 +345,19 @@ def create_mcp_server(
         if not expected or not hmac.compare_digest(supplied.encode(), expected.encode()):
             raise PermissionError("数据源工具需要内部服务授权")
 
-    @mcp.tool(description="读取已配置数据源的表和列结构")
-    async def inspect_datasource_schema(workspace_id: int, datasource_id: int, ctx: Context) -> dict[str, Any]:
+    @mcp.tool(name="inspect_datasource_schema", description="读取已配置数据源的表和列结构")
+    async def inspect_datasource_schema(
+        workspace_id: int,
+        datasource_id: int,
+        ctx: Context,
+        table_pattern: str | None = None,
+    ) -> dict[str, Any]:
         authorize_datasource_call(ctx)
-        return await _inspect_datasource_schema(workspace_id, datasource_id)
+        return await _inspect_datasource_schema(
+            workspace_id,
+            datasource_id,
+            table_pattern=table_pattern,
+        )
 
     @mcp.tool(description="在指定工作区的数据源上审核并执行限量只读查询，支持仅检查执行计划")
     async def safe_readonly_query(
@@ -390,6 +401,22 @@ def create_mcp_server(
             max_results=max_results,
         )
 
+    @mcp.tool(name="locate_symbol_definition", description="定位工作区代码中的符号定义及其上下文")
+    async def locate_symbol_definition(
+        workspace_id: int,
+        symbol_name: str,
+        ctx: Context,
+        repo_id: int | None = None,
+        max_definitions: int = 3,
+        body_lines: int = 120,
+    ) -> dict[str, Any]:
+        authorize_datasource_call(ctx)
+        if workspace_id < 1:
+            return {"ok": False, "error_code": "INVALID_WORKSPACE_ID", "message": "工作区 ID 必须为正整数"}
+        return await _locate_symbol_definition(
+            workspace_id, symbol_name, repo_id, max_definitions, body_lines,
+        )
+
     @mcp.tool(description="在沙箱边界内按行切片读取工作区代码文件（单次最多 80 行 / 4000 字符）")
     async def read_code_slice(
         workspace_id: int,
@@ -416,6 +443,17 @@ def create_mcp_server(
     ) -> dict[str, Any]:
         authorize_datasource_call(ctx)
         return await _index_workspace_repo(workspace_id=workspace_id, repo_id=repo_id)
+
+    @mcp.tool(name="trace_cross_repo_flow", description="按阶段汇总同一符号在工作区各仓库中的代码线索")
+    async def trace_cross_repo_flow(
+        workspace_id: int,
+        symbol: str,
+        ctx: Context,
+        max_repos: int = 7,
+        max_hits_per_repo: int = 8,
+    ) -> dict[str, Any]:
+        authorize_datasource_call(ctx)
+        return await _trace_cross_repo_flow(workspace_id, symbol, max_repos, max_hits_per_repo)
 
     return mcp
 

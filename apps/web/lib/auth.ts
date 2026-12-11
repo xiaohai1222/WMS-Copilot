@@ -8,8 +8,9 @@ export const DEMO_PASSWORD = "Demo1234!";
 
 export const DEMO_ACCOUNTS = [
   { username: "dev_li", displayName: "李研发", roleLabel: "研发" },
-  { username: "ops_alice", displayName: "客服 Alice", roleLabel: "客服" },
-  { username: "ops_bob", displayName: "客服 Bob", roleLabel: "客服" },
+  { username: "support_chen", displayName: "客服 Chen", roleLabel: "客服" },
+  { username: "ops_alice", displayName: "运营 Alice", roleLabel: "运营" },
+  { username: "ops_bob", displayName: "运营 Bob", roleLabel: "运营" },
 ] as const;
 
 export type UserRole = UserOut["role"];
@@ -17,7 +18,8 @@ export type UserRole = UserOut["role"];
 export const ROLE_LABEL: Record<UserRole, string> = {
   admin: "超管",
   developer: "研发",
-  operator: "客服",
+  support: "客服",
+  operator: "运营",
 };
 
 export interface LoginResponse {

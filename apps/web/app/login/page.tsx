@@ -136,7 +136,7 @@ export default function LoginPage() {
           <div>
             <h1 className="text-lg font-semibold text-ink">WMS-Copilot</h1>
             <p className="mt-1 text-sm text-muted">
-              {tab === "login" ? "登录后进入跨境云仓智能运维工作台" : "注册新客服账号并自动进入工作台"}
+              {tab === "login" ? "登录后进入跨境云仓智能运维工作台" : "注册新运营账号并自动进入工作台"}
             </p>
           </div>
         </div>

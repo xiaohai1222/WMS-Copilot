@@ -281,7 +281,7 @@ export interface AssistantMessage {
 
 export type ChatMessage = UserMessage | AssistantMessage;
 
-export type UserRole = "operator" | "developer" | "admin";
+export type UserRole = "operator" | "support" | "developer" | "admin";
 
 export interface UserDataScope {
   scope_type: "all" | "warehouse" | "seller";

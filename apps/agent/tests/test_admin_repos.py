@@ -81,11 +81,26 @@ async def _cleanup_workspace(workspace_id: int | None) -> None:
 
 @pytest.mark.asyncio
 async def test_code_tools_and_schemas_contract() -> None:
-    assert CODE_READ_TOOLS == frozenset({"search_code_symbol", "read_code_slice"})
-    assert CODE_TOOLS == frozenset({"search_code_symbol", "read_code_slice", "index_workspace_repo"})
+    assert CODE_READ_TOOLS == frozenset(
+        {"search_code_symbol", "read_code_slice", "trace_cross_repo_flow", "locate_symbol_definition"}
+    )
+    assert CODE_TOOLS == frozenset(
+        {
+            "search_code_symbol",
+            "read_code_slice",
+            "trace_cross_repo_flow",
+            "locate_symbol_definition",
+            "index_workspace_repo",
+        }
+    )
 
     schema_names = [item["function"]["name"] for item in CODE_CHAT_TOOL_SCHEMAS]
-    assert schema_names == ["search_code_symbol", "read_code_slice"]
+    assert schema_names == [
+        "search_code_symbol",
+        "read_code_slice",
+        "trace_cross_repo_flow",
+        "locate_symbol_definition",
+    ]
     for item in CODE_CHAT_TOOL_SCHEMAS:
         props = item["function"]["parameters"]["properties"]
         assert "workspace_id" not in props
@@ -383,7 +398,7 @@ async def test_diagnose_agent_node_dynamic_repo_binding_and_tool_message_compact
 
     async def _fake_call_code_tool(tool_name: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], int]:
         code_calls.append((tool_name, arguments))
-        return {"ok": True, "file_path": arguments["file_path"], "content": "Z" * 5500}, 15
+        return {"ok": True, "file_path": arguments["file_path"], "content": "Z" * 7000}, 15
 
     repo_rows_holder: list[list[dict[str, Any]]] = [[]]
 
@@ -403,6 +418,7 @@ async def test_diagnose_agent_node_dynamic_repo_binding_and_tool_message_compact
     await graph_nodes.diagnose_agent_node(
         {
             "workspace_id": 12,
+            "user_role": "developer",
             "user_query": "排查订单状态",
             "retrieval_mode": "hybrid_rerank",
             "needs_rag": False,
@@ -429,6 +445,7 @@ async def test_diagnose_agent_node_dynamic_repo_binding_and_tool_message_compact
     result = await graph_nodes.diagnose_agent_node(
         {
             "workspace_id": 12,
+            "user_role": "developer",
             "user_query": "查一下 orders.py 源码逻辑",
             "retrieval_mode": "hybrid_rerank",
             "needs_rag": False,
@@ -436,7 +453,13 @@ async def test_diagnose_agent_node_dynamic_repo_binding_and_tool_message_compact
             "order_context": {},
         }
     )
-    assert bound_tool_names[-1] == ["get_order_detail", "search_code_symbol", "read_code_slice"]
+    assert bound_tool_names[-1] == [
+        "get_order_detail",
+        "search_code_symbol",
+        "read_code_slice",
+        "trace_cross_repo_flow",
+        "locate_symbol_definition",
+    ]
     sys_b = next(m for m in seen_convos[0] if isinstance(m, SystemMessage))
     assert "【当前工作区已启用的代码仓库】" in sys_b.content
     assert "wms-orders-svc" in sys_b.content
@@ -449,12 +472,31 @@ async def test_diagnose_agent_node_dynamic_repo_binding_and_tool_message_compact
     assert code_calls[0][1]["workspace_id"] == 12
     assert code_calls[0][1]["repo_id"] == 7
 
-    # 验证超 4000 字符的 ToolMessage 被截断并附带提示
+    # 验证超 6500 字符的 ToolMessage 被截断并附带提示
     tool_msgs = [m for m in seen_convos[1] if isinstance(m, ToolMessage)]
     ok_msg = next(m for m in tool_msgs if m.tool_call_id == "call_ok")
-    assert len(ok_msg.content) <= 4000
+    assert len(ok_msg.content) <= 6500
     assert ok_msg.content.endswith("【结果已截断，请缩小查询或行号范围】")
 
     bad_msg = next(m for m in tool_msgs if m.tool_call_id == "call_bad_repo")
     assert json.loads(bad_msg.content)["ok"] is False
     assert len(result["tool_traces"]) == 2
+
+    # 场景 C：operator 非技术角色即使工作区有活跃仓库，也不绑定代码仓工具、不注入仓库名称
+    seen_convos.clear()
+    monkeypatch.setattr(graph_nodes, "_build_llm", lambda **_kw: _FakeLLM(trigger_code_tools=False))
+    await graph_nodes.diagnose_agent_node(
+        {
+            "workspace_id": 12,
+            "user_role": "operator",
+            "user_query": "查一下订单为什么卡住了",
+            "retrieval_mode": "hybrid_rerank",
+            "needs_rag": False,
+            "allowed_tenants": [],
+            "order_context": {},
+        }
+    )
+    assert bound_tool_names[-1] == ["get_order_detail"]
+    sys_c = next(m for m in seen_convos[-1] if isinstance(m, SystemMessage))
+    assert "【当前工作区已启用的代码仓库】" not in sys_c.content
+    assert "wms-orders-svc" not in sys_c.content

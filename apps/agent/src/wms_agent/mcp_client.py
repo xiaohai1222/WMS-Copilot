@@ -32,7 +32,9 @@ READ_ONLY_TOOLS: frozenset[str] = frozenset(
 HIGH_RISK_WRITE_TOOLS: frozenset[str] = frozenset({"create_compensation_ticket"})
 DATASOURCE_READ_TOOLS = frozenset({"inspect_datasource_schema", "safe_readonly_query"})
 DATASOURCE_TOOLS = DATASOURCE_READ_TOOLS | {"test_datasource_readonly", "test_datasource_config_readonly"}
-CODE_READ_TOOLS = frozenset({"search_code_symbol", "read_code_slice"})
+CODE_READ_TOOLS = frozenset(
+    {"search_code_symbol", "read_code_slice", "trace_cross_repo_flow", "locate_symbol_definition"}
+)
 CODE_TOOLS = CODE_READ_TOOLS | {"index_workspace_repo"}
 DATASOURCE_CHAT_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
@@ -42,7 +44,13 @@ DATASOURCE_CHAT_TOOL_SCHEMAS: list[dict[str, Any]] = [
             "description": "查看当前工作区已启用数据源的表和字段。",
             "parameters": {
                 "type": "object",
-                "properties": {"datasource_id": {"type": "integer"}},
+                "properties": {
+                    "datasource_id": {"type": "integer"},
+                    "table_pattern": {
+                        "type": "string",
+                        "description": "按表名关键词或通配符过滤，如 tb_ordertask_log 或 tb_task_order%，查海量分表库时必传",
+                    },
+                },
                 "required": ["datasource_id"],
                 "additionalProperties": False,
             },
@@ -94,6 +102,40 @@ CODE_CHAT_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "end_line": {"type": "integer", "description": "可选：结束行号"},
                 },
                 "required": ["repo_id", "file_path"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "trace_cross_repo_flow",
+            "description": "在当前工作区的代码仓库中追踪同一符号，定位跨仓库流转的关键位置。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "symbol": {"type": "string"},
+                    "max_hits_per_repo": {"type": "integer"},
+                },
+                "required": ["symbol"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "locate_symbol_definition",
+            "description": "直接定位代码符号的定义，返回包含注解的方法体片段。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "symbol_name": {"type": "string", "description": "类名.方法名、方法名、类名或 MyBatis SQL id"},
+                    "repo_id": {"type": "integer", "description": "限定搜索的目标仓库 ID"},
+                    "max_definitions": {"type": "integer", "description": "返回定义数量上限"},
+                    "body_lines": {"type": "integer", "description": "返回定义正文的行数上限"},
+                },
+                "required": ["symbol_name"],
                 "additionalProperties": False,
             },
         },

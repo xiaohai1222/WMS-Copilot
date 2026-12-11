@@ -46,14 +46,20 @@ DEFAULT_DEMO_USERS: tuple[dict[str, Any], ...] = (
     },
     {
         "username": "ops_alice",
-        "display_name": "客服 Alice",
+        "display_name": "运营 Alice",
         "role": "operator",
-        "allowed_tenants": [],
+        "allowed_tenants": ["1008", "1009"],
     },
     {
         "username": "ops_bob",
-        "display_name": "客服 Bob",
+        "display_name": "运营 Bob",
         "role": "operator",
+        "allowed_tenants": ["1008"],
+    },
+    {
+        "username": "support_chen",
+        "display_name": "客服 Chen",
+        "role": "support",
         "allowed_tenants": [],
     },
 )
@@ -158,19 +164,54 @@ def _seed_on_connection(conn: Connection[Any]) -> dict[str, Any]:
                 pw_hash = hash_password(raw_password)
                 cur.execute(
                     """
-                    INSERT INTO users (username, display_name, password_hash, role, is_active, allowed_tenants)
-                    VALUES (%s, %s, %s, %s, TRUE, %s::jsonb)
-                    ON CONFLICT (username) DO NOTHING
-                    RETURNING username
-                    """,
-                    (
-                        item["username"],
-                        item["display_name"],
-                        pw_hash,
-                        item["role"],
-                        json.dumps(item["allowed_tenants"], ensure_ascii=False),
-                    ),
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_name = 'users' AND column_name = 'data_scope'
+                    LIMIT 1
+                    """
                 )
+                has_data_scope = cur.fetchone() is not None
+                if has_data_scope:
+                    data_scope_json = json.dumps(
+                        {
+                            "scope_type": "all",
+                            "tenant_ids": item["allowed_tenants"],
+                            "warehouse_ids": [],
+                            "seller_ids": [],
+                        },
+                        ensure_ascii=False,
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO users (username, display_name, password_hash, role, is_active, allowed_tenants, data_scope)
+                        VALUES (%s, %s, %s, %s, TRUE, %s::jsonb, %s::jsonb)
+                        ON CONFLICT (username) DO NOTHING
+                        RETURNING username
+                        """,
+                        (
+                            item["username"],
+                            item["display_name"],
+                            pw_hash,
+                            item["role"],
+                            json.dumps(item["allowed_tenants"], ensure_ascii=False),
+                            data_scope_json,
+                        ),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        INSERT INTO users (username, display_name, password_hash, role, is_active, allowed_tenants)
+                        VALUES (%s, %s, %s, %s, TRUE, %s::jsonb)
+                        ON CONFLICT (username) DO NOTHING
+                        RETURNING username
+                        """,
+                        (
+                            item["username"],
+                            item["display_name"],
+                            pw_hash,
+                            item["role"],
+                            json.dumps(item["allowed_tenants"], ensure_ascii=False),
+                        ),
+                    )
                 if cur.fetchone() is not None:
                     created_users.append(item["username"])
         else:

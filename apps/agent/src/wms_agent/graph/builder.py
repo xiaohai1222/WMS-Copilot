@@ -21,6 +21,8 @@ from wms_agent.graph.state import AgentState
 
 
 def _route_after_router(state: AgentState) -> str:
+    if state.get("missing_tenant_prompt"):
+        return END
     if state.get("route_intent") == "rule_only":
         return "rag_node"
     return "diagnose_agent_node"
@@ -63,6 +65,7 @@ def build_wms_graph(*, checkpointer: Any | None = None) -> Any:
         "router_node",
         _route_after_router,
         {
+            END: END,
             "rag_node": "rag_node",
             "diagnose_agent_node": "diagnose_agent_node",
         },

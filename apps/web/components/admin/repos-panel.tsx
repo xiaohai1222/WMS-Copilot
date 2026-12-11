@@ -37,6 +37,60 @@ const LANGUAGE_STACK_LABEL: Record<string, string> = {
   mixed: "Mixed",
 };
 
+/** 语言分布中需过滤的非代码资源后缀 / 占位键 */
+const NON_CODE_LANG_KEYS = new Set([
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "svg",
+  "ico",
+  "mp3",
+  "mp4",
+  "ttf",
+  "woff",
+  "woff2",
+  "eot",
+  "other",
+  "prefs",
+  "index",
+  "txt",
+  "md",
+  "markdown",
+]);
+
+const LANGUAGE_SHORT_LABEL: Record<string, string> = {
+  java: "Java",
+  python: "Python",
+  typescript: "TS",
+  javascript: "JS",
+  vue: "Vue",
+  xml: "XML",
+  kotlin: "Kotlin",
+  go: "Go",
+  php: "PHP",
+  sql: "SQL",
+  yaml: "YAML",
+  json: "JSON",
+  html: "HTML",
+  css: "CSS",
+  scss: "SCSS",
+  shell: "Shell",
+  powershell: "PS",
+  properties: "Properties",
+  dockerfile: "Docker",
+  makefile: "Make",
+};
+
+const ENTRY_KIND_LABELS: { key: string; label: string }[] = [
+  { key: "http", label: "接口" },
+  { key: "scheduled", label: "定时" },
+  { key: "mq", label: "MQ" },
+  { key: "frontend_route", label: "路由" },
+  { key: "frontend_api", label: "API" },
+  { key: "bootstrap", label: "启动" },
+];
+
 function formatTime(value?: string | null): string {
   if (!value) return "—";
   const date = new Date(value);
@@ -51,19 +105,105 @@ function parseIgnorePatterns(raw: string): string[] {
     .filter(Boolean);
 }
 
+function formatLangKey(key: string): string {
+  const lower = key.toLowerCase();
+  if (LANGUAGE_SHORT_LABEL[lower]) return LANGUAGE_SHORT_LABEL[lower];
+  if (lower.length <= 3) return lower.toUpperCase();
+  return lower.charAt(0).toUpperCase() + lower.slice(1);
+}
+
+/** 从 language_distribution 过滤非代码资源，取前 N 个主要代码语言展示名 */
+function topCodeLanguages(
+  distribution?: Record<string, number> | null,
+  limit = 2,
+): string[] {
+  if (!distribution || typeof distribution !== "object") return [];
+  return Object.entries(distribution)
+    .filter(([key, count]) => {
+      if (typeof count !== "number" || count <= 0) return false;
+      return !NON_CODE_LANG_KEYS.has(key.toLowerCase());
+    })
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, limit)
+    .map(([key]) => formatLangKey(key));
+}
+
+function formatLanguageStackDisplay(repo: WorkspaceRepo): {
+  text: string;
+  showAutoBadge: boolean;
+} {
+  const stack = repo.language_stack || "auto";
+  if (stack === "auto") {
+    const langs = topCodeLanguages(repo.index_meta?.language_distribution);
+    if (langs.length > 0) {
+      return { text: langs.join(" / "), showAutoBadge: true };
+    }
+    return { text: "auto", showAutoBadge: false };
+  }
+  return {
+    text: LANGUAGE_STACK_LABEL[stack] ?? stack,
+    showAutoBadge: false,
+  };
+}
+
+function formatEntryKindSummary(meta: Record<string, unknown>): string | null {
+  const raw = meta.entry_counts_by_kind;
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const counts = raw as Record<string, unknown>;
+    const parts = ENTRY_KIND_LABELS.flatMap(({ key, label }) => {
+      const n = Number(counts[key]);
+      if (!Number.isFinite(n) || n <= 0) return [];
+      return [`${label} ${n}`];
+    });
+    if (parts.length > 0) return parts.join(" · ");
+  }
+  const entryPoints = meta.entry_points;
+  if (Array.isArray(entryPoints) && entryPoints.length > 0) {
+    return `${entryPoints.length} 入口`;
+  }
+  return null;
+}
+
+function formatTableRwSummary(meta: Record<string, unknown>): string | null {
+  const raw = meta.table_rw_summary;
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const rw = raw as { read?: unknown; write?: unknown };
+    const readList = Array.isArray(rw.read) ? rw.read : [];
+    const writeList = Array.isArray(rw.write) ? rw.write : [];
+    const read = readList.length;
+    const write = writeList.length;
+    if (read > 0 || write > 0) {
+      const refs = Array.isArray(meta.table_references) ? meta.table_references.length : 0;
+      const unique = new Set(
+        [...readList, ...writeList].filter((item): item is string => typeof item === "string"),
+      ).size;
+      const total = refs > 0 ? refs : unique;
+      return `表 ${total}（读${read}/写${write}）`;
+    }
+  }
+  const tableRefs = meta.table_references;
+  if (Array.isArray(tableRefs) && tableRefs.length > 0) {
+    return `${tableRefs.length} 表`;
+  }
+  return null;
+}
+
 function readIndexCounts(repo: WorkspaceRepo): {
   indexed: boolean;
   fileCount: number;
-  entryCount: number;
-  tableCount: number;
+  entrySummary: string | null;
+  tableSummary: string | null;
 } {
-  const meta = repo.index_meta ?? {};
+  const meta = (repo.index_meta ?? {}) as Record<string, unknown>;
   const hasFiles = typeof meta.total_files === "number";
   const indexed = Boolean(repo.last_indexed_at) || hasFiles;
   const fileCount = typeof meta.total_files === "number" ? meta.total_files : 0;
-  const entryCount = Array.isArray(meta.entry_points) ? meta.entry_points.length : 0;
-  const tableCount = Array.isArray(meta.table_references) ? meta.table_references.length : 0;
-  return { indexed, fileCount, entryCount, tableCount };
+  return {
+    indexed,
+    fileCount,
+    entrySummary: formatEntryKindSummary(meta),
+    tableSummary: formatTableRwSummary(meta),
+  };
 }
 
 interface RepoFormState {
@@ -460,7 +600,13 @@ export function ReposPanel() {
               <tbody>
                 {repos.map((repo) => {
                   const counts = readIndexCounts(repo);
+                  const langDisplay = formatLanguageStackDisplay(repo);
                   const isReindexing = reindexingId === repo.id;
+                  const summaryParts = [
+                    counts.fileCount > 0 ? `${counts.fileCount} 文件` : null,
+                    counts.entrySummary,
+                    counts.tableSummary,
+                  ].filter(Boolean);
                   return (
                     <tr key={repo.id} className="border-b border-line align-top last:border-b-0">
                       <td className="px-3 py-2.5">
@@ -483,18 +629,24 @@ export function ReposPanel() {
                         </p>
                       </td>
                       <td className="px-3 py-2.5">
-                        <span className="rounded border border-line-strong px-1.5 py-0.5 font-mono text-[11px] text-ink-2">
-                          {LANGUAGE_STACK_LABEL[repo.language_stack] ?? repo.language_stack}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span className="rounded border border-line-strong px-1.5 py-0.5 font-mono text-[11px] text-ink-2">
+                            {langDisplay.text}
+                          </span>
+                          {langDisplay.showAutoBadge ? (
+                            <span className="rounded border border-line bg-surface px-1 py-0.5 text-[10px] text-faint">
+                              自动
+                            </span>
+                          ) : null}
+                        </div>
                       </td>
                       <td className="px-3 py-2.5">
                         {isReindexing ? (
                           <span className="text-[11px] text-muted">扫描索引中…</span>
                         ) : counts.indexed ? (
                           <div className="space-y-0.5">
-                            <p className="font-mono text-[11px] text-ink">
-                              {counts.fileCount} 文件 · {counts.entryCount} 入口
-                              {counts.tableCount > 0 ? ` · ${counts.tableCount} 表` : ""}
+                            <p className="text-[11px] text-ink">
+                              {summaryParts.length > 0 ? summaryParts.join(" · ") : "已索引"}
                             </p>
                             <p className="text-[11px] text-faint">
                               索引于 {formatTime(repo.last_indexed_at)}

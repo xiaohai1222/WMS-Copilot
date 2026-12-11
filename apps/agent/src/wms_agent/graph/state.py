@@ -62,6 +62,7 @@ class AgentState(TypedDict, total=False):
     route_intent: str          # rule_only | ops_diagnose
     wants_ticket_action: bool  # 仅用户明确要求建单/发起调账/申请赔付/提交修复/工单提案时为 True
     needs_rag: bool
+    missing_tenant_prompt: str | None
 
     # 排查上下文与知识库引用
     tool_traces: Annotated[list[dict[str, Any]], _merge_tool_traces]

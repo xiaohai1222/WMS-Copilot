@@ -66,13 +66,27 @@ def _format_sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
+_OPERATOR_TOOL_LABELS: dict[str, str] = {
+    "inspect_datasource_schema": "核对业务数据结构",
+    "safe_readonly_query": "查询订单与操作记录",
+    "get_order_detail": "查询订单详情",
+    "get_operation_logs": "查询操作轨迹",
+    "get_billing_diff": "核对账单费用",
+    "get_logistics_tracking": "查询物流轨迹",
+    "get_inventory_ledger": "核对库存流水",
+    "list_related_tickets": "查询关联工单",
+}
+
+
 def _chat_event_data(event: str, data: dict[str, Any], role: str) -> dict[str, Any]:
-    if role in ("admin", "developer") or event not in ("tool_start", "tool_end"):
+    if role in ("admin", "developer", "support") or event not in ("tool_start", "tool_end"):
         return data
+    tool_name = str(data.get("tool") or "")
+    action = _OPERATOR_TOOL_LABELS.get(tool_name, "核查业务信息")
     visible = {
         "call_id": data["call_id"],
         "tool": data["tool"],
-        "display_label": "正在核查业务数据" if event == "tool_start" else "业务数据核查完成",
+        "display_label": f"正在{action}" if event == "tool_start" else f"已{action}",
         "hidden_details": True,
         "args": {},
     }
@@ -171,20 +185,36 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         default_retrieval_mode=settings.default_retrieval_mode,
         log_format=settings.log_format,
     )
-    # 2. 预热 Checkpointer 建表、编译图、Langfuse 状态、BM25 内存索引与只读 MCP 工具 Schema
+    # 2. 预热 Checkpointer 建表与编译图（阻塞就绪门控）；Langfuse、BM25 内存索引与只读 MCP 工具 Schema 转为后台异步预热
     get_compiled_graph()
-    await anyio.to_thread.run_sync(langfuse_tracker.check_health)
-    try:
-        await asyncio.gather(
-            retriever._ensure_bm25_index(),
-            mcp_client.list_read_only_tool_schemas(),
-            return_exceptions=True,
-        )
-    except Exception:
-        pass
+
+    async def _warmup_background() -> None:
+        try:
+            results = await asyncio.gather(
+                anyio.to_thread.run_sync(langfuse_tracker.check_health),
+                retriever._ensure_bm25_index(),
+                mcp_client.list_read_only_tool_schemas(),
+                return_exceptions=True,
+            )
+            for item in results:
+                if isinstance(item, Exception):
+                    logger.debug(
+                        "background warmup item failed: %s: %s",
+                        type(item).__name__,
+                        item,
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("background warmup failed: %s: %s", type(exc).__name__, exc)
+
+    warmup_task = asyncio.create_task(_warmup_background())
     try:
         yield
     finally:
+        if not warmup_task.done():
+            warmup_task.cancel()
+        await asyncio.gather(warmup_task, return_exceptions=True)
         await retriever.aclose()
         await mcp_client.aclose()
         await embedding_client.aclose()

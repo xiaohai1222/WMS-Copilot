@@ -186,8 +186,8 @@ class TestAgyHook(unittest.TestCase):
             self.assertLessEqual(len(message), 160)
             quota, principle = message.split("\n")
             self.assertEqual(quota, "水位 antigravity绿 cursor绿 codex绿 claude绿")
-            self.assertIn("先纠偏与只读分析再估时派单", principle)
-            self.assertIn("派单必报4列表，收工必报结算表", principle)
+            self.assertIn("方案输出前必做二次复核", principle)
+            self.assertIn("先报4列表再并发派单，收工报结算表", principle)
 
     def test_pre_invocation_with_all_tools_cooling_down_stays_within_limit(self) -> None:
         cooldowns = dict.fromkeys(agy_hook.DEFAULT_QUOTA_TOOLS, 4_000_000_000)
@@ -889,6 +889,49 @@ class TestAgyHook(unittest.TestCase):
         msg = ss["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("派单明细表", msg)
         self.assertIn("收官结算表", msg)
+        self.assertIn("方案输出前强制二次复核", msg)
+
+    def test_subagent_lease_does_not_self_block(self) -> None:
+        import time
+        now = time.time()
+        runs = [
+            {
+                "run_id": "subagent:call_123",
+                "agent": "antigravity_subagent",
+                "status": "running",
+                "started_ts": now,
+                "owned_files": ["apps/agent/src/wms_agent/api/app.py"],
+            }
+        ]
+        payload = {
+            "hookEventName": "PreToolUse",
+            "conversationId": "sub-conv-1",
+            "agentId": "subagent-1",
+            "toolCall": {
+                "name": "edit_file",
+                "args": {"Path": "apps/agent/src/wms_agent/api/app.py"},
+            },
+        }
+        with (
+            mock.patch.object(agy_hook.hub, "_read_active_runs_raw", return_value={"runs": runs}),
+            mock.patch.object(agy_hook.hub, "_lease_is_live", return_value=True),
+            mock.patch.object(agy_hook, "_lookup_subagent_run_id", return_value="subagent:call_123"),
+            mock.patch.object(agy_hook, "_call_hub_recorder"),
+        ):
+            res = agy_hook.handle_pre_tool_use(payload)
+        self.assertEqual(res, {"decision": "allow"})
+
+    def test_compaction_count_triggers_new_session_warning(self) -> None:
+        with (
+            mock.patch.object(agy_hook, "_get_conversation_context_usage", return_value=(160_000, 5_000)),
+            mock.patch.object(agy_hook, "_count_conversation_compactions", return_value=2),
+            mock.patch.object(agy_hook, "_load_ctx_warn_state", return_value={}),
+            mock.patch.object(agy_hook, "_save_ctx_warn_state"),
+        ):
+            res = agy_hook.handle_pre_invocation({"conversationId": "conv-1", "invocationNum": 2})
+        msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("已压缩 2 次", msg)
+        self.assertIn("开新会话", msg)
 
 
 if __name__ == "__main__":

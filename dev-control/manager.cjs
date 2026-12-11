@@ -162,37 +162,138 @@ function checkPortOpen(port, host = '127.0.0.1', timeoutMs = 450) {
   });
 }
 
-async function inspectPortOwners(ports) {
-  const portList = ports.join(',');
-  const psScript = `
-    $ports = @(${portList})
-    $conns = Get-NetTCPConnection -LocalPort $ports -State Listen -ErrorAction SilentlyContinue | Sort-Object LocalPort, OwningProcess -Unique
-    $result = @()
-    foreach ($c in $conns) {
-      $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($c.OwningProcess)" -ErrorAction SilentlyContinue
-      $result += [PSCustomObject]@{
-        port = [int]$c.LocalPort
-        pid = [int]$c.OwningProcess
-        name = if ($p) { [string]$p.Name } else { '' }
-        cmd = if ($p) { [string]$p.CommandLine } else { '' }
+const PID_CACHE_TTL_MS = 30000;
+const pidInfoCache = new Map();
+
+function setPidInfoCache(pid, info, now = Date.now()) {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  if (pidInfoCache.size > 200) {
+    for (const [k, v] of pidInfoCache.entries()) {
+      if (now - v.cachedAt >= PID_CACHE_TTL_MS) {
+        pidInfoCache.delete(k);
       }
     }
-    $result | ConvertTo-Json -Compress
-  `;
-  const res = await execAsync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psScript], { timeout: 8000 });
-  if (!res.ok || !res.stdout.trim()) return {};
-  try {
-    const parsed = JSON.parse(res.stdout.trim());
-    const list = Array.isArray(parsed) ? parsed : [parsed];
-    const byPort = {};
-    for (const item of list) {
-      if (!byPort[item.port]) byPort[item.port] = [];
-      byPort[item.port].push(item);
-    }
-    return byPort;
-  } catch {
-    return {};
   }
+  pidInfoCache.set(pid, {
+    name: String(info?.name || ''),
+    cmd: String(info?.cmd || ''),
+    cachedAt: now,
+  });
+}
+
+function getCachedPidInfo(pid, now = Date.now()) {
+  const entry = pidInfoCache.get(pid);
+  if (!entry) return null;
+  if (now - entry.cachedAt >= PID_CACHE_TTL_MS) {
+    pidInfoCache.delete(pid);
+    return null;
+  }
+  return entry;
+}
+
+function parseNetstatListening(stdout, targetPorts) {
+  const portSet = targetPorts instanceof Set
+    ? targetPorts
+    : new Set(Array.isArray(targetPorts) ? targetPorts.map((p) => Number(p)) : []);
+  if (portSet.size === 0 || !stdout) return [];
+
+  const results = [];
+  const seen = new Set();
+  for (const line of String(stdout).split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split(/\s+/);
+    if (parts.length < 5) continue;
+    if (parts[0].toUpperCase() !== 'TCP') continue;
+    if (parts[3].toUpperCase() !== 'LISTENING') continue;
+
+    const localAddr = parts[1];
+    const colonIdx = localAddr.lastIndexOf(':');
+    if (colonIdx === -1) continue;
+    const portStr = localAddr.slice(colonIdx + 1);
+    if (!/^\d+$/.test(portStr)) continue;
+    const port = Number.parseInt(portStr, 10);
+    if (!portSet.has(port)) continue;
+
+    const pidStr = parts[4];
+    if (!/^\d+$/.test(pidStr)) continue;
+    const pid = Number.parseInt(pidStr, 10);
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+
+    const key = `${port}:${pid}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    results.push({ port, pid });
+  }
+  return results;
+}
+
+async function inspectPortOwners(ports) {
+  const netstatRes = await execAsync('netstat.exe', ['-ano', '-p', 'TCP'], { timeout: 5000 });
+  if (!netstatRes.ok || !netstatRes.stdout) return {};
+
+  const matches = parseNetstatListening(netstatRes.stdout, ports);
+  if (matches.length === 0) return {};
+
+  const now = Date.now();
+  const infoByPid = new Map();
+  const missingPids = [];
+  const missingSet = new Set();
+
+  for (const { pid } of matches) {
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    const cached = getCachedPidInfo(pid, now);
+    if (cached) {
+      infoByPid.set(pid, cached);
+    } else if (!missingSet.has(pid)) {
+      missingSet.add(pid);
+      missingPids.push(pid);
+    }
+  }
+
+  if (missingPids.length > 0) {
+    const filter = missingPids.map((pid) => `ProcessId=${pid}`).join(' OR ');
+    const psScript = `
+      Get-CimInstance Win32_Process -Filter "${filter}" -ErrorAction SilentlyContinue |
+        ForEach-Object {
+          [PSCustomObject]@{
+            pid = [int]$_.ProcessId
+            name = [string]$_.Name
+            cmd = [string]$_.CommandLine
+          }
+        } | ConvertTo-Json -Compress
+    `;
+    const psRes = await execAsync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psScript], { timeout: 8000 });
+    if (psRes.ok && psRes.stdout.trim()) {
+      try {
+        const parsed = JSON.parse(psRes.stdout.trim());
+        const list = Array.isArray(parsed) ? parsed : [parsed];
+        const fetchedAt = Date.now();
+        for (const item of list) {
+          const pid = Number(item?.pid);
+          if (!Number.isInteger(pid) || pid <= 0) continue;
+          const info = { name: String(item.name || ''), cmd: String(item.cmd || '') };
+          setPidInfoCache(pid, info, fetchedAt);
+          infoByPid.set(pid, info);
+        }
+      } catch {
+        // Ignore parse failure; fall back to empty process metadata.
+      }
+    }
+  }
+
+  const byPort = {};
+  for (const { port, pid } of matches) {
+    const info = infoByPid.get(pid) || { name: '', cmd: '' };
+    if (!byPort[port]) byPort[port] = [];
+    byPort[port].push({
+      port,
+      pid,
+      name: info.name,
+      cmd: info.cmd,
+    });
+  }
+  return byPort;
 }
 
 async function inspectDockerContainers() {
@@ -227,7 +328,7 @@ async function waitUntilPort(port, wantOpen, maxMs = 15000) {
   while (Date.now() < deadline) {
     const open = await checkPortOpen(port);
     if (open === wantOpen) return true;
-    await new Promise((r) => setTimeout(r, 400));
+    await new Promise((r) => setTimeout(r, 200));
   }
   return false;
 }
@@ -762,29 +863,29 @@ class Manager {
   async _runAction(verb, target, op) {
     try {
       if (target === 'all') {
+        const startAllLayered = async () => {
+          op.message = '正在并发拉起全栈服务与调度中心…';
+          const backendChain = this._startInfra()
+            .then(() => this._startProcess('mcp', { silentOpMsg: true }))
+            .then(() => this._startProcess('agent', { silentOpMsg: true }));
+          const webTask = this._startProcess('web', { silentOpMsg: true });
+          const hubTask = this._startProcess('hub', { silentOpMsg: true });
+          await Promise.all([backendChain, webTask, hubTask]);
+        };
+        const stopAllConcurrent = async () => {
+          op.message = '正在并发停止全部服务…';
+          await Promise.all(['hub', 'web', 'agent', 'mcp'].map((id) => this._stopProcess(id, { silentOpMsg: true })));
+        };
+
         if (verb === 'start') {
-          await this._startInfra();
-          await this._startProcess('mcp');
-          await this._startProcess('agent');
-          await this._startProcess('web');
-          await this._startProcess('hub');
+          await startAllLayered();
           this._finishOp(op, '一键启动完成，全栈服务与调度中心已就绪');
         } else if (verb === 'stop') {
-          await this._stopProcess('hub');
-          await this._stopProcess('web');
-          await this._stopProcess('agent');
-          await this._stopProcess('mcp');
+          await stopAllConcurrent();
           this._finishOp(op, '已停止调度中心、前端、网关和工具服务（数据库容器保留运行，如需关闭可点基础底座的停止）');
         } else {
-          await this._stopProcess('hub');
-          await this._stopProcess('web');
-          await this._stopProcess('agent');
-          await this._stopProcess('mcp');
-          await this._startInfra();
-          await this._startProcess('mcp');
-          await this._startProcess('agent');
-          await this._startProcess('web');
-          await this._startProcess('hub');
+          await stopAllConcurrent();
+          await startAllLayered();
           this._finishOp(op, '一键重启完成，全栈服务与调度中心已重新拉起');
         }
         return;
@@ -824,6 +925,13 @@ class Manager {
 
   async _startInfra() {
     this.operation.message = '正在检查并启动 Docker 基础底座（PG + Langfuse）…';
+    const dockerInfo = await inspectDockerContainers();
+    const pgUp = dockerInfo.containers['wms-copilot-pg']?.state === 'running';
+    const lfUp = dockerInfo.containers['wms-copilot-langfuse']?.state === 'running';
+    if (dockerInfo.dockerReady && pgUp && lfUp && (await checkPortOpen(5435))) {
+      this.addEvent('基础底座已在运行，跳过重复拉起');
+      return;
+    }
     const res = await execAsync(DOCKER_EXE, ['compose', '-f', COMPOSE_FILE, 'up', '-d'], { cwd: ROOT, timeout: 60000 });
     if (!res.ok) throw new Error(`Docker 启动失败，请确认 Docker Desktop 已打开：${res.stderr || res.error}`);
     await waitUntilPort(5435, true, 15000);
@@ -837,10 +945,12 @@ class Manager {
     this.addEvent('基础底座容器已停止');
   }
 
-  async _startProcess(serviceId) {
+  async _startProcess(serviceId, { silentOpMsg = false } = {}) {
     const def = SERVICE_DEFS.find((s) => s.id === serviceId);
     const port = def.ports[0];
-    this.operation.message = `正在启动 ${def.name}…`;
+    if (!silentOpMsg) {
+      this.operation.message = `正在启动 ${def.name}…`;
+    }
 
     const owners = await inspectPortOwners([port]);
     const list = owners[port] || [];
@@ -881,8 +991,13 @@ class Manager {
       fs.closeSync(outFd);
     }
     savePid(serviceId, child.pid);
+    setPidInfoCache(child.pid, {
+      name: path.basename(def.cmd),
+      cmd: [def.cmd, ...def.args].join(' '),
+    });
 
-    const ready = await waitUntilPort(port, true, serviceId === 'web' ? 20000 : 15000);
+    const maxWaitMs = serviceId === 'agent' ? 25000 : serviceId === 'web' ? 20000 : 15000;
+    const ready = await waitUntilPort(port, true, maxWaitMs);
     if (ready) {
       this.addEvent(`${def.name} 启动成功（端口 :${port}，PID ${child.pid}）`);
     } else {
@@ -890,10 +1005,12 @@ class Manager {
     }
   }
 
-  async _stopProcess(serviceId) {
+  async _stopProcess(serviceId, { silentOpMsg = false } = {}) {
     const def = SERVICE_DEFS.find((s) => s.id === serviceId);
     const port = def.ports[0];
-    this.operation.message = `正在停止 ${def.name}…`;
+    if (!silentOpMsg) {
+      this.operation.message = `正在停止 ${def.name}…`;
+    }
 
     const pidsToKill = new Set();
     const saved = readSavedPids();
@@ -904,8 +1021,15 @@ class Manager {
       if (isOwnedByProject(def, o)) pidsToKill.add(o.pid);
     }
 
+    if (pidsToKill.size > 1) {
+      await Promise.all([...pidsToKill].map((pid) => killProcessTree(pid)));
+    } else {
+      for (const pid of pidsToKill) {
+        await killProcessTree(pid);
+      }
+    }
     for (const pid of pidsToKill) {
-      await killProcessTree(pid);
+      pidInfoCache.delete(pid);
     }
     savePid(serviceId, null);
 
@@ -1094,7 +1218,7 @@ async function tryDelegateToControlServer(verb, target, options = {}) {
   return { delegated: true };
 }
 
-module.exports = { Manager, SERVICE_DEFS, redact, tryDelegateToControlServer, TOKEN_FILE };
+module.exports = { Manager, SERVICE_DEFS, redact, tryDelegateToControlServer, TOKEN_FILE, parseNetstatListening };
 
 if (require.main === module) {
   (async () => {

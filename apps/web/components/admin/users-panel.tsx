@@ -14,7 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 
-const ROLES: UserRole[] = ["admin", "developer", "operator"];
+const ROLES: UserRole[] = ["admin", "developer", "support", "operator"];
 
 type DataScopeType = UserDataScope["scope_type"];
 
@@ -465,7 +465,7 @@ function DataScopeFields({
           <Input
             value={value.tenant_ids}
             onChange={(e) => onChange({ ...value, tenant_ids: e.target.value })}
-            placeholder="如 1001, 1021（留空表示不限服务商）"
+            placeholder="支持逗号分隔多个服务商 ID，如 1008, 1009（留空不限）"
             className="font-mono text-xs"
           />
         </Field>

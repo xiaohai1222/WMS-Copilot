@@ -9,9 +9,11 @@ import os
 import re
 import shutil
 import subprocess
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from time import monotonic
-from typing import Any
+from typing import Any, Iterator
 
 import anyio
 
@@ -59,10 +61,13 @@ MAX_FILE_SIZE_BYTES = 512 * 1024
 SEARCH_TIMEOUT_SECONDS = 5.0
 MAX_SEARCH_RESULTS = 30
 MAX_PREVIEW_CHARS = 180
-MAX_SLICE_LINES = 80
-MAX_SLICE_CHARS = 4000
-MAX_INDEX_ENTRY_POINTS = 40
-MAX_INDEX_TABLE_REFS = 40
+MAX_SLICE_LINES = 150
+MAX_SLICE_CHARS = 6000
+MAX_INDEX_ENTRY_POINTS = 80
+MAX_INDEX_TABLE_REFS = 80
+MAX_INDEX_RW_TABLE_REFS = 40
+TRACE_REPO_TIMEOUT_SECONDS = 5.0
+TRACE_MAX_RESPONSE_BYTES = 24_000
 
 LANGUAGE_BY_EXT: dict[str, str] = {
     ".py": "python",
@@ -72,6 +77,7 @@ LANGUAGE_BY_EXT: dict[str, str] = {
     ".tsx": "typescript",
     ".js": "javascript",
     ".jsx": "javascript",
+    ".vue": "vue",
     ".mjs": "javascript",
     ".cjs": "javascript",
     ".go": "go",
@@ -90,27 +96,50 @@ LANGUAGE_BY_EXT: dict[str, str] = {
     ".scss": "scss",
 }
 
-ENTRY_POINT_PATTERNS = (
-    re.compile(
-        r"@(?:Request|Get|Post|Put|Delete|Patch)Mapping\s*(?:\([^)]*\))?",
+JVM_EXTENSIONS = {".java", ".kt"}
+FRONTEND_EXTENSIONS = {".vue", ".js", ".ts", ".jsx", ".tsx"}
+LEGACY_EXTENSIONS = {".py", ".go", ".php"}
+JVM_ENTRY_PATTERNS = {
+    "http": re.compile(r"@(?:Request|Get|Post|Put|Delete|Patch)Mapping\b(?:\s*\([^)]*\))?"),
+    "scheduled": re.compile(r"@(?:Scheduled|Async)\b(?:\s*\([^)]*\))?"),
+    "mq": re.compile(
+        r"@(?!Scheduled\b|Async\b|Table\b|TableName\b)"
+        r"(?:RocketMQMessageListener|RabbitListener|KafkaListener|JmsListener|XxlJob|"
+        r"\w*(?:Consumer|Listener|Job|Task)\w*)\b(?:\s*\([^)]*\))?"
     ),
-    re.compile(
-        r"@(?:app|router|bp)\.(?:get|post|put|delete|patch|route)\s*\([^)]*\)",
+    "bootstrap": re.compile(r"\bSpringApplication\s*\.\s*run\s*\("),
+}
+FRONTEND_ENTRY_PATTERNS = {
+    "frontend_route": re.compile(r"""\bpath\s*:\s*(['"`])/[^'"`]*\1"""),
+    "frontend_api": re.compile(
+        r"\b(?:axios|http|request|api)\s*\.\s*(?:get|post|put|delete|patch)\s*\([^)]*\)?",
+        re.IGNORECASE,
     ),
-    re.compile(
-        r"\b(?:app|router)\.(?:get|post|put|delete|patch)\s*\(\s*['\"][^'\"]+['\"]",
-    ),
+}
+LEGACY_HTTP_PATTERN = re.compile(
+    r"@(?:app|router|bp)\.(?:get|post|put|delete|patch|route)\s*\([^)]*\)"
+    r"""|\b(?:app|router)\.(?:get|post|put|delete|patch)\s*\(\s*['"][^'"]+['"]"""
+)
+ENTRY_KINDS = (*JVM_ENTRY_PATTERNS, *FRONTEND_ENTRY_PATTERNS)
+FLOW_STAGES = (
+    "frontend_entries", "api_entries", "async_and_scheduled",
+    "data_writes", "data_reads", "other_refs",
 )
 
 SQL_TABLE_PATTERN = re.compile(
-    r"\b(?:FROM|JOIN|INTO|UPDATE|TRUNCATE\s+TABLE|CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|ALTER\s+TABLE)\s+"
-    r"([`\"']?[a-zA-Z_][a-zA-Z0-9_.]*[`\"']?)",
+    r"(?<!<)\b(?:(?P<write>DELETE\s+FROM|INTO|UPDATE|TRUNCATE\s+TABLE|"
+    r"CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|ALTER\s+TABLE)|FROM|JOIN)\s+"
+    r"""(?P<table>[`"']?(?:[a-zA-Z_]|[$#]\{[^{}\r\n]+\})[\w.]*"""
+    r"""(?:[$#]\{[^{}\r\n]+\}[\w.]*)*[`"']?)""",
     re.IGNORECASE,
 )
 ORM_TABLE_PATTERN = re.compile(
-    r"(?:@Table\s*\(\s*name\s*=|__tablename__\s*=)\s*[\"']([a-zA-Z_][a-zA-Z0-9_.]*)[\"']",
+    r"""(?:@Table(?:Name)?\s*\(\s*(?:(?:name|value)\s*=\s*)?|__tablename__\s*=\s*)"""
+    r"""["']([a-zA-Z_][\w.]*)["']""",
     re.IGNORECASE,
 )
+XML_STATEMENT_PATTERN = re.compile(r"<(select|insert|update|delete)\b[^>]*>(.*?)</\1\s*>", re.I | re.S)
+XML_MARKUP_PATTERN = re.compile(r"<!--.*?-->|<!\[CDATA\[|\]\]>|</?[a-zA-Z][^>]*>", re.S)
 PYTHON_FROM_IMPORT_RE = re.compile(r"^\s*from\s+[a-zA-Z0-9_.]+\s+import\b")
 SQL_TABLE_STOPWORDS = frozenset(
     {
@@ -200,7 +229,7 @@ def _is_ignored_rel_path(
     parts = [p for p in PurePosixPath(norm).parts if p not in ("", ".")]
     parts_lower = [p.lower() for p in parts]
 
-    for part in parts:
+    for part in parts_lower:
         if part in DEFAULT_IGNORE_DIRS:
             return True
 
@@ -326,6 +355,22 @@ def _build_rg_exclude_globs(extra_patterns: list[str]) -> list[str]:
     return globs
 
 
+def _sandbox_search_file(
+    root: Path, rel_path: str, extra_patterns: list[str], *, check_size: bool = True
+) -> Path | None:
+    if _is_ignored_rel_path(rel_path, extra_patterns):
+        return None
+    try:
+        target, normalized, error = _resolve_sandbox_target(str(root), rel_path)
+        if error or target is None or _is_ignored_rel_path(normalized, extra_patterns):
+            return None
+        if target.is_file() and (not check_size or target.stat().st_size <= MAX_FILE_SIZE_BYTES):
+            return target
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
 def _search_repo_with_rg(
     rg_bin: str,
     repo: dict[str, Any],
@@ -334,10 +379,13 @@ def _search_repo_with_rg(
     extra_patterns: list[str],
     remaining_limit: int,
     timeout_sec: float,
+    *,
+    fallback_on_error: bool = False,
 ) -> tuple[list[dict[str, Any]], bool]:
     """使用 rg 在单个仓库中检索（5 秒超时保护）。"""
     cmd = [
         rg_bin,
+        "--no-config",
         "--line-number",
         "--no-heading",
         "--color",
@@ -348,6 +396,8 @@ def _search_repo_with_rg(
         "--hidden",
         "--max-filesize",
         "512K",
+        "--max-count",
+        str(remaining_limit + 1),
         *_build_rg_exclude_globs(extra_patterns),
         "--",
         query,
@@ -367,9 +417,13 @@ def _search_repo_with_rg(
             check=False,
         )
     except subprocess.TimeoutExpired:
+        if fallback_on_error:
+            raise
         return [], True
 
     if proc.returncode not in (0, 1):
+        if fallback_on_error:
+            raise subprocess.CalledProcessError(proc.returncode, cmd)
         return [], False
 
     for raw_line in proc.stdout.splitlines():
@@ -380,7 +434,7 @@ def _search_repo_with_rg(
         rel_path = raw_path.replace("\\", "/")
         while rel_path.startswith("./"):
             rel_path = rel_path[2:]
-        if _is_sensitive_rel_path(rel_path) or _is_ignored_rel_path(rel_path, extra_patterns):
+        if _sandbox_search_file(root, rel_path, extra_patterns) is None:
             continue
         try:
             line_no = int(raw_line_no)
@@ -400,6 +454,53 @@ def _search_repo_with_rg(
         )
 
     return matches, truncated
+
+
+def _search_repo_with_git_grep(
+    git_bin: str,
+    repo: dict[str, Any],
+    root: Path,
+    query: str,
+    extra_patterns: list[str],
+    limit: int,
+    timeout: float,
+) -> tuple[list[dict[str, Any]], bool]:
+    """使用 Git 搜索工作目录，包括未跟踪文件。"""
+    excludes = [
+        f":(exclude,glob)**/{directory}/**"
+        for directory in sorted(DEFAULT_IGNORE_DIRS)
+    ]
+    cmd = [
+        git_bin, "-C", str(root), "grep", "--no-index", "--no-exclude-standard", "--color=never",
+        "-z", "-n", "-I", "-F", "-i", "--", query, "--", *excludes,
+    ]
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=timeout, check=False,
+    )
+    if proc.returncode == 1:
+        return [], False
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd)
+
+    hits: list[dict[str, Any]] = []
+    for match in re.finditer(r"([^\x00]+)\x00([0-9]+)\x00([^\n]*)\n?", proc.stdout):
+        raw_path, line_no, preview = match.groups()
+        rel_path = raw_path.replace("\\", "/").removeprefix("./")
+        if _sandbox_search_file(root, rel_path, extra_patterns) is None:
+            continue
+        if len(hits) >= limit:
+            return hits, True
+        hits.append(
+            {
+                "repo_id": repo["id"],
+                "repo_name": repo["name"],
+                "rel_path": rel_path,
+                "line_no": int(line_no),
+                "preview": _truncate_preview(preview),
+            }
+        )
+    return hits, False
 
 
 def _search_repo_python(
@@ -427,7 +528,8 @@ def _search_repo_python(
         kept_dirs: list[str] = []
         for dname in sorted(dirnames):
             candidate_rel = f"{rel_dir}/{dname}" if rel_dir else dname
-            if _is_sensitive_rel_path(candidate_rel) or _is_ignored_rel_path(
+            child = current_dir / dname
+            if not _is_local_directory(child) or _is_sensitive_rel_path(candidate_rel) or _is_ignored_rel_path(
                 candidate_rel, extra_patterns, is_dir=True
             ):
                 continue
@@ -440,19 +542,8 @@ def _search_repo_python(
                 break
 
             rel_file = f"{rel_dir}/{fname}" if rel_dir else fname
-            if _is_sensitive_rel_path(rel_file) or _is_ignored_rel_path(
-                rel_file, extra_patterns, is_dir=False
-            ):
-                continue
-
-            file_path = current_dir / fname
-            try:
-                if file_path.stat().st_size > MAX_FILE_SIZE_BYTES:
-                    continue
-            except OSError:
-                continue
-
-            if _is_binary_file(file_path):
+            file_path = _sandbox_search_file(resolved_root, rel_file, extra_patterns)
+            if file_path is None or _is_binary_file(file_path):
                 continue
 
             try:
@@ -484,9 +575,10 @@ def _search_sync(
     query: str,
     max_results: int,
 ) -> tuple[list[dict[str, Any]], bool, str]:
-    """同步执行多仓库检索（优先 rg，缺失时统一降级 Python 遍历）。"""
+    """同步执行多仓库检索，依次尝试 rg、Git 和 Python。"""
     rg_bin = shutil.which("rg")
-    engine = "rg" if rg_bin else "python"
+    git_bin = shutil.which("git") if not any(char in query for char in "\x00\r\n") else None
+    engine = "rg" if rg_bin else "git_grep" if git_bin else "python"
     deadline = monotonic() + SEARCH_TIMEOUT_SECONDS
     all_matches: list[dict[str, Any]] = []
     truncated = False
@@ -507,11 +599,33 @@ def _search_sync(
             truncated = True
             break
 
+        repo_matches = None
         if rg_bin:
-            repo_matches, repo_truncated = _search_repo_with_rg(
-                rg_bin, repo, root, query, extra_patterns, remaining_limit, remaining_time
-            )
-        else:
+            engine = "rg"
+            try:
+                repo_matches, repo_truncated = _search_repo_with_rg(
+                    rg_bin, repo, root, query, extra_patterns, remaining_limit, remaining_time,
+                    fallback_on_error=True,
+                )
+            except subprocess.TimeoutExpired:
+                truncated = True
+                break
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if repo_matches is None and git_bin:
+            remaining_time = deadline - monotonic()
+            if remaining_time <= 0:
+                truncated = True
+                break
+            engine = "git_grep"
+            try:
+                repo_matches, repo_truncated = _search_repo_with_git_grep(
+                    git_bin, repo, root, query, extra_patterns, remaining_limit, remaining_time,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if repo_matches is None:
+            engine = "python"
             repo_matches, repo_truncated = _search_repo_python(
                 repo, root, query, extra_patterns, remaining_limit, deadline
             )
@@ -523,6 +637,19 @@ def _search_sync(
             break
 
     return all_matches[:max_results], truncated, engine
+
+
+async def _active_repos(workspace_id: int, repo_id: int | None) -> list[dict[str, Any]]:
+    columns = "SELECT id, workspace_id, name, root_path, ignore_patterns, is_active "
+    if repo_id is not None:
+        return await db.fetch_all(
+            columns + "FROM workspace_repos WHERE workspace_id = %s AND id = %s AND is_active = TRUE",
+            (workspace_id, repo_id),
+        )
+    return await db.fetch_all(
+        columns + "FROM workspace_repos WHERE workspace_id = %s AND is_active = TRUE ORDER BY id ASC",
+        (workspace_id,),
+    )
 
 
 async def search_code_symbol(
@@ -546,28 +673,17 @@ async def search_code_symbol(
 
     clamped_max = max(1, min(MAX_SEARCH_RESULTS, int(max_results)))
 
-    if repo_id is not None:
-        repos = await db.fetch_all(
-            "SELECT id, workspace_id, name, root_path, ignore_patterns, is_active "
-            "FROM workspace_repos WHERE workspace_id = %s AND id = %s AND is_active = TRUE",
-            (workspace_id, repo_id),
-        )
-        if not repos:
-            return {
-                "ok": False,
-                "error_code": "REPO_UNAVAILABLE",
-                "message": "代码仓库不存在、未启用或不属于当前工作区",
-                "query": cleaned_query,
-                "matches": [],
-                "truncated": False,
-                "engine": "none",
-            }
-    else:
-        repos = await db.fetch_all(
-            "SELECT id, workspace_id, name, root_path, ignore_patterns, is_active "
-            "FROM workspace_repos WHERE workspace_id = %s AND is_active = TRUE ORDER BY id ASC",
-            (workspace_id,),
-        )
+    repos = await _active_repos(workspace_id, repo_id)
+    if repo_id is not None and not repos:
+        return {
+            "ok": False,
+            "error_code": "REPO_UNAVAILABLE",
+            "message": "代码仓库不存在、未启用或不属于当前工作区",
+            "query": cleaned_query,
+            "matches": [],
+            "truncated": False,
+            "engine": "none",
+        }
 
     matches, truncated, engine = await anyio.to_thread.run_sync(
         _search_sync, repos, cleaned_query, clamped_max
@@ -586,7 +702,7 @@ def _read_slice_sync(
     start_line: int,
     end_line: int,
 ) -> tuple[int, int, bool, str] | dict[str, Any]:
-    """同步读取指定行范围切片并执行 80 行与 4000 字符双截断。"""
+    """同步读取指定行范围切片并执行 150 行与 6000 字符双截断。"""
     try:
         if target_path.stat().st_size > MAX_FILE_SIZE_BYTES:
             return {
@@ -610,13 +726,24 @@ def _read_slice_sync(
 
     text = target_path.read_text(encoding="utf-8", errors="replace")
     lines = text.splitlines()
+    return _format_code_slice(lines, start_line, end_line)
+
+
+def _format_code_slice(
+    lines: list[str],
+    start_line: int,
+    end_line: int,
+    max_chars: int = MAX_SLICE_CHARS,
+    max_lines: int = MAX_SLICE_LINES,
+    definition_line: int | None = None,
+) -> tuple[int, int, bool, str]:
     total_lines = len(lines)
 
     if total_lines == 0 or start_line > total_lines:
         return total_lines, min(end_line, total_lines), False, ""
 
     truncated = False
-    clamped_end = min(end_line, start_line + MAX_SLICE_LINES - 1)
+    clamped_end = min(end_line, start_line + max_lines - 1)
     if end_line > clamped_end:
         truncated = True
     actual_end = min(clamped_end, total_lines)
@@ -624,13 +751,20 @@ def _read_slice_sync(
     formatted_lines: list[str] = []
     current_len = 0
     last_included_line = start_line - 1
+    long_context = definition_line is not None and sum(
+        len(lines[i - 1]) + len(str(i)) + 3 for i in range(start_line, definition_line)
+    ) > max_chars - 600
 
     for line_no in range(start_line, actual_end + 1):
         formatted = f"{line_no}: {lines[line_no - 1]}"
         separator_len = 1 if formatted_lines else 0
-        if current_len + separator_len + len(formatted) > MAX_SLICE_CHARS:
-            if not formatted_lines:
-                formatted_lines.append(formatted[: MAX_SLICE_CHARS - 3] + "...")
+        if long_context and definition_line is not None and line_no < definition_line and len(formatted) > 600:
+            formatted = formatted[:597] + "..."
+            truncated = True
+        available = max_chars - current_len - separator_len
+        if len(formatted) > available:
+            if not formatted_lines or line_no == definition_line:
+                formatted_lines.append(formatted[: available - 3] + "...")
                 last_included_line = line_no
             truncated = True
             break
@@ -699,8 +833,151 @@ async def read_code_slice(
         "start_line": start_line,
         "end_line": actual_end,
         "total_lines": total_lines,
+        "has_more": actual_end < total_lines,
+        "next_start_line": (actual_end + 1) if actual_end < total_lines else None,
         "truncated": truncated,
         "content": content,
+    }
+
+
+def _definition_patterns(target: str) -> dict[str, list[tuple[str, re.Pattern[str]]]]:
+    name = re.escape(target)
+    boundary = r"(?![\w$])"
+    jvm_class = r"^\s*(?:[\w]+\s+)*(?:class|interface|enum|record)\s+" + name + boundary
+    java_type = r"[A-Za-z_$][\w$.]*(?:\s*<[^;={}()]+>)?(?:\s*\[\s*\])*"
+    java_method = (
+        r"^\s*(?:(?:public|protected|private|static|final|abstract|default|native|"
+        r"synchronized|strictfp)\s+)*(?:<[^;={}()]+>\s+)?"
+        r"(?!(?:if|for|while|switch|catch|return|new|throw|else|yield|assert|case)\b)"
+        + java_type + r"\s+" + name + r"\s*\("
+    )
+    js = [
+        ("class", r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+" + name + boundary),
+        ("function", r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s+" + name + boundary),
+        ("variable", r"^\s*(?:export\s+)?(?:const|let|var)\s+" + name + r"\s*="),
+        ("method", r"^\s*(?:async\s+)?" + name + r"\s*\([^)]*\)\s*\{"),
+    ]
+    patterns = {
+        ".java": [("class", jvm_class), ("method", java_method)],
+        ".kt": [
+            ("class", jvm_class),
+            ("method", r"^\s*(?:[\w]+\s+)*fun\s+(?:<[^>]+>\s+)?(?:[\w.]+\.)?" + name + r"\s*\("),
+        ],
+        ".py": [
+            ("class", r"^\s*class\s+" + name + boundary),
+            ("function", r"^\s*(?:async\s+)?def\s+" + name + boundary),
+        ],
+        ".xml": [
+            ("xml_sql", r"""<(?:select|insert|update|delete|sql)\b[^>]*?\s+id\s*=\s*(['"])"""
+             + name + r"\1"),
+        ],
+        **dict.fromkeys((".js", ".jsx", ".ts", ".tsx", ".vue", ".mjs", ".cjs"), js),
+    }
+    patterns[".kts"] = patterns[".kt"]
+    return {ext: [(kind, re.compile(pattern)) for kind, pattern in rules] for ext, rules in patterns.items()}
+
+
+def _locate_definitions_sync(
+    repos: list[dict[str, Any]],
+    target_name: str,
+    class_hint: str,
+    max_definitions: int,
+    body_lines: int,
+) -> tuple[list[dict[str, Any]], int, str]:
+    patterns = _definition_patterns(target_name)
+    candidates = []
+    engine = "none"
+    for repo in repos:
+        hits, _, engine = _search_sync([repo], target_name, 60)
+        root = Path(str(repo["root_path"]))
+        ignore_patterns = _parse_ignore_patterns(repo.get("ignore_patterns"))
+        files: dict[str, list[str]] = {}
+        for hit in hits:
+            rel_path = hit["rel_path"]
+            rules = patterns.get(Path(rel_path).suffix.lower())
+            if not rules:
+                continue
+            if rel_path not in files:
+                path = _sandbox_search_file(root, rel_path, ignore_patterns)
+                try:
+                    files[rel_path] = path.read_text(encoding="utf-8", errors="replace").splitlines() if path else []
+                except OSError:
+                    files[rel_path] = []
+            lines = files[rel_path]
+            line_no = hit["line_no"]
+            if not 1 <= line_no <= len(lines):
+                continue
+            line = lines[line_no - 1]
+            if _is_comment_line(line.lstrip()) or line.lstrip().startswith("<!--"):
+                continue
+            kind = next((kind for kind, pattern in rules if pattern.search(line)), None)
+            if kind is None:
+                continue
+            path_lower = rel_path.casefold()
+            rank = (
+                bool(class_hint and class_hint not in path_lower),
+                "/test/" in f"/{path_lower}" or "/tests/" in f"/{path_lower}" or "test." in path_lower,
+                line.rstrip().endswith(";"),
+            )
+            candidates.append((rank, hit, kind, lines))
+
+    candidates.sort(key=lambda candidate: candidate[0])
+    definitions = []
+    for _, hit, kind, lines in candidates[:max_definitions]:
+        line_no = hit["line_no"]
+        start = max(1, line_no - 5)
+        total, end, truncated, content = _format_code_slice(
+            lines, start, line_no + body_lines - 1, 4500, body_lines + 5, line_no,
+        )
+        definitions.append({
+            "definition_line": line_no,
+            "start_line": start,
+            "end_line": end,
+            "total_lines": total,
+            "has_more": end < total,
+            "next_start_line": end + 1 if end < total else None,
+            "truncated": truncated,
+            "content": content,
+            "kind": kind,
+            "repo_id": hit["repo_id"],
+            "repo_name": hit["repo_name"],
+            "rel_path": hit["rel_path"],
+        })
+    return definitions, len(candidates), engine
+
+
+async def locate_symbol_definition(
+    workspace_id: int,
+    symbol_name: str,
+    repo_id: int | None = None,
+    max_definitions: int = 3,
+    body_lines: int = 120,
+) -> dict[str, Any]:
+    """定位工作区沙箱中的代码定义及其上下文。"""
+    cleaned_symbol = (symbol_name or "").strip()
+    class_hint, _, target_name = cleaned_symbol.rpartition(".")
+    target_name = target_name.strip()
+    if not target_name:
+        return {"ok": False, "error_code": "INVALID_SYMBOL", "message": "符号名不能为空"}
+
+    repos = await _active_repos(workspace_id, repo_id)
+    if repo_id is not None and not repos:
+        return {
+            "ok": False,
+            "error_code": "REPO_UNAVAILABLE",
+            "message": "代码仓库不存在、未启用或不属于当前工作区",
+        }
+
+    definitions, total_found, engine = await anyio.to_thread.run_sync(
+        _locate_definitions_sync, repos, target_name, class_hint.strip().casefold(),
+        max(1, min(5, max_definitions)), max(20, min(150, body_lines)),
+    )
+    return {
+        "ok": True,
+        "symbol_name": cleaned_symbol,
+        "definitions": definitions,
+        "total_found": total_found,
+        "engine": engine,
     }
 
 
@@ -722,102 +999,127 @@ def _is_comment_line(stripped_line: str) -> bool:
     return stripped_line.startswith(("#", "//", "/*", "*", "--"))
 
 
+def _is_local_directory(path: Path) -> bool:
+    try:
+        return not path.is_symlink() and path.resolve() == path
+    except (OSError, RuntimeError):
+        return False
+
+
+def _entry_patterns(ext: str) -> dict[str, re.Pattern[str]]:
+    if ext in JVM_EXTENSIONS:
+        return JVM_ENTRY_PATTERNS
+    if ext in FRONTEND_EXTENSIONS:
+        return FRONTEND_ENTRY_PATTERNS
+    if ext in LEGACY_EXTENSIONS:
+        return {"http": LEGACY_HTTP_PATTERN}
+    return {}
+
+
+def _xml_statements(source: str) -> Iterator[re.Match[str]]:
+    # Preserve line positions for flow tracing, including multiline XML comments.
+    source = re.sub(
+        r"<!--.*?-->", lambda m: re.sub(r"[^\n]", " ", m[0]), source, flags=re.S
+    )
+    return XML_STATEMENT_PATTERN.finditer(source)
+
+
+def _sql_tables(source: str) -> Iterator[tuple[str, str]]:
+    for match in SQL_TABLE_PATTERN.finditer(source):
+        table = match["table"].strip("`\"'")
+        if table.lower() not in SQL_TABLE_STOPWORDS:
+            yield ("write" if match["write"] else "read"), table
+
+
 def _scan_repo_index_sync(root: Path, extra_patterns: list[str]) -> dict[str, Any]:
-    """同步扫描仓库文件数、语言分布、接口入口（<=40）与表名引用（<=40）。"""
     resolved_root = root.resolve()
-    total_files = 0
-    language_distribution: dict[str, int] = {}
-    entry_points: list[dict[str, Any]] = []
-    seen_entries: set[tuple[str, int, str]] = set()
-    table_references: list[str] = []
-    seen_tables: set[str] = set()
+    languages: Counter[str] = Counter()
+    entries: dict[str, list[dict[str, Any]]] = {kind: [] for kind in ENTRY_KINDS}
+    entry_counts: Counter[str] = Counter(dict.fromkeys(ENTRY_KINDS, 0))
+    table_counts: Counter[str] = Counter()
+    table_rw: dict[str, Counter[str]] = {"read": Counter(), "write": Counter()}
+    dynamic_table_providers: list[str] = []
 
     for dirpath, dirnames, filenames in os.walk(resolved_root):
         current_dir = Path(dirpath)
-        rel_dir = "" if current_dir == resolved_root else current_dir.relative_to(resolved_root).as_posix()
-
-        kept_dirs: list[str] = []
-        for dname in sorted(dirnames):
-            candidate_rel = f"{rel_dir}/{dname}" if rel_dir else dname
-            if _is_sensitive_rel_path(candidate_rel) or _is_ignored_rel_path(
-                candidate_rel, extra_patterns, is_dir=True
-            ):
+        dirnames[:] = [
+            name for name in sorted(dirnames)
+            if _is_local_directory(current_dir / name)
+            and not _is_sensitive_rel_path((current_dir / name).relative_to(resolved_root).as_posix())
+            and not _is_ignored_rel_path(
+                (current_dir / name).relative_to(resolved_root).as_posix(), extra_patterns, is_dir=True
+            )
+        ]
+        for name in sorted(filenames):
+            rel_path = (current_dir / name).relative_to(resolved_root).as_posix()
+            path = _sandbox_search_file(resolved_root, rel_path, extra_patterns, check_size=False)
+            if path is None:
                 continue
-            kept_dirs.append(dname)
-        dirnames[:] = kept_dirs
-
-        for fname in sorted(filenames):
-            rel_file = f"{rel_dir}/{fname}" if rel_dir else fname
-            if _is_sensitive_rel_path(rel_file) or _is_ignored_rel_path(
-                rel_file, extra_patterns, is_dir=False
-            ):
-                continue
-
-            file_path = current_dir / fname
-            if not file_path.is_file():
-                continue
-
-            total_files += 1
-            lang = _detect_language(file_path)
-            language_distribution[lang] = language_distribution.get(lang, 0) + 1
-
+            languages[_detect_language(path)] += 1
+            ext = path.suffix.lower()
             try:
-                if file_path.stat().st_size > MAX_FILE_SIZE_BYTES:
+                if path.stat().st_size > MAX_FILE_SIZE_BYTES or _is_binary_file(path):
                     continue
+                source = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
 
-            if _is_binary_file(file_path):
+            if ext == ".xml":
+                for statement in _xml_statements(source):
+                    sql = XML_MARKUP_PATTERN.sub(" ", statement[2])
+                    for mode, table in _sql_tables(sql):
+                        if "{" not in table:
+                            table = re.sub(r"\d+$", "<N>", table)
+                        table_counts[table] += 1
+                        table_rw[mode][table] += 1
                 continue
 
-            try:
-                with file_path.open("r", encoding="utf-8", errors="replace") as f:
-                    for line_no, line in enumerate(f, start=1):
-                        if len(entry_points) < MAX_INDEX_ENTRY_POINTS:
-                            for ep_pat in ENTRY_POINT_PATTERNS:
-                                ep_match = ep_pat.search(line)
-                                if ep_match:
-                                    sig = ep_match.group(0).strip()[:120]
-                                    key = (rel_file, line_no, sig)
-                                    if key not in seen_entries:
-                                        seen_entries.add(key)
-                                        entry_points.append(
-                                            {
-                                                "rel_path": rel_file,
-                                                "line_no": line_no,
-                                                "signature": sig,
-                                            }
-                                        )
-                                    break
+            if ext in JVM_EXTENSIONS and len(dynamic_table_providers) < MAX_INDEX_TABLE_REFS:
+                if re.search(r"\bIDynamicTableName\b", source):
+                    dynamic_table_providers.append(rel_path)
 
-                        stripped = line.strip()
-                        if (
-                            len(table_references) < MAX_INDEX_TABLE_REFS
-                            and stripped
-                            and not _is_comment_line(stripped)
-                            and not PYTHON_FROM_IMPORT_RE.match(stripped)
-                        ):
-                            for tbl_pat in (SQL_TABLE_PATTERN, ORM_TABLE_PATTERN):
-                                for m in tbl_pat.finditer(line):
-                                    raw_tbl = m.group(1).strip("`\"'")
-                                    tbl_lower = raw_tbl.lower()
-                                    if not raw_tbl or tbl_lower in SQL_TABLE_STOPWORDS:
-                                        continue
-                                    if raw_tbl not in seen_tables:
-                                        seen_tables.add(raw_tbl)
-                                        table_references.append(raw_tbl)
-                                        if len(table_references) >= MAX_INDEX_TABLE_REFS:
-                                            break
-                                if len(table_references) >= MAX_INDEX_TABLE_REFS:
-                                    break
-            except OSError:
-                continue
+            patterns = _entry_patterns(ext)
+            for line_no, line in enumerate(source.splitlines(), 1):
+                if _is_comment_line(line.lstrip()):
+                    continue
+                for kind, pattern in patterns.items():
+                    for match in pattern.finditer(line):
+                        entry_counts[kind] += 1
+                        if len(entries[kind]) < MAX_INDEX_ENTRY_POINTS:
+                            entries[kind].append({
+                                "rel_path": rel_path,
+                                "line_no": line_no,
+                                "signature": match[0].strip()[:120],
+                                "kind": kind,
+                            })
 
+                if ext not in JVM_EXTENSIONS | LEGACY_EXTENSIONS | {".sql"}:
+                    continue
+                if PYTHON_FROM_IMPORT_RE.match(line):
+                    continue
+                for mode, table in _sql_tables(line):
+                    table_counts[table] += 1
+                    table_rw[mode][table] += 1
+                table_counts.update(match[1] for match in ORM_TABLE_PATTERN.finditer(line))
+
+    # Round robin redistributes unused slots while giving each populated kind a share.
+    entry_points = [
+        bucket[offset]
+        for offset in range(MAX_INDEX_ENTRY_POINTS)
+        for bucket in entries.values()
+        if offset < len(bucket)
+    ][:MAX_INDEX_ENTRY_POINTS]
     return {
-        "total_files": total_files,
-        "language_distribution": language_distribution,
-        "entry_points": entry_points[:MAX_INDEX_ENTRY_POINTS],
-        "table_references": table_references[:MAX_INDEX_TABLE_REFS],
+        "total_files": languages.total(),
+        "language_distribution": dict(languages),
+        "entry_points": entry_points,
+        "entry_counts_by_kind": dict(entry_counts),
+        "table_references": [table for table, _ in table_counts.most_common(MAX_INDEX_TABLE_REFS)],
+        "table_rw_summary": {
+            mode: [table for table, _ in counts.most_common(MAX_INDEX_RW_TABLE_REFS)]
+            for mode, counts in table_rw.items()
+        },
+        "dynamic_table_providers": dynamic_table_providers,
     }
 
 
@@ -849,7 +1151,7 @@ async def index_workspace_repo(workspace_id: int, repo_id: int) -> dict[str, Any
     updated = await db.execute_returning(
         """
         UPDATE workspace_repos
-        SET index_meta = %s::jsonb,
+        SET index_meta = COALESCE(index_meta, '{}'::jsonb) || %s::jsonb,
             last_indexed_at = NOW(),
             updated_at = NOW()
         WHERE workspace_id = %s AND id = %s
@@ -872,3 +1174,168 @@ async def index_workspace_repo(workspace_id: int, repo_id: int) -> dict[str, Any
         "last_indexed_at": updated["last_indexed_at"],
         "message": f"已完成仓库 {updated['name']} 索引扫描，共 {index_meta['total_files']} 个文件",
     }
+
+
+def _flow_stage(
+    ext: str, line: str, symbol: str, xml_operation: str | None,
+) -> str:
+    for kind, pattern in _entry_patterns(ext).items():
+        if pattern.search(line):
+            if kind.startswith("frontend_"):
+                return "frontend_entries"
+            if kind in {"scheduled", "mq"}:
+                return "async_and_scheduled"
+            if kind in {"http", "bootstrap"}:
+                return "api_entries"
+
+    if xml_operation == "delete" and re.match(r"\s*FROM\b", line, re.I):
+        return "data_writes"
+    tables = list(_sql_tables(line))
+    if tables:
+        mode = next((mode for mode, table in tables if symbol in table.lower()), tables[0][0])
+        return "data_writes" if mode == "write" else "data_reads"
+    if xml_operation:
+        return "data_reads" if xml_operation == "select" else "data_writes"
+    return "other_refs"
+
+
+def _trace_repo(
+    repo: dict[str, Any], symbol: str, limit: int, rg_bin: str | None, git_bin: str | None,
+) -> tuple[list[tuple[str, dict[str, Any]]], bool]:
+    raw_root = repo.get("root_path")
+    if not raw_root:
+        return [], True
+    try:
+        root = Path(raw_root).resolve()
+    except (OSError, RuntimeError):
+        return [], True
+    if not root.is_dir():
+        return [], True
+
+    patterns = _parse_ignore_patterns(repo.get("ignore_patterns"))
+    hits = None
+    if rg_bin:
+        try:
+            hits, truncated = _search_repo_with_rg(
+                rg_bin, repo, root, symbol, patterns, limit,
+                TRACE_REPO_TIMEOUT_SECONDS, fallback_on_error=True,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if hits is None and git_bin:
+        try:
+            hits, truncated = _search_repo_with_git_grep(
+                git_bin, repo, root, symbol, patterns, limit, TRACE_REPO_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if hits is None:
+        hits, truncated = _search_repo_python(
+            repo, root, symbol, patterns, limit, monotonic() + TRACE_REPO_TIMEOUT_SECONDS,
+        )
+
+    contexts: dict[str, tuple[list[str], list[tuple[int, int, str]]]] = {}
+    result: list[tuple[str, dict[str, Any]]] = []
+    for hit in hits:
+        rel_path = hit["rel_path"]
+        ext = Path(rel_path).suffix.lower()
+        if rel_path not in contexts:
+            path = _sandbox_search_file(root, rel_path, patterns)
+            if path is None:
+                truncated = True
+                continue
+            try:
+                source = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                truncated = True
+                continue
+            statements = []
+            if ext == ".xml":
+                start_line = 1
+                offset = 0
+                for match in _xml_statements(source):
+                    start_line += source.count("\n", offset, match.start())
+                    end_line = start_line + source.count("\n", match.start(), match.end())
+                    statements.append((start_line, end_line, match[1].lower()))
+                    start_line, offset = end_line, match.end()
+            contexts[rel_path] = (source.split("\n"), statements)
+        lines, statements = contexts[rel_path]
+        line_no = hit["line_no"]
+        if not 1 <= line_no <= len(lines) or symbol.lower() not in lines[line_no - 1].lower():
+            truncated = True
+            continue
+        line = lines[line_no - 1]
+        operation = next((op for start, end, op in statements if start <= line_no <= end), None)
+        hit["preview"] = _truncate_preview(line, 140)
+        stage = _flow_stage(ext, line, symbol.lower(), operation)
+        if stage == "other_refs" and re.match(
+            r"\s*(?:(?:public|private|protected|static|async|suspend|final)\s+)*"
+            r"(?:def|fun|void|[\w<>]+)\s+\w+\s*\(", line,
+        ):
+            for previous in reversed(lines[max(0, line_no - 5):line_no - 1]):
+                if not previous.lstrip().startswith("@"):
+                    break
+                stage = _flow_stage(ext, previous, symbol.lower(), None)
+                if stage != "other_refs":
+                    break
+        result.append((stage, hit))
+    return result, truncated
+
+
+def _trace_repos_sync(
+    repos: list[dict[str, Any]], symbol: str, limit: int,
+) -> list[tuple[list[tuple[str, dict[str, Any]]], bool]]:
+    if not repos:
+        return []
+    rg_bin = shutil.which("rg")
+    git_bin = shutil.which("git")
+    with ThreadPoolExecutor(max_workers=len(repos)) as pool:
+        futures = [pool.submit(_trace_repo, repo, symbol, limit, rg_bin, git_bin) for repo in repos]
+        return [future.result() for future in futures]
+
+
+async def trace_cross_repo_flow(
+    workspace_id: int, symbol: str, max_repos: int = 7, max_hits_per_repo: int = 8,
+) -> dict[str, Any]:
+    """在工作区的活跃仓库中定位同一符号，并按代码位置汇总链路线索。"""
+    symbol = symbol.strip()
+    valid = 0 < len(symbol) <= 256 and not any(char in symbol for char in "\x00\r\n")
+    result: dict[str, Any] = {
+        "ok": valid,
+        "symbol": symbol[:256],
+        "matched_repos_count": 0,
+        "total_hits": 0,
+        "truncated": False,
+        "flow_stages": {stage: [] for stage in FLOW_STAGES},
+    }
+    if not valid:
+        return result
+
+    repo_limit = max(1, min(10, int(max_repos)))
+    hit_limit = max(1, min(15, int(max_hits_per_repo)))
+    repos = await db.fetch_all(
+        """
+        SELECT id, name, root_path, ignore_patterns
+        FROM workspace_repos
+        WHERE workspace_id = %s AND is_active = TRUE
+        ORDER BY (strpos(lower(COALESCE(index_meta::text, '')), lower(%s)) > 0) DESC, id ASC
+        LIMIT %s
+        """,
+        (workspace_id, symbol, repo_limit + 1),
+    )
+    scans = await anyio.to_thread.run_sync(_trace_repos_sync, repos[:repo_limit], symbol, hit_limit)
+    result["truncated"] = len(repos) > repo_limit
+    matched_repos: set[int] = set()
+    remaining_bytes = TRACE_MAX_RESPONSE_BYTES - len(json.dumps(result).encode()) - 32
+    for hits, truncated in scans:
+        result["truncated"] |= truncated
+        for stage, hit in hits:
+            remaining_bytes -= len(json.dumps(hit).encode()) + 2
+            if remaining_bytes < 0:
+                result["truncated"] = True
+                break
+            result["flow_stages"][stage].append(hit)
+            matched_repos.add(hit["repo_id"])
+            result["total_hits"] += 1
+    result["matched_repos_count"] = len(matched_repos)
+    return result

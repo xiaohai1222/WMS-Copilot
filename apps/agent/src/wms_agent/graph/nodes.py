@@ -240,13 +240,87 @@ def detect_wants_ticket_action(query: str) -> bool:
     return False
 
 
+_REAL_ORDER_NO_RE = re.compile(
+    r"(?:订单|单号|运单|任务单)\s*[:：#]?\s*[A-Za-z0-9_-]{8,}",
+    re.IGNORECASE,
+)
+_DEMO_ENTITY_RE = re.compile(
+    r"(?:CB\d{10,}|YT\d{10,}|YW\d+|4PX\d+|TK[A-Z0-9_]{6,}|SKU-WH-|AMZ-|SHP-|EB-|TT-\d{8}-|ERP-\d{8}-|API-\d{8}-|OMS-\d{8}-|TNT-)"
+)
+_EXPLICIT_TENANT_RE = re.compile(
+    r"(?:服务商|租户|supplier_?id|tenant_?id|tenant_?code)\s*[:：=（(]?\s*[A-Za-z0-9_-]+|TNT-[A-Za-z0-9_-]+",
+    re.IGNORECASE,
+)
+_PUBLIC_TOPIC_RE = re.compile(
+    r"(?:流程|角色|权限|公用配置|公共配置|通用逻辑|SOP|规则|枚举|接口定义)",
+    re.IGNORECASE,
+)
+
+
 def detect_route_intent(query: str) -> str:
     """判定走纯规则检索（rule_only）还是先走只读 MCP 排障（ops_diagnose）。"""
-    if _BUSINESS_ENTITY_RE.search(query):
+    if _BUSINESS_ENTITY_RE.search(query) or _REAL_ORDER_NO_RE.search(query):
         return "ops_diagnose"
     if any(kw in query for kw in _OPS_KEYWORD_HINTS):
         return "ops_diagnose"
     return "rule_only"
+
+
+def _resolve_bound_tenants(
+    data_scope: dict[str, Any] | None,
+    allowed_tenants: list[str] | None,
+) -> list[str]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    raw_candidates: list[Any] = []
+    if isinstance(data_scope, dict) and isinstance(data_scope.get("tenant_ids"), list):
+        raw_candidates.extend(data_scope["tenant_ids"])
+    if isinstance(allowed_tenants, list):
+        raw_candidates.extend(allowed_tenants)
+    for item in raw_candidates:
+        val = str(item or "").strip()
+        if val and val not in seen:
+            seen.add(val)
+            merged.append(val)
+    return merged
+
+
+def _check_missing_tenant_prompt(
+    query: str,
+    role: str,
+    data_scope: dict[str, Any] | None,
+    allowed_tenants: list[str] | None,
+    route_intent: str,
+) -> str | None:
+    if route_intent == "rule_only":
+        return None
+    if _DEMO_ENTITY_RE.search(query):
+        return None
+    if _EXPLICIT_TENANT_RE.search(query):
+        return None
+    if (
+        role in ("support", "developer", "admin")
+        and _PUBLIC_TOPIC_RE.search(query)
+        and not _BUSINESS_ENTITY_RE.search(query)
+        and not _REAL_ORDER_NO_RE.search(query)
+    ):
+        return None
+
+    bound_tenants = _resolve_bound_tenants(data_scope, allowed_tenants)
+    if role == "operator":
+        if len(bound_tenants) == 1:
+            return None
+        if len(bound_tenants) >= 2:
+            tenant_text = "、".join(f"`{t}`" for t in bound_tenants)
+            return f"请补充要排查的**服务商/租户 ID**（您当前已绑定：{tenant_text}），以便精准定位对应业务记录。"
+        return "请补充要排查的**服务商/租户 ID**，或联系管理员为您配置服务商权限后再查。"
+
+    if role in ("support", "developer", "admin"):
+        return (
+            "排查具体订单或业务数据时，请补充对应的**服务商/租户 ID**（例如 `服务商 1008`），"
+            "以便精准命中分表与记录；若您要查询不涉及具体租户的公用流程、角色权限配置或通用代码逻辑，可直接说明。"
+        )
+    return None
 
 
 def _check_tenant_allowed(
@@ -347,7 +421,10 @@ async def case_short_circuit_node(state: AgentState) -> dict[str, Any]:
 # ============================================================
 # Node 1: router_node（意图路由与写提案门控）
 # ============================================================
-async def router_node(state: AgentState) -> dict[str, Any]:
+async def router_node(
+    state: AgentState,
+    config: RunnableConfig = {},
+) -> dict[str, Any]:
     _emit(
         "node_status",
         {"node": "router_node", "status": "running", "label": "正在分析运维意图与排障路径..."},
@@ -359,6 +436,33 @@ async def router_node(state: AgentState) -> dict[str, Any]:
 
     route_intent = detect_route_intent(query)
     wants_action = detect_wants_ticket_action(query)
+    role = str((config.get("metadata") or {}).get("user_role") or state.get("user_role") or "operator")
+    missing_tenant_prompt = _check_missing_tenant_prompt(
+        query=query,
+        role=role,
+        data_scope=state.get("data_scope"),
+        allowed_tenants=state.get("allowed_tenants"),
+        route_intent=route_intent,
+    )
+    if missing_tenant_prompt:
+        _emit(
+            "node_status",
+            {"node": "router_node", "status": "done", "label": "需要补充服务商/租户 ID 后再继续排查"},
+        )
+        _emit("token", {"content": missing_tenant_prompt})
+        return {
+            "user_query": query,
+            "route_intent": route_intent,
+            "wants_ticket_action": wants_action,
+            "needs_rag": False,
+            "missing_tenant_prompt": missing_tenant_prompt,
+            "final_answer": missing_tenant_prompt,
+            "messages": [AIMessage(content=missing_tenant_prompt)],
+            "order_context": {},
+            "pending_action": None,
+            "approval_decision": None,
+            "execution_result": None,
+        }
 
     label = (
         "识别为规则/SOP 咨询，直连 Hybrid RAG 知识库"
@@ -376,6 +480,7 @@ async def router_node(state: AgentState) -> dict[str, Any]:
         "route_intent": route_intent,
         "wants_ticket_action": wants_action,
         "needs_rag": True,
+        "missing_tenant_prompt": None,
         "order_context": {},
         "pending_action": None,
         "approval_decision": None,
@@ -404,7 +509,7 @@ _DIAGNOSE_SYSTEM_PROMPT = """你是跨境云仓智能运维 Copilot（WMS-Copilo
 _TOOL_TRUNCATION_SUFFIX = "【结果已截断，请缩小查询或行号范围】"
 
 
-def _compact_tool_message(summary: dict[str, Any], max_chars: int = 4000) -> str:
+def _compact_tool_message(summary: dict[str, Any], max_chars: int = 6500) -> str:
     """序列化工具返回结果，并在超过字符预算时截断以防 ToolMessage 上下文膨胀。"""
     raw = json.dumps(summary, ensure_ascii=False)
     if len(raw) <= max_chars:
@@ -437,7 +542,7 @@ async def diagnose_agent_node(
     if workspace_id is not None and state.get("user_id") is not None and scope_context is not None:
         rows = await db.fetch_all(
             """
-            SELECT id, name, engine, sharding_rules FROM workspace_datasources
+            SELECT id, name, engine, max_rows, sharding_rules FROM workspace_datasources
             WHERE workspace_id = %s AND is_active = TRUE
             ORDER BY id
             """,
@@ -448,12 +553,15 @@ async def diagnose_agent_node(
                 "id": row["id"],
                 "name": row["name"],
                 "engine": row["engine"],
+                "max_rows": row.get("max_rows"),
                 "sharding_rules": _compact_sharding_rules(row["sharding_rules"] or {}),
             }
             for row in rows
         }
+    role = (config.get("metadata") or {}).get("user_role", state.get("user_role"))
+    can_access_code = role in ("admin", "developer", "support")
     repos: dict[int, dict[str, Any]] = {}
-    if workspace_id is not None:
+    if can_access_code and workspace_id is not None:
         repo_rows = await db.fetch_all(
             """
             SELECT id, name, language_stack, COALESCE(index_meta->>'description', '') AS description
@@ -482,15 +590,49 @@ async def diagnose_agent_node(
             "\n\n【当前工作区已启用的数据源】\n"
             + json.dumps(list(datasources.values()), ensure_ascii=False)
             + "\n工作区业务数据优先从适用的数据源查证。先查看表和字段，再用对应数据库方言编写只读 SELECT。"
+            "SQL 中的 `LIMIT` 严禁超过对应数据源的 `max_rows` 上限（建议默认 `LIMIT 10~20`），避免触发 `G2_LIMIT_EXCEEDED`。"
             "按分表规则及其中的 scope_rules，在每个相关表上添加账号范围的精确过滤条件。"
+            "\n【分表与查表规则】"
+            "严禁手写 `SELECT ... FROM information_schema`（会被安全护栏拦截）；"
+            "查大库或分表前，必须调用 `inspect_datasource_schema(datasource_id, table_pattern=\"表名前缀\")` 精准定位目标表与字段。"
+            "分表取余规则：业务表常按 `supplierId` 分表——分 100 张表的按 `supplierId % 100` 取余"
+            "（如 `supplierId=1008` 对应后缀 `8`，即 `tb_task_order8` / `tb_ordertask_log8`），"
+            "只分 10 张表的按 `supplierId % 10` 取余（后缀 `0..9`）；"
+            "必须先用 `inspect_datasource_schema` 带 `table_pattern` 确认该表是 100 分表、10 分表还是单表，再精准查询命中的那张表。"
+            "\n【大表/日志库查询铁律】查询 wms_log、wms_queue、wms_task、wms_stock、wms_report、wms_timer 等库前，"
+            "先查表结构确认索引列、时间列与分表规则。严禁无条件全表扫描或 LIKE '%...%' 前导通配符扫描，"
+            "必须用精确索引列（单号、业务 ID、主键）过滤，或限定明确时间窗口并设置小 LIMIT（如 10~20）。"
+            "大文本报文只选必要字段，或用 LEFT(col, 800) 截断，严禁用 SELECT * 拉取巨型报文。"
+            "优先从日志库核对外部请求入参与执行步骤，用真实数据缩小分支范围，再读对应源码。"
             "\n【账号数据范围】\n" + json.dumps(scope_context, ensure_ascii=False)
         )
+        bound_tenants = _resolve_bound_tenants(scope_context, state.get("allowed_tenants"))
+        if role == "operator" and len(bound_tenants) == 1:
+            system_prompt += (
+                f"\n当前运营仅绑定唯一租户 `{bound_tenants[0]}`，用户未显式提及租户时默认按该租户过滤。"
+            )
         read_schemas = [*read_schemas, *DATASOURCE_CHAT_TOOL_SCHEMAS]
     if repos:
         system_prompt += (
             "\n\n【当前工作区已启用的代码仓库】\n"
             + json.dumps(list(repos.values()), ensure_ascii=False)
             + "\n排查源码逻辑、报错堆栈或配置问题时，优先调用代码工具搜索符号或读取文件切片。"
+        )
+        system_prompt += (
+            "\n接口触发链、纯后台定时抽历史表链、多任务接力链均可能独立成立，不能预设入口是 web/api。"
+            "先查业务库或日志库确认事实与实际分支。排查跨仓库、后台定时任务或队列流转时，"
+            "优先调用 trace_cross_repo_flow，按目标表名、字段或错误码逆向定位跨仓读写方，"
+            "再用 read_code_slice 精读，以表名、MQ Topic、URL 为线索逐层追踪。"
+            "看到业务方法调用（如 orderService.validateOrder、checkStock）需要继续追踪时，"
+            "优先调用 locate_symbol_definition，传入 ClassName.methodName、方法名、类名或 MyBatis SQL id，"
+            "一步直达定义并获取含注解的方法体，避免先用 search_code_symbol 再用 read_code_slice。"
+            "切片返回 has_more=true 时按 next_start_line 连续翻页，留意多数据源切换注解（如 @DS）、AOP 切面、事务与拦截器。"
+            "综合核查五类根因：代码逻辑、外部入参异常、服务重启导致状态悬挂、Redis 或本地缓存脏数据、"
+            "异步队列积压或多数据源切库。无证据不得归咎于代码缺陷。"
+            "\n【代码定位硬约束】严禁反复用字面中文报错文案调用 `search_code_symbol`；"
+            "必须优先从真实表名、核心字段名、英文类名/方法名、接口路径、错误码/状态值切入，"
+            "使用 `trace_cross_repo_flow`、`locate_symbol_definition` 或英文符号 `search_code_symbol` 沿调用链追踪；"
+            "连续 2 次搜索返回空结果时必须立即切换搜索维度（表名 → 方法名 → 目录/文件名），严禁原地重复搜同类中文耗尽步数。"
         )
         read_schemas = [*read_schemas, *CODE_CHAT_TOOL_SCHEMAS]
     llm = _build_llm(streaming=False, temperature=0.0, max_tokens=256).bind_tools(read_schemas)
@@ -504,6 +646,10 @@ async def diagnose_agent_node(
 
     tool_traces: list[dict[str, Any]] = []
     order_context: dict[str, Any] = dict(state.get("order_context") or {})
+    if "code_evidences" in order_context:
+        order_context["code_evidences"] = list(order_context["code_evidences"])
+    if order_context.get("datasource_evidences") is not None:
+        order_context["datasource_evidences"] = list(order_context["datasource_evidences"])
     total_usage = {"prompt_tokens": 0, "completion_tokens": 0}
     degraded_reason: str | None = None
 
@@ -524,7 +670,11 @@ async def diagnose_agent_node(
                 if type(datasource_id) is not int or datasource_id not in datasources:
                     return {"ok": False, "message": "该数据源未在当前工作区启用。"}, 1
                 arguments = {"workspace_id": workspace_id, "datasource_id": datasource_id}
-                if tool_name == "safe_readonly_query":
+                if tool_name == "inspect_datasource_schema":
+                    table_pattern = tool_args.get("table_pattern")
+                    if isinstance(table_pattern, str) and table_pattern.strip():
+                        arguments["table_pattern"] = table_pattern.strip()
+                elif tool_name == "safe_readonly_query":
                     sql = tool_args.get("sql")
                     if not isinstance(sql, str) or not sql.strip():
                         return {"ok": False, "message": "缺少有效的只读查询语句。"}, 1
@@ -564,8 +714,9 @@ async def diagnose_agent_node(
                 "message": str(exc),
             }, 1
 
-    # 最多 4 轮工具推理循环，避免失控；每轮受 LLM 超时约束，异常时优雅降级保留已查事实
-    for _step in range(4):
+    # 代码排查预留更多轮次，每轮仍受 LLM 超时约束。
+    max_steps = 8 if repos else 4
+    for _step in range(max_steps):
         try:
             ai_msg = await asyncio.wait_for(
                 llm.ainvoke(convo, config=config),
@@ -594,7 +745,8 @@ async def diagnose_agent_node(
         convo.append(ai_msg)
 
         tool_calls = getattr(ai_msg, "tool_calls", None) or []
-        if not tool_calls:
+        last_had_tool_calls = bool(tool_calls)
+        if not last_had_tool_calls:
             break
 
         # 1. 按模型返回顺序登记并发送所有 tool_start 事件（确保 SSE 成对契约）
@@ -638,6 +790,21 @@ async def diagnose_agent_node(
                 }
             )
             order_context[tool_name] = summary
+            if tool_name == "safe_readonly_query":
+                evidences = order_context.setdefault("datasource_evidences", [])
+                evidences.append(
+                    {
+                        "datasource_id": tool_args.get("datasource_id"),
+                        "datasource_name": summary.get("datasource_name"),
+                        "sql": tool_args.get("sql"),
+                        "summary": summary,
+                    }
+                )
+                del evidences[:-10]
+            if tool_name in CODE_READ_TOOLS:
+                order_context.setdefault("code_evidences", []).append(
+                    {"tool": tool_name, "args": tool_args, "summary": summary}
+                )
 
             convo.append(
                 ToolMessage(
@@ -648,7 +815,7 @@ async def diagnose_agent_node(
             )
 
         # 4. 利用下一轮 LLM 收尾推理的等待窗口在后台预热 RAG 检索（不发任何 SSE 事件，不改变节点顺序）
-        if should_prefetch_rag and _step < 3:
+        if should_prefetch_rag and _step < max_steps - 1:
             candidate_rag_query = _build_rag_query(query, order_context)
             if candidate_rag_query != last_prefetch_query:
                 if last_prefetch_key is not None:
@@ -659,6 +826,13 @@ async def diagnose_agent_node(
                     mode=rag_mode,
                     top_n=4,
                 )
+    else:
+        if last_had_tool_calls:
+            order_context["_diagnose_step_limit_reached"] = {
+                "reached": True,
+                "max_steps": max_steps,
+                "collected_tools": len(tool_traces),
+            }
 
     _emit(
         "node_status",
@@ -1194,7 +1368,16 @@ async def execute_action_node(state: AgentState) -> dict[str, Any]:
 # ============================================================
 # Node 7: synthesize_node（对齐前端极简 UI 的纯 GFM Markdown 排版流式汇总）
 # ============================================================
-_SYNTHESIZE_SYSTEM_PROMPT = """你是「跨境云仓智能运维 Copilot（WMS-Copilot）」，直接面向**云仓客服专员与运营人员**（他们常直接参考你的回答回复卖家客户）。
+_SYNTHESIS_EVIDENCE_RULE = (
+    "\n涉及非代码疑点或 Redis 缓存、MySQL binlog、腾讯云日志 CLS、服务器发版或重启记录等"
+    "当前未直连的来源时，区分「已证实事实」与「待人工补查项」。"
+    "在已有证据支持的范围内，给出 Redis Key 规则、需查 binlog 的表和时间窗、CLS 日志或重启时间窗。"
+    "若 _diagnose_step_limit_reached.reached 为 True，说明已追踪到的具体位置和当前深度上限，"
+    "提供下一步核查方法或文件，严禁编造未证实结论。涉及代码分析时注明基于当前挂载的本地代码版本。"
+)
+
+
+_SYNTHESIZE_SYSTEM_PROMPT = ( """你是「跨境云仓智能运维 Copilot（WMS-Copilot）」，直接面向**云仓客服专员与运营人员**（他们常直接参考你的回答回复卖家客户）。
 请严格基于下方提供的【MCP 只读工具事实】、【知识库检索条款】与【审批执行结果】，输出清晰克制、业务通俗、纯标准 GFM Markdown 格式的回复。
 
 【受众视角与语言红线（最高优先级）】
@@ -1218,20 +1401,51 @@ _SYNTHESIZE_SYSTEM_PROMPT = """你是「跨境云仓智能运维 Copilot（WMS-C
 5. **根因定位前缀强制加粗 + 研发线索收口进括号**：
    - `## 根因定位` 下的**每一条**无序列表 `-` **必须以加粗的业务主题词开头**（例如：`- **包材费重复扣费**：……`、`- **MES 贴标费漏扣**：……`、`- **合并净差额规则**：……`），让客服一眼抓住重点；
    - **严禁单列一条“后台校验点：`wms-api` / `wms-exe` / `wms-run`”的开发汇报**；若确有技术原因或后台模块线索需要方便客服转研发核查（或用户明确询问后台哪个模块负责时），**必须统一收口在对应业务说明末尾的括号里并保留准确模块代号**（例如：`（如需转研发排查，建议优先核查：规则审单与出库执行模块 wms-exe）`），括号外全部是客服和客户一眼看懂的大白话；
-   - 引用知识库条款时严格按 `citations` 编号在对应句末标注 `[1]`、`[2]` 等角标。
-6. **「下一步」强制分点独立成行**：在 `## 下一步` 中必须按「运营操作」「人工审批」「客服话术」分点独立成行（严禁把 ①②③ 挤在同一个自然段里）：
-   - **运营操作**：具体核对点或后台操作路径；
-   - **人工审批**：说明是否需要提交审批、已驳回或无需建单；
-   - **客服话术**：另起一段，把可直接发给卖家的回复单独放进一段 `>` 引用块中，方便前端一键复制。"""
+   - 引用知识库条款时严格按 `citations` 编号在对应句末标注 `[1]`、`[2]` 等角标。""" + _SYNTHESIS_EVIDENCE_RULE
+)
 
 
 _OPERATOR_SYNTHESIS_RULE = (
-    "\n【运营视图】所有段落均禁止输出 SQL、数据源名、数据库表名和字段名。"
-    "即使用户要求查看，也只能用中文业务含义说明查证结果。"
+    "\n【运营视图（最高优先级，覆盖一切技术输出规则）】"
+    "\n1. 严格禁止输出任何代码仓名（如 wms-api、wms-exe、wms-run、wms-web 等）、代码逻辑/方法名/文件名、"
+    "数据源名、数据库名、表名、字段名、SQL、敏感列，以及“步数上限/未检索到代码版本/本地代码版本/工具调用”等系统内部措辞。"
+    "即使用户主动要求查看技术或底层信息，也只能用通俗中文业务含义说明查证结果。"
+    "\n2. **即使查证是真实系统 Bug，也严禁直接向运营承认系统缺陷**："
+    "只能用通俗业务语言给出大概业务说明（如当前单据处理异常或状态未同步），并立即提示联系客服跟进、由客服协同技术处理。"
+    "\n3. 明确真实业务转交链（运营 → 客服 → 技术）："
+    "正文面向运营与业务侧，用通俗业务人话给出「当前单据状态 + 建议先自查的具体业务项，如确认无误请联系客服跟进」，"
+    "严禁要求运营人员直接联系研发或技术支持。"
+    "\n4. `## 下一步` 必须清晰区分："
+    "\n   - **运营自查**：先核对哪些业务配置、单据信息或操作记录，确认无误后联系客服跟进；"
+    "\n   - **客服参考回复**：若确认业务操作无误，请联系客服跟进，由客服汇总单号与现象后协同技术处理。"
 )
-_TECHNICAL_SYNTHESIS_RULE = (
-    "\n【技术视图】先给业务结论；有助于复核时，可附上工具证据中简要的数据源、表和关键字段线索。"
+
+_SUPPORT_SYNTHESIS_RULE = (
+    "\n【客服视图（内部排查 + 对外话术 + 转研发排查单）】"
+    "\n严格按以下三段二级标题结构输出："
+    "\n1. `## 内部排查结论`：面向客服内部，简明写清真实业务状态、是否属于操作/配置问题或疑似系统异常。"
+    "\n2. `## 对运营/卖家回复话术`：另起一段使用 `>` 引用块输出可直接复制发给运营或卖家的脱敏话术（严禁出现表名、字段名、SQL、代码仓名、工具名）。"
+    "\n3. `## 转研发排查单`："
+    "\n   - 若已确认属于纯运营/卖家操作或配置问题：明确写「无需转研发，按上述话术指导处理即可」。"
+    "\n   - 若疑似系统异常或需研发介入：必须严格按以下四项输出排查单："
+    "\n     - **定位信息**：单号、租户/服务商 ID、仓库、发生时间等关键业务标识；"
+    "\n     - **已查实库表证据**：仅写本次真实查到的表名、关键字段值与状态；"
+    "\n     - **已定位代码线索**：仅写本次工具实查命中的仓库/类名/方法名或接口；未命中时如实写入口建议，严禁编造；"
+    "\n     - **研发优先排查顺序**：按 `1 → 2 → 3` 列出研发最应优先核查的步骤。"
 )
+
+_DEVELOPER_SYNTHESIS_RULE = (
+    "\n【研发/管理员技术视图（严禁套用运营或客服话术模板）】"
+    "\n1. 彻底移除「运营操作 / 人工审批 / 客服话术」模板（仅当 `wants_ticket_action` 为 True 且存在审批或执行结果时，才在末尾附工单回执）。"
+    "\n2. 按技术证据链结构输出："
+    "\n   - 首段使用 `>` 引用块给出核心技术结论；"
+    "\n   - `## 关键库表与日志证据`：列出实查数据源、表名、关键字段值与日志/时间线证据；"
+    "\n   - `## 代码分支与根因判断`：基于实查代码仓、类名、方法名与分支条件给出根因判断（未命中则如实说明）；"
+    "\n   - `## 待人工补查项与建议排查顺序`：按 `1 → 2 → 3` 给出待补查项与建议排查顺序。"
+    + _SYNTHESIS_EVIDENCE_RULE
+)
+
+_TECHNICAL_SYNTHESIS_RULE = _DEVELOPER_SYNTHESIS_RULE
 _SQL_ANSWER_RE = re.compile(
     r"```(?:sql|mysql|postgresql|tsql)\b|\bSELECT\b[\s\S]*?\bFROM\b"
     r"|(?:^|[`\n])\s*(?:SELECT|EXPLAIN|SHOW\s+(?:TABLES|COLUMNS)|INSERT\s+INTO|DELETE\s+FROM)\s",
@@ -1240,18 +1454,51 @@ _SQL_ANSWER_RE = re.compile(
 _OPERATOR_RETRY_ANSWER = "> 当前排查结果暂时无法汇总。请稍后重试，或在业务后台核查相关记录。"
 
 
+_OPERATOR_SYSTEM_PHRASES: tuple[tuple[str, str], ...] = (
+    ("本次自动排查已到步数上限", "当前核查已暂告一段落"),
+    ("自动排查已到步数上限", "当前核查已暂告一段落"),
+    ("达到排查步数上限", "受当前核查范围限制"),
+    ("已到步数上限", "已达当前核查范围"),
+    ("当前深度上限", "当前核查范围"),
+    ("步数上限", "核查范围"),
+    ("未检索到代码版本", "暂未获取到更多业务记录"),
+    ("基于当前挂载的本地代码版本", "基于当前已核查的业务规则与记录"),
+    ("当前挂载的本地代码版本", "当前业务规则与记录"),
+    ("本地代码版本", "当前业务规则"),
+    ("_diagnose_step_limit_reached", "业务数据"),
+)
+
+
 def _hide_operator_technical_details(answer: str, state: AgentState) -> str:
-    """校验完整答复，防止跨多个模型输出片段的语句或标识符提前送达客户端。"""
+    """校验完整答复，防止跨多个模型输出片段的语句、代码仓代号或内部系统词提前送达客户端。"""
     if _SQL_ANSWER_RE.search(answer):
         return _OPERATOR_RETRY_ANSWER
 
-    identifiers = {"orders_archive", "charge_count", "raw_bin_detail"}
+    cleaned = answer
+    for phrase, replacement in _OPERATOR_SYSTEM_PHRASES:
+        cleaned = cleaned.replace(phrase, replacement)
+
+    identifiers = {
+        "orders_archive",
+        "charge_count",
+        "raw_bin_detail",
+        "wms-api",
+        "wms-exe",
+        "wms-run",
+        "wms-web",
+        "wms-other-run",
+        "wms-trackInfo-run",
+        "wms-zipLabel-run",
+    }
     for trace in state.get("tool_traces") or []:
         if trace.get("tool") not in DATASOURCE_READ_TOOLS:
             continue
         summary = trace.get("summary") or {}
         identifiers.update(
             name for name in (summary.get("datasource_name"),) if isinstance(name, str) and name
+        )
+        identifiers.update(
+            name for name in (summary.get("tables") or []) if isinstance(name, str) and name
         )
         for column in summary.get("columns") or []:
             if isinstance(column, str) and column:
@@ -1267,7 +1514,7 @@ def _hide_operator_technical_details(answer: str, state: AgentState) -> str:
                 r'\b(?:FROM|JOIN)\s+["`]?([A-Za-z_][A-Za-z0-9_$]*)', sql, re.IGNORECASE
             ))
     pattern = "|".join(re.escape(name) for name in sorted(identifiers, key=len, reverse=True))
-    return re.sub(rf"(?<![a-zA-Z0-9_$])(?:{pattern})(?![a-zA-Z0-9_$])", "业务数据", answer, flags=re.IGNORECASE)
+    return re.sub(rf"(?<![a-zA-Z0-9_$])(?:{pattern})(?![a-zA-Z0-9_$])", "业务数据", cleaned, flags=re.IGNORECASE)
 
 
 def _build_degraded_answer(
@@ -1330,10 +1577,14 @@ async def synthesize_node(
     )
 
     role = config.get("metadata", {}).get("user_role", state.get("user_role"))
-    operator_view = role not in ("admin", "developer")
-    system_prompt = _SYNTHESIZE_SYSTEM_PROMPT + (
-        _OPERATOR_SYNTHESIS_RULE if operator_view else _TECHNICAL_SYNTHESIS_RULE
-    )
+    operator_view = role not in ("admin", "developer", "support")
+    if role == "support":
+        role_rule = _SUPPORT_SYNTHESIS_RULE
+    elif role in ("admin", "developer"):
+        role_rule = _DEVELOPER_SYNTHESIS_RULE.removesuffix(_SYNTHESIS_EVIDENCE_RULE)
+    else:
+        role_rule = _OPERATOR_SYNTHESIS_RULE
+    system_prompt = _SYNTHESIZE_SYSTEM_PROMPT + role_rule
     citations = state.get("citations") or []
     citation_blocks = [
         f"[{c['index']}] 《{c['doc_title']}》- {c['section']}\n{c['snippet']}"
@@ -1343,7 +1594,17 @@ async def synthesize_node(
     order_context = state.get("order_context") or {}
     tool_facts = order_context
     if operator_view:
-        tool_facts = {name: value for name, value in order_context.items() if name not in DATASOURCE_READ_TOOLS}
+        tool_facts = {
+            name: value for name, value in order_context.items()
+            if name not in DATASOURCE_READ_TOOLS
+            and name not in CODE_READ_TOOLS
+            and name not in ("datasource_evidences", "code_evidences", "_diagnose_step_limit_reached")
+        }
+        tool_facts["工作区业务查询记录"] = [
+            {"ok": ev["summary"].get("ok"), "rows": ev["summary"].get("rows") or []}
+            for ev in (order_context.get("datasource_evidences") or [])
+            if isinstance(ev, dict) and isinstance(ev.get("summary"), dict)
+        ]
         query_result = order_context.get("safe_readonly_query")
         if query_result is not None:
             tool_facts["工作区业务查询"] = {
