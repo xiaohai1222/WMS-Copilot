@@ -419,3 +419,48 @@ class DbQueryAuditListOut(BaseModel):
     items: list[DbQueryAuditLogOut]
     total: int
     summary: DbQueryAuditSummaryOut
+
+
+class WorkspaceRepoUpdateIn(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    root_path: str | None = Field(default=None, min_length=1, max_length=500)
+    language_stack: str | None = Field(default=None, min_length=1, max_length=64)
+    ignore_patterns: list[str] | None = None
+    description: str | None = Field(default=None, max_length=500)
+    is_active: bool | None = None
+
+
+class WorkspaceRepoCreateIn(WorkspaceRepoUpdateIn):
+    name: str = Field(min_length=1, max_length=100)
+    root_path: str = Field(min_length=1, max_length=500)
+    language_stack: str = Field(default="auto", min_length=1, max_length=64)
+    ignore_patterns: list[str] = Field(default_factory=list)
+    description: str = Field(default="", max_length=500)
+    is_active: bool = True
+
+
+class WorkspaceRepoOut(BaseModel):
+    id: int
+    workspace_id: int
+    name: str
+    root_path: str
+    language_stack: str
+    ignore_patterns: list[str]
+    description: str = ""
+    is_active: bool
+    last_indexed_at: datetime | None = None
+    index_meta: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
+    updated_at: datetime
+
+
+class WorkspaceRepoListOut(BaseModel):
+    items: list[WorkspaceRepoOut]
+
+
+class WorkspaceRepoReindexOut(BaseModel):
+    ok: bool
+    repo: WorkspaceRepoOut
+    message: str = ""

@@ -32,6 +32,8 @@ READ_ONLY_TOOLS: frozenset[str] = frozenset(
 HIGH_RISK_WRITE_TOOLS: frozenset[str] = frozenset({"create_compensation_ticket"})
 DATASOURCE_READ_TOOLS = frozenset({"inspect_datasource_schema", "safe_readonly_query"})
 DATASOURCE_TOOLS = DATASOURCE_READ_TOOLS | {"test_datasource_readonly", "test_datasource_config_readonly"}
+CODE_READ_TOOLS = frozenset({"search_code_symbol", "read_code_slice"})
+CODE_TOOLS = CODE_READ_TOOLS | {"index_workspace_repo"}
 DATASOURCE_CHAT_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
@@ -55,6 +57,43 @@ DATASOURCE_CHAT_TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {"datasource_id": {"type": "integer"}, "sql": {"type": "string"}},
                 "required": ["datasource_id", "sql"],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+CODE_CHAT_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "search_code_symbol",
+            "description": "在当前工作区已绑定的代码仓库中检索符号、函数、类或报错关键词位置。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "要搜索的符号名、函数名、类名或关键词"},
+                    "repo_id": {"type": "integer", "description": "可选：限定搜索的目标仓库 ID"},
+                    "limit": {"type": "integer", "description": "可选：返回匹配条数上限"},
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_code_slice",
+            "description": "读取当前工作区已绑定代码仓库中指定文件的指定行号切片。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "repo_id": {"type": "integer", "description": "目标仓库 ID"},
+                    "file_path": {"type": "string", "description": "仓库内相对文件路径"},
+                    "start_line": {"type": "integer", "description": "可选：起始行号（从 1 开始）"},
+                    "end_line": {"type": "integer", "description": "可选：结束行号"},
+                },
+                "required": ["repo_id", "file_path"],
                 "additionalProperties": False,
             },
         },
@@ -142,7 +181,11 @@ class MCPToolsetClient:
 
         schemas: list[dict[str, Any]] = []
         for tool in tools_resp.tools:
-            if tool.name not in READ_ONLY_TOOLS or tool.name in DATASOURCE_READ_TOOLS:
+            if (
+                tool.name not in READ_ONLY_TOOLS
+                or tool.name in DATASOURCE_READ_TOOLS
+                or tool.name in CODE_READ_TOOLS
+            ):
                 continue
             input_schema = tool.inputSchema or {"type": "object", "properties": {}}
             schemas.append(
@@ -174,6 +217,8 @@ class MCPToolsetClient:
         """
         if tool_name in DATASOURCE_TOOLS:
             raise PermissionError("数据源工具需要通过受信任的数据源调用入口")
+        if tool_name in CODE_TOOLS:
+            raise PermissionError("代码工具需要通过受信任的代码工具调用入口")
         if not allow_write and tool_name not in READ_ONLY_TOOLS:
             raise PermissionError(
                 f"工具 [{tool_name}] 不在只读排查白名单中，禁止在未经人工审批（HITL）的路径调用。"
@@ -187,17 +232,33 @@ class MCPToolsetClient:
 
         return await self._call_tool(tool_name, effective_args, self._get_http_client())
 
-    async def call_datasource_tool(self, tool_name: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], int]:
-        if tool_name not in DATASOURCE_TOOLS:
-            raise PermissionError("工具不在数据源白名单内")
+    def _resolve_internal_token(self) -> str:
         token = self.internal_token.strip()
         if not token:
             token = hmac.digest(settings.database_url.encode(), b"wms-datasource-mcp", "sha256").hex()
+        return token
+
+    async def _call_trusted_tool(
+        self, tool_name: str, arguments: dict[str, Any], *, timeout_seconds: float
+    ) -> tuple[dict[str, Any], int]:
+        token = self._resolve_internal_token()
         async with httpx.AsyncClient(
-            trust_env=False, timeout=httpx.Timeout(45.0, connect=5.0),
-            headers={"X-WMS-Datasource-Token": token}, follow_redirects=False,
+            trust_env=False,
+            timeout=httpx.Timeout(timeout_seconds, connect=5.0),
+            headers={"X-WMS-Datasource-Token": token},
+            follow_redirects=False,
         ) as client:
             return await self._call_tool(tool_name, arguments, client)
+
+    async def call_datasource_tool(self, tool_name: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        if tool_name not in DATASOURCE_TOOLS:
+            raise PermissionError("工具不在数据源白名单内")
+        return await self._call_trusted_tool(tool_name, arguments, timeout_seconds=45.0)
+
+    async def call_code_tool(self, tool_name: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        if tool_name not in CODE_TOOLS:
+            raise PermissionError("工具不在代码工具白名单内")
+        return await self._call_trusted_tool(tool_name, arguments, timeout_seconds=30.0)
 
     async def _call_tool(
         self, tool_name: str, arguments: dict[str, Any], http_client: httpx.AsyncClient,

@@ -541,3 +541,52 @@ export interface DbQueryAuditListOut {
     top_guard_count?: number | null;
   } | null;
 }
+
+/* ---------- Wave 2.3-B：工作区代码仓库 ---------- */
+
+export interface WorkspaceRepoEntryPoint {
+  rel_path: string;
+  line_no: number;
+  signature: string;
+}
+
+export interface WorkspaceRepoIndexMeta {
+  total_files?: number;
+  language_distribution?: Record<string, number>;
+  entry_points?: WorkspaceRepoEntryPoint[];
+  table_references?: string[];
+  description?: string;
+  [key: string]: unknown;
+}
+
+export interface WorkspaceRepo {
+  id: number;
+  workspace_id: number;
+  name: string;
+  root_path: string;
+  language_stack: string;
+  ignore_patterns: string[];
+  is_active: boolean;
+  description: string;
+  last_indexed_at: string | null;
+  index_meta: WorkspaceRepoIndexMeta;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkspaceRepoInput {
+  name: string;
+  root_path: string;
+  language_stack?: string;
+  ignore_patterns?: string[];
+  is_active?: boolean;
+  description?: string;
+}
+
+export type WorkspaceRepoUpdateInput = Partial<WorkspaceRepoInput>;
+
+export interface WorkspaceRepoReindexOut {
+  ok: boolean;
+  repo: WorkspaceRepo;
+  message: string;
+}

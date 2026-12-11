@@ -108,6 +108,9 @@ _COMMANDER_VIOLATION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 LOCAL_OVERRIDE_FILE = hub.REPO_ROOT / ".agent-hub" / "local.override.json"
 DEFAULT_QUOTA_TOOLS = ("antigravity", "cursor", "codex", "claude")
 VALID_QUOTA_LEVELS = {"green", "yellow", "red"}
+CONTEXT_WARN_TIERS = (150_000, 220_000, 300_000)
+CONTEXT_WARN_TOKENS = CONTEXT_WARN_TIERS[0]
+CTX_WARN_STATE_FILE = hub.REPO_ROOT / ".agent-hub" / "runs" / ".hook_ctx_warn_state.json"
 MODEL_TIER_RULE = (
     "子 Agent 模型建议："
     "读文件/文档/小脚本可用 flash_lite，常规开发可用 flash，"
@@ -329,6 +332,100 @@ def _parse_nonneg_int(val: Any) -> int:
     return parsed if parsed > 0 else 0
 
 
+def _get_conversation_context_usage(conv_id: str, brain_dir: Path | None = None) -> tuple[int, int]:
+    """Return (total_ctx_tokens, new_input_tokens) from conversation transcript.
+    total_ctx_tokens = input_tokens + cache_read_tokens, new_input_tokens = input_tokens.
+    """
+    try:
+        transcript_path = _resolve_transcript_path(conv_id, brain_dir)
+        if transcript_path is None:
+            return (0, 0)
+
+        with transcript_path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            file_size = fh.tell()
+            if file_size <= 0:
+                return (0, 0)
+            start = max(0, file_size - 65536)
+            fh.seek(start)
+            if start > 0:
+                fh.readline()
+            tail_bytes = fh.read()
+
+        for raw_line in reversed(tail_bytes.decode("utf-8", errors="replace").splitlines()):
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(rec, dict):
+                continue
+
+            usage = rec.get("usage") or {}
+            if not isinstance(usage, dict):
+                msg = rec.get("message") or {}
+                if isinstance(msg, dict):
+                    usage = msg.get("usage") or {}
+                else:
+                    usage = {}
+
+            inp = _parse_nonneg_int(
+                usage.get("input_tokens")
+                or usage.get("prompt_tokens")
+                or rec.get("input_tokens")
+                or rec.get("prompt_tokens")
+                or 0
+            )
+            cache = _parse_nonneg_int(
+                usage.get("cache_read_tokens")
+                or rec.get("cache_read_tokens")
+                or 0
+            )
+            if inp > 0 or cache > 0:
+                return (inp + cache, inp)
+        return (0, 0)
+    except Exception:
+        return (0, 0)
+
+
+def _get_conversation_context_tokens(conv_id: str, brain_dir: Path | None = None) -> int:
+    """Compatibility wrapper returning total_ctx_tokens."""
+    total_ctx, _ = _get_conversation_context_usage(conv_id, brain_dir)
+    return total_ctx
+
+
+def _load_ctx_warn_state() -> dict[str, int]:
+    """Read per-conversation warned context tier map safely without failing the hook."""
+    try:
+        if not CTX_WARN_STATE_FILE.exists():
+            return {}
+        data = json.loads(CTX_WARN_STATE_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {}
+        return {
+            str(k): int(v)
+            for k, v in data.items()
+            if isinstance(k, str)
+            and k
+            and isinstance(v, int)
+            and not isinstance(v, bool)
+            and v >= 0
+        }
+    except Exception:
+        return {}
+
+
+def _save_ctx_warn_state(state: dict[str, int]) -> None:
+    """Persist per-conversation warned context tier map atomically."""
+    try:
+        CTX_WARN_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        hub._save_json_atomic(CTX_WARN_STATE_FILE, state)
+    except Exception:
+        pass
+
+
 def _summarize_conversation_tokens(
     conv_id: str, brain_dir: Path | None = None
 ) -> tuple[int | None, dict[str, Any] | None]:
@@ -444,14 +541,13 @@ def _format_concurrency_pool_rule(plan: dict[str, Any], external_first: bool) ->
         return f"{summary}：多模块任务按文件边界并发派发并显式传 --owned-files。"
 
     rule = (
-        f"{summary}：大任务/多模块 Wave 禁止按角色打包成 2 路，必须按子模块/页面/文件边界拆成 "
-        f"3-{total_slots} 路同回合并发发车。同角色可并发多路，如 2 路 cursor 分写不同页面、"
-        "codex 写核心逻辑、反重力子 Agent 协同分担。并发 dispatch 必传 --owned-files。"
+        f"{summary}：大任务/多模块 Wave 按模块边界与实际体量动态拆片并发"
+        f"（不生凑路数、不制造单路长尾）。并发 dispatch 必传 --owned-files。"
     )
     if external_first and ext_slots > 0 and host_slots:
         rule += (
-            f"省主控模式优先填满外部 CLI 前 {ext_slots} 槽，第 {ext_slots + 1}-{total_slots} 路"
-            "自动分给反重力子 Agent（flash/flash_lite），勿空置槽位。"
+            f"外部 CLI（共 {ext_slots} 槽）与反重力子 Agent（flash/flash_lite，共 {host_slots} 槽）"
+            "按实时水位与任务性质灵活混排（通常外部 CLI 担大头、反重力协同分担 1-2 路，某方抖动随时切换）。"
         )
     return rule
 
@@ -478,15 +574,15 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
         assigned = info.get("assigned_to")
         mode = info.get("execution_mode")
         if mode == "dispatch_cli":
-            how = f"必须通过 `hub.py dispatch --role {role_id}` 或 `hub.py run-plan` 派单给 `{assigned}`（主会话严禁直写）"
+            how = f"大模块/多文件优先通过 `hub.py dispatch --role {role_id}` 派给 `{assigned}`（改工程代码必派子 Agent/CLI）"
         elif mode == "unavailable":
             how = "当前无可用执行者，请检查职责、水位和启用状态"
         else:
-            how = f"由 `{assigned}` 并发拉起 `invoke_subagent` 执行（主会话严禁串行单干）"
+            how = f"工程代码小中改动由 `{assigned}` 拉起 `invoke_subagent` 协同执行（非代码杂活主会话直做）"
         lines.append(f"- [{role_id}] ({scope}) -> {how}")
 
     if external_first and online_cli:
-        lines.append("多模块任务同回合并发派发，外部 CLI 高权重优先，总控子 Agent 按小权重协同分担。")
+        lines.append("多模块任务按体量、实时水位与连通性灵活混排外部 CLI 与内置子 Agent，不死板押注单一来源。")
     else:
         lines.append("多模块任务同回合并发派发给可用 CLI 或内置子 Agent。")
     lines.append(
@@ -918,6 +1014,26 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     if not rel_path or rel_path == ".":
         return {"decision": "allow"}
 
+    if tool_name in WRITE_TOOL_NAMES:
+        now = time.time()
+        with hub._active_runs_file_lock():
+            runs = hub._read_active_runs_raw()["runs"]
+        for run in runs:
+            if (
+                run.get("status") == "running"
+                and run.get("agent") and run["agent"] != "antigravity"
+                and hub._lease_is_live(run, now)
+                and hub._files_overlap([rel_path], hub._run_lock_scope(run))
+            ):
+                run_id = run["run_id"]
+                _append_audit("PreToolUse", {
+                    "tool": tool_name, "path": rel_path, "run_id": run_id, "decision": "deny",
+                })
+                return {
+                    "decision": "deny",
+                    "reason": f"[.agent-hub 文件租约] `{rel_path}` 被任务 {run_id} 占用，请查看 8200 看板。",
+                }
+
     is_subagent = _is_subagent(payload)
     if is_subagent:
         conv_id = str(payload.get("conversationId") or "").strip()
@@ -991,14 +1107,41 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     is_sub = _is_subagent(payload)
     conv_id = str(payload.get("conversationId") or "").strip()
     _heal_subagent_runs(_lookup_subagent_run_id(conv_id) if is_sub else "")
-    if not should_nudge:
+    should_warn_ctx = False
+    ctx_tokens = 0
+    new_input = 0
+    current_tier = 0
+    if not is_sub and conv_id:
+        ctx_tokens, new_input = _get_conversation_context_usage(conv_id)
+        current_tier = max((t for t in CONTEXT_WARN_TIERS if ctx_tokens >= t), default=0)
+        warn_state = _load_ctx_warn_state()
+        last_tier = warn_state.get(conv_id, 0)
+        if current_tier == 0:
+            if last_tier > 0:
+                warn_state.pop(conv_id, None)
+                _save_ctx_warn_state(warn_state)
+            should_warn_ctx = False
+        elif current_tier > last_tier:
+            should_warn_ctx = True
+            warn_state[conv_id] = current_tier
+            _save_ctx_warn_state(warn_state)
+        else:
+            should_warn_ctx = False
+
+    if not should_nudge and not should_warn_ctx:
         return {}
 
-    message = (
-        f"{_format_quota_summary(compact=True)}\n"
-        "极小主会话直改，中小派内置 flash 子 Agent，大模块多文件并发 hub.py dispatch"
-    )
-    return {"injectSteps": [{"systemMessage": {"systemMessage": message}}]}
+    lines: list[str] = []
+    if should_nudge:
+        lines.append(_format_quota_summary(compact=True))
+        lines.append(
+            "先纠偏与只读分析再估时派单；非代码直做，改工程代码必派子Agent（中小flash/大模块混排）；派单必报4列表，收工必报结算表。"
+        )
+    if should_warn_ctx:
+        lines.append(
+            f"[.agent-hub 上下文膨胀预警] 当前会话总上下文已达 {ctx_tokens // 1000}K（本轮新增输入 {new_input // 1000}K，触发 {current_tier // 1000}K 档位），请在回复末尾提醒用户执行 /compact 压缩上下文，或回复「交接」写入 .agent-hub/HANDOFF.md 后开新会话。"
+        )
+    return {"injectSteps": [{"systemMessage": {"systemMessage": "\n".join(lines)}}]}
 
 
 def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:

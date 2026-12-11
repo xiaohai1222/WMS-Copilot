@@ -22,6 +22,10 @@ import type {
   WorkspaceDatasourceOut,
   WorkspaceDatasourceUpdateIn,
   WorkspaceOut,
+  WorkspaceRepo,
+  WorkspaceRepoInput,
+  WorkspaceRepoReindexOut,
+  WorkspaceRepoUpdateInput,
 } from "@/lib/types";
 
 export interface ChunkDetail {
@@ -669,4 +673,69 @@ export async function adminListDbQueryAudit(options?: {
   if (!response.ok) throw new Error(await readErrorMessage(response, "SQL 审计拉取失败"));
   const body = (await response.json()) as Partial<DbQueryAuditListOut>;
   return { items: body.items ?? [], total: body.total ?? 0, summary: body.summary ?? null };
+}
+
+/* ---------- Wave 2.3-B：工作区代码仓库 ---------- */
+
+function repoBase(workspaceId: number): string {
+  return `${AGENT_API_URL}/api/admin/workspaces/${workspaceId}/repos`;
+}
+
+export async function listAdminRepos(
+  workspaceId: number,
+  signal?: AbortSignal,
+): Promise<WorkspaceRepo[]> {
+  const response = await authFetch(repoBase(workspaceId), { method: "GET", signal });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "代码仓库列表拉取失败"));
+  const body = (await response.json()) as { items?: WorkspaceRepo[] };
+  return body.items ?? [];
+}
+
+export async function createAdminRepo(
+  workspaceId: number,
+  payload: WorkspaceRepoInput,
+): Promise<WorkspaceRepo> {
+  const response = await authFetch(repoBase(workspaceId), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "创建代码仓库失败"));
+  return (await response.json()) as WorkspaceRepo;
+}
+
+export async function updateAdminRepo(
+  workspaceId: number,
+  repoId: number,
+  payload: WorkspaceRepoUpdateInput,
+): Promise<WorkspaceRepo> {
+  const response = await authFetch(`${repoBase(workspaceId)}/${repoId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "更新代码仓库失败"));
+  return (await response.json()) as WorkspaceRepo;
+}
+
+export async function deleteAdminRepo(
+  workspaceId: number,
+  repoId: number,
+): Promise<{ deleted: boolean; id: number }> {
+  const response = await authFetch(`${repoBase(workspaceId)}/${repoId}`, {
+    method: "DELETE",
+  });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "删除代码仓库失败"));
+  return (await response.json()) as { deleted: boolean; id: number };
+}
+
+export async function reindexAdminRepo(
+  workspaceId: number,
+  repoId: number,
+): Promise<WorkspaceRepoReindexOut> {
+  const response = await authFetch(`${repoBase(workspaceId)}/${repoId}/reindex`, {
+    method: "POST",
+  });
+  if (!response.ok) throw new Error(await readErrorMessage(response, "扫描索引失败"));
+  return (await response.json()) as WorkspaceRepoReindexOut;
 }

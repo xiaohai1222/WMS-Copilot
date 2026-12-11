@@ -15,6 +15,11 @@ from starlette.responses import JSONResponse
 from wms_mcp.config import settings
 from wms_mcp.db import db
 from wms_mcp.tools.billing import get_billing_diff as _get_billing_diff
+from wms_mcp.tools.code_explorer import (
+    index_workspace_repo as _index_workspace_repo,
+    read_code_slice as _read_code_slice,
+    search_code_symbol as _search_code_symbol,
+)
 from wms_mcp.tools.inventory import get_inventory_ledger as _get_inventory_ledger
 from wms_mcp.tools.logistics import (
     get_logistics_tracking as _get_logistics_tracking,
@@ -368,6 +373,49 @@ def create_mcp_server(
     ) -> dict[str, Any]:
         authorize_datasource_call(ctx)
         return await _test_datasource_config_readonly(engine, dsn_ref, timeout_ms)
+
+    @mcp.tool(description="在工作区已接入的代码沙箱仓库中检索符号或关键字")
+    async def search_code_symbol(
+        workspace_id: int,
+        query: str,
+        ctx: Context,
+        repo_id: int | None = None,
+        max_results: int = 15,
+    ) -> dict[str, Any]:
+        authorize_datasource_call(ctx)
+        return await _search_code_symbol(
+            workspace_id=workspace_id,
+            query=query,
+            repo_id=repo_id,
+            max_results=max_results,
+        )
+
+    @mcp.tool(description="在沙箱边界内按行切片读取工作区代码文件（单次最多 80 行 / 4000 字符）")
+    async def read_code_slice(
+        workspace_id: int,
+        repo_id: int,
+        rel_path: str,
+        start_line: int,
+        end_line: int,
+        ctx: Context,
+    ) -> dict[str, Any]:
+        authorize_datasource_call(ctx)
+        return await _read_code_slice(
+            workspace_id=workspace_id,
+            repo_id=repo_id,
+            rel_path=rel_path,
+            start_line=start_line,
+            end_line=end_line,
+        )
+
+    @mcp.tool(description="扫描工作区代码仓库摘要（文件数、语言分布、接口入口与表引用）并更新索引")
+    async def index_workspace_repo(
+        workspace_id: int,
+        repo_id: int,
+        ctx: Context,
+    ) -> dict[str, Any]:
+        authorize_datasource_call(ctx)
+        return await _index_workspace_repo(workspace_id=workspace_id, repo_id=repo_id)
 
     return mcp
 

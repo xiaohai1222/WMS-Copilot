@@ -165,13 +165,15 @@ class TestAgyHook(unittest.TestCase):
                             )
                             self.assertEqual(result, {"decision": "allow"})
 
-    def test_pre_tool_use_allows_edit_with_live_external_lease(self) -> None:
+    def test_pre_tool_use_denies_edit_with_live_external_lease(self) -> None:
         path = "scripts/leased.py"
         hub.acquire_file_lock("live-lease", "tooling", "codex", [path])
         result = agy_hook.handle_pre_tool_use(
             {"toolCall": {"name": "edit_file", "args": {"Path": str(hub.REPO_ROOT / path)}}}
         )
-        self.assertEqual(result, {"decision": "allow"})
+        self.assertEqual(result.get("decision"), "deny")
+        self.assertIn("文件租约", result.get("reason", ""))
+        self.assertIn("live-lease", result.get("reason", ""))
 
     def test_pre_invocation_heartbeat_only_on_long_chat(self) -> None:
         with mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()):
@@ -181,20 +183,18 @@ class TestAgyHook(unittest.TestCase):
         self.assertEqual(short_res, {})
         for result in (long_init, periodic):
             message = result["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertLessEqual(len(message), 100)
+            self.assertLessEqual(len(message), 160)
             quota, principle = message.split("\n")
             self.assertEqual(quota, "水位 antigravity绿 cursor绿 codex绿 claude绿")
-            self.assertEqual(
-                principle,
-                "极小主会话直改，中小派内置 flash 子 Agent，大模块多文件并发 hub.py dispatch",
-            )
+            self.assertIn("先纠偏与只读分析再估时派单", principle)
+            self.assertIn("派单必报4列表，收工必报结算表", principle)
 
     def test_pre_invocation_with_all_tools_cooling_down_stays_within_limit(self) -> None:
         cooldowns = dict.fromkeys(agy_hook.DEFAULT_QUOTA_TOOLS, 4_000_000_000)
         agy_hook.LOCAL_OVERRIDE_FILE.write_text(json.dumps({"cooldowns": cooldowns}), encoding="utf-8")
         result = agy_hook.handle_pre_invocation({"invocationNum": 12})
         message = result["injectSteps"][0]["systemMessage"]["systemMessage"]
-        self.assertLessEqual(len(message), 100)
+        self.assertLessEqual(len(message), 160)
         self.assertEqual(message.splitlines()[0].count("冷却"), len(cooldowns))
 
     def test_fail_open_on_invalid_json_stdin(self) -> None:
@@ -608,7 +608,7 @@ class TestAgyHook(unittest.TestCase):
                 message = session["injectSteps"][0]["systemMessage"]["systemMessage"]
                 self.assertIn(expected, message)
                 if enabled:
-                    self.assertIn("外部 CLI 高权重优先，总控子 Agent 按小权重协同分担", message)
+                    self.assertIn("灵活混排外部 CLI 与内置子 Agent", message)
 
     def test_session_start_inject_concurrency_pool_rule(self) -> None:
         plan = _mock_plan()
@@ -622,9 +622,9 @@ class TestAgyHook(unittest.TestCase):
             with self.subTest(external_first=enabled):
                 message = session["injectSteps"][0]["systemMessage"]["systemMessage"]
                 self.assertIn("本机可用并发池共 5 槽位（cursor×2, codex×1, antigravity×2）", message)
-                self.assertIn("3-5 路同回合并发发车", message)
+                self.assertIn("动态拆片并发", message)
                 self.assertIn("并发 dispatch 必传 --owned-files", message)
-                priority = "省主控模式优先填满外部 CLI 前 3 槽，第 4-5 路自动分给反重力子 Agent"
+                priority = "外部 CLI（共 3 槽）与反重力子 Agent（flash/flash_lite，共 2 槽）按实时水位与任务性质灵活混排"
                 self.assertEqual(priority in message, enabled)
 
     def test_session_start_accept_legacy_plan(self) -> None:
@@ -775,6 +775,30 @@ class TestAgyHook(unittest.TestCase):
                     "source": "transcript",
                 },
             )
+
+    def test_pre_invocation_context_warn_tiers_and_reset(self) -> None:
+        conv_id = "ctx-warn-conv"
+        usage_seq = [
+            (155_000, 3_000),  # 触发 150K 档
+            (160_000, 2_000),  # 同档不重复
+            (225_000, 4_000),  # 触发 220K 档
+            (50_000, 1_000),   # 压缩回落，清除状态
+            (152_000, 2_000),  # 再次跨过 150K 档
+        ]
+        if agy_hook.CTX_WARN_STATE_FILE.exists():
+            agy_hook.CTX_WARN_STATE_FILE.unlink()
+        with mock.patch.object(agy_hook, "_get_conversation_context_usage", side_effect=usage_seq):
+            r1 = agy_hook.handle_pre_invocation({"invocationNum": 3, "conversationId": conv_id})
+            r2 = agy_hook.handle_pre_invocation({"invocationNum": 4, "conversationId": conv_id})
+            r3 = agy_hook.handle_pre_invocation({"invocationNum": 5, "conversationId": conv_id})
+            r4 = agy_hook.handle_pre_invocation({"invocationNum": 6, "conversationId": conv_id})
+            r5 = agy_hook.handle_pre_invocation({"invocationNum": 7, "conversationId": conv_id})
+
+        self.assertIn("150K 档位", r1["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertEqual(r2, {})
+        self.assertIn("220K 档位", r3["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertEqual(r4, {})
+        self.assertIn("150K 档位", r5["injectSteps"][0]["systemMessage"]["systemMessage"])
 
     @staticmethod
     def _run_cmd_payload(command: str, subagent: bool = False, tool: str = "run_command") -> dict:

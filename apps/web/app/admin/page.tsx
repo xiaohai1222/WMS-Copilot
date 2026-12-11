@@ -7,6 +7,7 @@ import { AnalyticsPanel } from "@/components/admin/analytics-panel";
 import { CasesPanel } from "@/components/admin/cases-panel";
 import { DatasourcesPanel } from "@/components/admin/datasources-panel";
 import { KbPanel } from "@/components/admin/kb-panel";
+import { ReposPanel } from "@/components/admin/repos-panel";
 import { SqlAuditPanel } from "@/components/admin/sql-audit-panel";
 import { SettingsPanel } from "@/components/admin/settings-panel";
 import { UsersPanel } from "@/components/admin/users-panel";
@@ -17,6 +18,7 @@ const VALID_TABS: AdminTab[] = [
   "users",
   "workspaces",
   "datasources",
+  "repos",
   "sql-audit",
   "kb",
   "analytics",
@@ -64,6 +66,7 @@ function AdminPageInner() {
       {tab === "users" ? <UsersPanel /> : null}
       {tab === "workspaces" ? <WorkspacesPanel /> : null}
       {tab === "datasources" ? <DatasourcesPanel /> : null}
+      {tab === "repos" ? <ReposPanel /> : null}
       {tab === "sql-audit" ? <SqlAuditPanel /> : null}
       {tab === "kb" ? <KbPanel /> : null}
       {tab === "analytics" ? <AnalyticsPanel /> : null}

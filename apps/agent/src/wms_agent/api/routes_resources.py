@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import unquote, urlsplit
 
@@ -29,6 +30,11 @@ from wms_agent.api.schemas import (
     WorkspaceDatasourceOut,
     WorkspaceDatasourceTestConfigIn,
     WorkspaceDatasourceUpdateIn,
+    WorkspaceRepoCreateIn,
+    WorkspaceRepoListOut,
+    WorkspaceRepoOut,
+    WorkspaceRepoReindexOut,
+    WorkspaceRepoUpdateIn,
 )
 from wms_agent.db import db
 from wms_agent.mcp_client import mcp_client
@@ -459,3 +465,194 @@ async def list_db_query_audit(
     )
     assert row is not None
     return DbQueryAuditListOut(items=row["items"], total=row["filtered_total"], summary=row)
+
+
+_REPOS_PATH = "/workspaces/{workspace_id}/repos"
+_REPO_PATH = _REPOS_PATH + "/{repo_id}"
+_REPO_COLUMNS = {
+    "name": "name",
+    "root_path": "root_path",
+    "language_stack": "language_stack",
+    "ignore_patterns": "ignore_patterns",
+    "is_active": "is_active",
+}
+
+
+def _repo_not_found() -> HTTPException:
+    return HTTPException(404, detail={"code": "REPO_NOT_FOUND", "message": "该工作区的代码仓库不存在。"})
+
+
+def _repo_name_conflict() -> HTTPException:
+    return HTTPException(409, detail={"code": "REPO_NAME_CONFLICT", "message": "该工作区已有同名代码仓库。"})
+
+
+def _validate_repo_path(raw_path: str) -> str:
+    stripped = raw_path.strip()
+    if not stripped or "\x00" in stripped:
+        raise HTTPException(422, detail={"code": "INVALID_REPO_PATH", "message": "仓库根目录路径无效。"})
+    try:
+        path = Path(stripped)
+        valid_dir = path.exists() and path.is_dir()
+    except OSError:
+        valid_dir = False
+    if not valid_dir:
+        raise HTTPException(
+            422,
+            detail={"code": "INVALID_REPO_PATH", "message": "仓库根目录不存在或不是有效目录。"},
+        )
+    return stripped
+
+
+async def _get_repo(workspace_id: int, repo_id: int) -> dict[str, Any]:
+    row = await db.fetch_one(
+        "SELECT * FROM workspace_repos WHERE workspace_id = %s AND id = %s",
+        (workspace_id, repo_id),
+    )
+    if row is None:
+        raise _repo_not_found()
+    return row
+
+
+def _repo_values(request: WorkspaceRepoUpdateIn) -> dict[str, Any]:
+    values: dict[str, Any] = {
+        column: getattr(request, field)
+        for field, column in _REPO_COLUMNS.items()
+        if field in request.model_fields_set and getattr(request, field) is not None
+    }
+    if "name" in values:
+        stripped_name = str(values["name"]).strip()
+        if not stripped_name:
+            raise HTTPException(422, detail={"code": "INVALID_REPO_NAME", "message": "仓库名称不能为空。"})
+        values["name"] = stripped_name
+    if "root_path" in values:
+        values["root_path"] = _validate_repo_path(str(values["root_path"]))
+    if "language_stack" in values:
+        stripped_stack = str(values["language_stack"]).strip()
+        if not stripped_stack:
+            raise HTTPException(422, detail={"code": "INVALID_LANGUAGE_STACK", "message": "技术栈标识不能为空。"})
+        values["language_stack"] = stripped_stack
+    if "ignore_patterns" in values:
+        patterns = [str(item).strip() for item in values["ignore_patterns"] if str(item).strip()]
+        values["ignore_patterns"] = Jsonb(patterns)
+    return values
+
+
+def _repo_out(row: dict[str, Any]) -> WorkspaceRepoOut:
+    raw_meta = row.get("index_meta")
+    index_meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+    raw_patterns = row.get("ignore_patterns")
+    ignore_patterns = [str(item) for item in raw_patterns] if isinstance(raw_patterns, list) else []
+    return WorkspaceRepoOut(
+        id=row["id"],
+        workspace_id=row["workspace_id"],
+        name=row["name"],
+        root_path=row["root_path"],
+        language_stack=row["language_stack"],
+        ignore_patterns=ignore_patterns,
+        description=str(index_meta.get("description") or ""),
+        is_active=row["is_active"],
+        last_indexed_at=row["last_indexed_at"],
+        index_meta=index_meta,
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+async def _call_code_tool(tool_name: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    try:
+        result, duration_ms = await mcp_client.call_code_tool(tool_name, arguments)
+    except Exception:
+        raise HTTPException(502, detail={"code": "MCP_CODE_UNAVAILABLE", "message": "代码索引服务暂不可用。"}) from None
+    if result.get("error_code") == "MCP_TOOL_ERROR":
+        raise HTTPException(502, detail={"code": "MCP_CODE_TOOL_ERROR", "message": "代码工具调用失败。"})
+    return result, duration_ms
+
+
+@resources_router.get(_REPOS_PATH)
+async def list_repos(workspace_id: int) -> WorkspaceRepoListOut:
+    await resolve_workspace_id(workspace_id)
+    rows = await db.fetch_all(
+        "SELECT * FROM workspace_repos WHERE workspace_id = %s ORDER BY id",
+        (workspace_id,),
+    )
+    return WorkspaceRepoListOut(items=[_repo_out(row) for row in rows])
+
+
+@resources_router.post(_REPOS_PATH, status_code=201)
+async def create_repo(workspace_id: int, request: WorkspaceRepoCreateIn) -> WorkspaceRepoOut:
+    values = _repo_values(request)
+    await resolve_workspace_id(workspace_id)
+    values["workspace_id"] = workspace_id
+    values["index_meta"] = Jsonb({"description": (request.description or "").strip()})
+    statement = sql.SQL("INSERT INTO workspace_repos ({}) VALUES ({}) RETURNING *").format(
+        sql.SQL(", ").join(map(sql.Identifier, values)),
+        sql.SQL(", ").join(sql.Placeholder() for _ in values),
+    )
+    try:
+        row = await db.fetch_one(statement, tuple(values.values()))
+    except UniqueViolation:
+        raise _repo_name_conflict() from None
+    except ForeignKeyViolation:
+        raise HTTPException(404, detail={"code": "WORKSPACE_NOT_FOUND", "message": "工作区不存在。"}) from None
+    assert row is not None
+    return _repo_out(row)
+
+
+@resources_router.patch(_REPO_PATH)
+async def update_repo(
+    workspace_id: int, repo_id: int, request: WorkspaceRepoUpdateIn,
+) -> WorkspaceRepoOut:
+    values = _repo_values(request)
+    has_description = "description" in request.model_fields_set and request.description is not None
+    if not values and not has_description:
+        return _repo_out(await _get_repo(workspace_id, repo_id))
+
+    assignments = [
+        sql.SQL("{} = {}").format(sql.Identifier(column), sql.Placeholder(column))
+        for column in values
+    ]
+    params: dict[str, Any] = {**values, "workspace_id": workspace_id, "repo_id": repo_id}
+    if has_description:
+        assignments.append(
+            sql.SQL("index_meta = COALESCE(index_meta, {empty}::jsonb) || {patch}").format(
+                empty=sql.Literal("{}"),
+                patch=sql.Placeholder("index_meta_patch"),
+            )
+        )
+        params["index_meta_patch"] = Jsonb({"description": (request.description or "").strip()})
+
+    statement = sql.SQL(
+        "UPDATE workspace_repos SET {}, updated_at = NOW() "
+        "WHERE workspace_id = %(workspace_id)s AND id = %(repo_id)s RETURNING *"
+    ).format(sql.SQL(", ").join(assignments))
+    try:
+        row = await db.fetch_one(statement, params)
+    except UniqueViolation:
+        raise _repo_name_conflict() from None
+    if row is None:
+        raise _repo_not_found()
+    return _repo_out(row)
+
+
+@resources_router.delete(_REPO_PATH)
+async def delete_repo(workspace_id: int, repo_id: int) -> dict[str, bool | int]:
+    row = await db.fetch_one(
+        "DELETE FROM workspace_repos WHERE workspace_id = %s AND id = %s RETURNING id",
+        (workspace_id, repo_id),
+    )
+    if row is None:
+        raise _repo_not_found()
+    return {"deleted": True, "id": row["id"]}
+
+
+@resources_router.post(_REPO_PATH + "/reindex")
+async def reindex_repo(workspace_id: int, repo_id: int) -> WorkspaceRepoReindexOut:
+    await _get_repo(workspace_id, repo_id)
+    result, _ = await _call_code_tool(
+        "index_workspace_repo",
+        {"workspace_id": workspace_id, "repo_id": repo_id},
+    )
+    ok = result.get("ok") is True
+    message = str(result.get("message") or ("索引完成。" if ok else "索引失败。"))
+    updated = await _get_repo(workspace_id, repo_id)
+    return WorkspaceRepoReindexOut(ok=ok, repo=_repo_out(updated), message=message)

@@ -21,7 +21,13 @@ from langgraph.types import interrupt
 from wms_agent.config import settings
 from wms_agent.db import db
 from wms_agent.graph.state import AgentState
-from wms_agent.mcp_client import DATASOURCE_CHAT_TOOL_SCHEMAS, DATASOURCE_READ_TOOLS, mcp_client
+from wms_agent.mcp_client import (
+    CODE_CHAT_TOOL_SCHEMAS,
+    CODE_READ_TOOLS,
+    DATASOURCE_CHAT_TOOL_SCHEMAS,
+    DATASOURCE_READ_TOOLS,
+    mcp_client,
+)
 from wms_agent.observability import log_event
 from wms_agent.rag.case_retriever import (
     check_case_capture_suggestion,
@@ -395,6 +401,25 @@ _DIAGNOSE_SYSTEM_PROMPT = """你是跨境云仓智能运维 Copilot（WMS-Copilo
    - 【按需查日志】get_operation_logs(order_no=... 或 sku_code=...)：仅在排查具体订单或货号异常原因、卡点经过、或需要操作日志时间线佐证时按需调用；若用户仅问纯数字/单纯映射对比则无需多调。
 4. 当你已经拿到回答问题所需的全部数据后，立刻停止调用工具，仅回复 `DONE` 两个英文字符即可，严禁展开写长段总结（最终答复将由下游节点基于工具原始 JSON 统一生成）。"""
 
+_TOOL_TRUNCATION_SUFFIX = "【结果已截断，请缩小查询或行号范围】"
+
+
+def _compact_tool_message(summary: dict[str, Any], max_chars: int = 4000) -> str:
+    """序列化工具返回结果，并在超过字符预算时截断以防 ToolMessage 上下文膨胀。"""
+    raw = json.dumps(summary, ensure_ascii=False)
+    if len(raw) <= max_chars:
+        return raw
+    keep = max(0, max_chars - len(_TOOL_TRUNCATION_SUFFIX))
+    return raw[:keep] + _TOOL_TRUNCATION_SUFFIX
+
+
+def _compact_sharding_rules(rules: Any, max_chars: int = 1500) -> Any:
+    """限制注入系统提示词的分表规则长度，超大时做截断提示。"""
+    serialized = json.dumps(rules, ensure_ascii=False)
+    if len(serialized) <= max_chars:
+        return rules
+    return serialized[:max_chars] + "【分表规则已截断，请结合表结构查询确认】"
+
 
 async def diagnose_agent_node(
     state: AgentState,
@@ -423,9 +448,33 @@ async def diagnose_agent_node(
                 "id": row["id"],
                 "name": row["name"],
                 "engine": row["engine"],
-                "sharding_rules": row["sharding_rules"] or {},
+                "sharding_rules": _compact_sharding_rules(row["sharding_rules"] or {}),
             }
             for row in rows
+        }
+    repos: dict[int, dict[str, Any]] = {}
+    if workspace_id is not None:
+        repo_rows = await db.fetch_all(
+            """
+            SELECT id, name, language_stack, COALESCE(index_meta->>'description', '') AS description
+            FROM workspace_repos
+            WHERE workspace_id = %s AND is_active = TRUE
+            ORDER BY id
+            """,
+            (workspace_id,),
+        )
+        repos = {
+            int(row["id"]): {
+                "id": int(row["id"]),
+                "name": row["name"],
+                "language_stack": row.get("language_stack") or "auto",
+                "description": str(
+                    row.get("description")
+                    if row.get("description") is not None
+                    else ((row.get("index_meta") or {}).get("description") or "")
+                ),
+            }
+            for row in repo_rows
         }
     system_prompt = _DIAGNOSE_SYSTEM_PROMPT
     if datasources:
@@ -437,6 +486,13 @@ async def diagnose_agent_node(
             "\n【账号数据范围】\n" + json.dumps(scope_context, ensure_ascii=False)
         )
         read_schemas = [*read_schemas, *DATASOURCE_CHAT_TOOL_SCHEMAS]
+    if repos:
+        system_prompt += (
+            "\n\n【当前工作区已启用的代码仓库】\n"
+            + json.dumps(list(repos.values()), ensure_ascii=False)
+            + "\n排查源码逻辑、报错堆栈或配置问题时，优先调用代码工具搜索符号或读取文件切片。"
+        )
+        read_schemas = [*read_schemas, *CODE_CHAT_TOOL_SCHEMAS]
     llm = _build_llm(streaming=False, temperature=0.0, max_tokens=256).bind_tools(read_schemas)
 
     query = state["user_query"]
@@ -482,6 +538,20 @@ async def diagnose_agent_node(
                     )
                 summary, duration_ms = await mcp_client.call_datasource_tool(tool_name, arguments)
                 return {**summary, "datasource_name": datasources[datasource_id]["name"]}, duration_ms
+            if tool_name in CODE_READ_TOOLS:
+                if workspace_id is None or not repos:
+                    return {"ok": False, "message": "当前工作区未启用代码仓库。"}, 1
+                arguments = {
+                    key: value for key, value in tool_args.items() if key != "workspace_id"
+                }
+                repo_id = arguments.get("repo_id")
+                if repo_id is not None and (type(repo_id) is not int or repo_id not in repos):
+                    return {"ok": False, "message": "该代码仓库未在当前工作区启用。"}, 1
+                if tool_name == "read_code_slice" and (type(repo_id) is not int or repo_id not in repos):
+                    return {"ok": False, "message": "该代码仓库未在当前工作区启用。"}, 1
+                arguments["workspace_id"] = workspace_id
+                summary, duration_ms = await mcp_client.call_code_tool(tool_name, arguments)
+                return summary, duration_ms
             summary, duration_ms = await mcp_client.call_tool(
                 tool_name, tool_args, allow_write=False
             )
@@ -573,7 +643,7 @@ async def diagnose_agent_node(
                 ToolMessage(
                     tool_call_id=call_id,
                     name=tool_name,
-                    content=json.dumps(summary, ensure_ascii=False),
+                    content=_compact_tool_message(summary),
                 )
             )
 

@@ -7,7 +7,7 @@
 ## 一、总控上岗 4 步曲（每次新会话 / 换电脑接班必做）
 
 1. **读进度与架构**：
-   - 先读 `docs/02_AI执行大纲与阶段任务清单.md`（确认当前 Phase）与 `.agent-hub/HANDOFF.md`（如存在，读取上一台电脑留下的交接上下文）。
+   - 先读 `docs/04_V2_AI执行大纲与阶段任务清单.md`（确认当前 Phase）与 `.agent-hub/HANDOFF.md`（如存在，读取上一台电脑留下的交接上下文）。
    - 核对 `docs/architecture.md` 保持前后端分离接口契约一致。
 2. **探测本机实时在线员工（1 秒）**：
    - 运行：`python .agent-hub/bin/hub.py plan --host <你的工具ID>`（如 `antigravity`、`codex`、`claude`、`cursor`）。
@@ -18,7 +18,7 @@
 4. **派活、收口与交接**：
    - 路由到 **外部 CLI Worker**（如 `codex` / `claude` / `cursor`）时，通过 `python .agent-hub/bin/hub.py dispatch --role <role> --host <host> --prompt-file <file>` 调用，结果与日志自动落盘到 `.agent-hub/runs/` 并返回结构化 JSON。
    - **路由到 `self`（总控自身）** 时：**与用户对话的主会话仅担任“纯指挥官”（负责拆解派单、监控进度、核查目录锁、验收与回写大纲），严禁在主力对话中直接下场写业务代码**；必须启动独立内置子 Agent（如 `invoke_subagent`）下场执行编码与测试，保持主力上下文干净专注。
-   - 全部完成后，由总控统一验收、按需更新 `docs/02_AI执行大纲与阶段任务清单.md`，并用极简大白话向用户做唯一总汇报。
+   - 全部完成后，由总控统一验收、按需更新 `docs/04_V2_AI执行大纲与阶段任务清单.md`，并用极简大白话向用户做唯一总汇报。
 
 ---
 
@@ -50,7 +50,7 @@
 4. **大任务拆片与显式 `--owned-files` 铁律**：
    - 单次改动涉及 >= 3 个独立文件或 >= 2 个独立子功能时，禁止打包塞给单个 CLI 串行执行，必须**按本机实时并发池动态拆片（大 Wave 拆成 3~5 路同回合并发，禁止按角色打包成 2 路）**，并按互不重叠的文件边界充分利用各 Agent 的 `max_concurrency` 并发槽位。
    - **同角色允许多路并行**：拆片维度是“互不重叠的文件边界”而非角色数量，例如前端 2 路 `cursor` 分写两个独立页面；后端 `codex` + 反重力（`antigravity`）子 Agent 分写核心护栏与 API/单测。
-   - **`external_first=ON` 协同规则**：优先填满外部 CLI（`cursor`/`codex`/`claude` 等）的并发槽位；外部槽位占满后，剩余分片由 `antigravity` 内置子 Agent（`flash` / `flash_lite` 档位）协同分担，避免内置槽位空置、也避免把分片重新合并为少数几路。
+   - **`external_first=ON` 协同规则**：按实时水位与任务性质三方灵活混排——外部 CLI（`cursor`/`codex`/`claude` 等）担大头，同时为 `antigravity` 内置子 Agent（`flash` / `flash_lite` 档位）保留 1–2 路协同分担，某方抖动自动补位。
    - 使用 `hub.py dispatch` 并发派发多路任务时，**必须显式传入 `--owned-files`**（仅列出本任务允许修改的文件），避免调度器从提示词正文自动提取时把“禁止修改 XXX”中的文件名误纳入文件锁，引发误撞锁导致并发退化为串行。
    - **共享文件前置波次防撞**：公共契约（如 `apps/web/lib/types.ts`、`apps/web/lib/api.ts`）、导航/入口（如 `admin-shell.tsx`）等多路都可能触碰的共享文件，先用一个小前置波次单独落盘，再让后续多路在互不重叠的 `--owned-files` 下并行，杜绝同文件并发写冲突。
 5. **空闲槽位流水线补位（Rolling Backfill）**：发车前区分首波并发与待办补位池（超槽位分片或局部依赖任务）；任意一路提前收工即检查待办池，有前置已完且 `--owned-files` 无冲突任务立刻补派（遵循 `external_first`），若仅剩全员收齐后的联调验收则等待，严禁半路抢占在跑路的文件。
