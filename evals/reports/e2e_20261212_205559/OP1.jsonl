@@ -1,0 +1,50 @@
+{"event": "node_status", "data": {"node": "router_node", "status": "running", "label": "正在分析运维意图与排障路径..."}}
+{"event": "node_status", "data": {"node": "router_node", "status": "done", "label": "识别为只读云仓排障，准备调用只读 MCP 工具查证"}}
+{"event": "node_status", "data": {"node": "diagnose_agent_node", "status": "running", "label": "正在通过 MCP 只读工具排查业务数据..."}}
+{"event": "tool_start", "data": {"call_id": "call_2fe50174c5ea454c8de8b688", "tool": "inspect_datasource_schema", "display_label": "正在核对业务数据结构", "hidden_details": true, "args": {}}}
+{"event": "tool_start", "data": {"call_id": "call_7ea50e6919c74f6bb6d03c96", "tool": "inspect_datasource_schema", "display_label": "正在核对业务数据结构", "hidden_details": true, "args": {}}}
+{"event": "tool_end", "data": {"call_id": "call_2fe50174c5ea454c8de8b688", "tool": "inspect_datasource_schema", "display_label": "已核对业务数据结构", "hidden_details": true, "args": {}, "duration_ms": 1586, "summary": {"ok": true}}}
+{"event": "tool_end", "data": {"call_id": "call_7ea50e6919c74f6bb6d03c96", "tool": "inspect_datasource_schema", "display_label": "已核对业务数据结构", "hidden_details": true, "args": {}, "duration_ms": 1111, "summary": {"ok": true}}}
+{"event": "tool_start", "data": {"call_id": "call_51b1483addaf4882bc2868ee", "tool": "inspect_datasource_schema", "display_label": "正在核对业务数据结构", "hidden_details": true, "args": {}}}
+{"event": "tool_start", "data": {"call_id": "call_9257c22fa73744679d8e4812", "tool": "inspect_datasource_schema", "display_label": "正在核对业务数据结构", "hidden_details": true, "args": {}}}
+{"event": "tool_end", "data": {"call_id": "call_51b1483addaf4882bc2868ee", "tool": "inspect_datasource_schema", "display_label": "已核对业务数据结构", "hidden_details": true, "args": {}, "duration_ms": 1493, "summary": {"ok": true}}}
+{"event": "tool_end", "data": {"call_id": "call_9257c22fa73744679d8e4812", "tool": "inspect_datasource_schema", "display_label": "已核对业务数据结构", "hidden_details": true, "args": {}, "duration_ms": 1095, "summary": {"ok": true}}}
+{"event": "tool_start", "data": {"call_id": "call_9e66c7f18e38417f959f0132", "tool": "safe_readonly_query", "display_label": "正在查询订单与操作记录", "hidden_details": true, "args": {}}}
+{"event": "tool_end", "data": {"call_id": "call_9e66c7f18e38417f959f0132", "tool": "safe_readonly_query", "display_label": "已查询订单与操作记录", "hidden_details": true, "args": {}, "duration_ms": 189, "summary": {"ok": true}}}
+{"event": "tool_start", "data": {"call_id": "call_d641f88ecae24afaa45aecf2", "tool": "safe_readonly_query", "display_label": "正在查询订单与操作记录", "hidden_details": true, "args": {}}}
+{"event": "tool_end", "data": {"call_id": "call_d641f88ecae24afaa45aecf2", "tool": "safe_readonly_query", "display_label": "已查询订单与操作记录", "hidden_details": true, "args": {}, "duration_ms": 1920, "summary": {"ok": true}}}
+{"event": "tool_start", "data": {"call_id": "call_ce22b679b59a4933a08ccaba", "tool": "safe_readonly_query", "display_label": "正在查询订单与操作记录", "hidden_details": true, "args": {}}}
+{"event": "tool_end", "data": {"call_id": "call_ce22b679b59a4933a08ccaba", "tool": "safe_readonly_query", "display_label": "已查询订单与操作记录", "hidden_details": true, "args": {}, "duration_ms": 265, "summary": {"ok": false}}}
+{"event": "node_status", "data": {"node": "diagnose_agent_node", "status": "done", "label": "只读排查完成（共调用 7 次 MCP 工具）"}}
+{"event": "node_status", "data": {"node": "rag_node", "status": "running", "label": "正在通过 Hybrid RAG (hybrid_rerank) 检索云仓规则与 SOP..."}}
+{"event": "node_status", "data": {"node": "rag_node", "status": "done", "label": "规则检索完成，命中 0 条高相关条款"}}
+{"event": "node_status", "data": {"node": "action_proposal_node", "status": "skipped", "label": "只读排查/咨询模式，跳过工单写入提案"}}
+{"event": "node_status", "data": {"node": "synthesize_node", "status": "running", "label": "正在汇总排查证据与规则条款生成答复..."}}
+{"event": "token", "data": {"content": "> 订单 `2012119D2PPTUE` 保存时提示“估算处理费用失败”，但**订单已正常发货并完成扣减库存**，**不影响发货**。该提示属于保存环节的费用估算异常，**当前无待审批或已创建工单**。\n"}}
+{"event": "token", "data": {"content": "\n"}}
+{"event": "token", "data": {"content": "## 关键业务节点记录\n"}}
+{"event": "token", "data": {"content": "\n"}}
+{"event": "token", "data": {"content": "| 时间 | 业务动作 | 结果 |\n"}}
+{"event": "token", "data": {"content": "|---|---|---|\n"}}
+{"event": "token", "data": {"content": "| 2020-12-11 09:18:57 | 保存订单信息 | 订单、商品 `ARKCC311` 保存成功，估算处理费用失败 |\n"}}
+{"event": "token", "data": {"content": "| 2020-12-11 09:20:14 | 修改订单状态 | 由待发货改为发货中 |\n"}}
+{"event": "token", "data": {"content": "| 2020-12-13 21:07:52 | 获取发货任务 | 承运商 NEMONG 已接单 |\n"}}
+{"event": "token", "data": {"content": "| 2020-12-13 21:08:38 | 发货 | NEMONG 发货成功 |\n"}}
+{"event": "token", "data": {"content": "| 2020-12-13 21:08:38 | 扣减库存 | 商品 `ARKCC311` 库存已扣减，未发货量与冻结量已重算 |\n"}}
+{"event": "token", "data": {"content": "| 2020-12-13 21:08:39 | 同步订单给卖家 | 已同步并发起订单扣款 |\n"}}
+{"event": "token", "data": {"content": "| 2020-12-13 21:08:39 | 转移订单数据 | 订单及扩展信息转移成功 |\n"}}
+{"event": "token", "data": {"content": "\n"}}
+{"event": "token", "data": {"content": "## 结论说明\n"}}
+{"event": "token", "data": {"content": "\n"}}
+{"event": "token", "data": {"content": "- **发货不受影响**：该订单后续已正常发货、扣减库存并同步给卖家，全流程走完。\n"}}
+{"event": "token", "data": {"content": "- **提示含义**：保存时系统尝试预估该单的处理费用未成功，仅影响费用预估展示，未阻断订单保存与发货。\n"}}
+{"event": "token", "data": {"content": "- **费用是否实际收取**：发货后已发起订单扣款，实际计费以账单为准，建议核对账单中该单的费用是否正常入账。\n"}}
+{"event": "token", "data": {"content": "\n"}}
+{"event": "token", "data": {"content": "## 下一步\n"}}
+{"event": "token", "data": {"content": "\n"}}
+{"event": "token", "data": {"content": "- **运营自查**：核对该订单在账单中的实际扣费记录是否完整、金额是否合理；确认服务商 `1008` 对应仓库的费用规则配置是否齐全。\n"}}
+{"event": "token", "data": {"content": "- **联系客服跟进**：若账单费用缺失或金额异常，请整理单号 `2012119D2PPTUE` 与现象，联系客服跟进，由客服汇总后协同技术处理。"}}
+{"event": "node_status", "data": {"node": "synthesize_node", "status": "done", "label": "答复生成完毕"}}
+{"event": "done", "data": {"thread_id": "thread-33dc2b843a3c", "trace_id": "trace-a3b5afd59528", "usage": {"prompt_tokens": 49507, "completion_tokens": 1516}}}
+{"event": "_answer", "data": "> 订单 `2012119D2PPTUE` 保存时提示“估算处理费用失败”，但**订单已正常发货并完成扣减库存**，**不影响发货**。该提示属于保存环节的费用估算异常，**当前无待审批或已创建工单**。\n\n## 关键业务节点记录\n\n| 时间 | 业务动作 | 结果 |\n|---|---|---|\n| 2020-12-11 09:18:57 | 保存订单信息 | 订单、商品 `ARKCC311` 保存成功，估算处理费用失败 |\n| 2020-12-11 09:20:14 | 修改订单状态 | 由待发货改为发货中 |\n| 2020-12-13 21:07:52 | 获取发货任务 | 承运商 NEMONG 已接单 |\n| 2020-12-13 21:08:38 | 发货 | NEMONG 发货成功 |\n| 2020-12-13 21:08:38 | 扣减库存 | 商品 `ARKCC311` 库存已扣减，未发货量与冻结量已重算 |\n| 2020-12-13 21:08:39 | 同步订单给卖家 | 已同步并发起订单扣款 |\n| 2020-12-13 21:08:39 | 转移订单数据 | 订单及扩展信息转移成功 |\n\n## 结论说明\n\n- **发货不受影响**：该订单后续已正常发货、扣减库存并同步给卖家，全流程走完。\n- **提示含义**：保存时系统尝试预估该单的处理费用未成功，仅影响费用预估展示，未阻断订单保存与发货。\n- **费用是否实际收取**：发货后已发起订单扣款，实际计费以账单为准，建议核对账单中该单的费用是否正常入账。\n\n## 下一步\n\n- **运营自查**：核对该订单在账单中的实际扣费记录是否完整、金额是否合理；确认服务商 `1008` 对应仓库的费用规则配置是否齐全。\n- **联系客服跟进**：若账单费用缺失或金额异常，请整理单号 `2012119D2PPTUE` 与现象，联系客服跟进，由客服汇总后协同技术处理。"}
+{"event": "_thread_state", "data": {"thread_id": "thread-33dc2b843a3c", "exists": true, "title": "服务商1008，订单2012119D2PPTUE 保存时", "workspace_id": 1, "messages": [{"role": "user", "content": "服务商1008，订单2012119D2PPTUE 保存时提示估算处理费用失败，是什么原因，影响发货吗"}, {"role": "assistant", "content": "> 订单 `2012119D2PPTUE` 保存时提示“估算处理费用失败”，但**订单已正常发货并完成扣减库存**，**不影响发货**。该提示属于保存环节的费用估算异常，**当前无待审批或已创建工单**。\n\n## 关键业务节点记录\n\n| 时间 | 业务动作 | 结果 |\n|---|---|---|\n| 2020-12-11 09:18:57 | 保存订单信息 | 订单、商品 `ARKCC311` 保存成功，估算处理费用失败 |\n| 2020-12-11 09:20:14 | 修改订单状态 | 由待发货改为发货中 |\n| 2020-12-13 21:07:52 | 获取发货任务 | 承运商 NEMONG 已接单 |\n| 2020-12-13 21:08:38 | 发货 | NEMONG 发货成功 |\n| 2020-12-13 21:08:38 | 扣减库存 | 商品 `ARKCC311` 库存已扣减，未发货量与冻结量已重算 |\n| 2020-12-13 21:08:39 | 同步订单给卖家 | 已同步并发起订单扣款 |\n| 2020-12-13 21:08:39 | 转移订单数据 | 订单及扩展信息转移成功 |\n\n## 结论说明\n\n- **发货不受影响**：该订单后续已正常发货、扣减库存并同步给卖家，全流程走完。\n- **提示含义**：保存时系统尝试预估该单的处理费用未成功，仅影响费用预估展示，未阻断订单保存与发货。\n- **费用是否实际收取**：发货后已发起订单扣款，实际计费以账单为准，建议核对账单中该单的费用是否正常入账。\n\n## 下一步\n\n- **运营自查**：核对该订单在账单中的实际扣费记录是否完整、金额是否合理；确认服务商 `1008` 对应仓库的费用规则配置是否齐全。\n- **联系客服跟进**：若账单费用缺失或金额异常，请整理单号 `2012119D2PPTUE` 与现象，联系客服跟进，由客服汇总后协同技术处理。"}], "next_nodes": [], "awaiting_approval": false, "interrupts": [], "route_intent": "ops_diagnose", "wants_ticket_action": false, "pending_action": null, "execution_result": null, "citations_count": 0, "usage": {"prompt_tokens": 49507, "completion_tokens": 1516}}}

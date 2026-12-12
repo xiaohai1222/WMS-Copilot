@@ -1,0 +1,187 @@
+{"event": "node_status", "data": {"node": "router_node", "status": "running", "label": "正在分析运维意图与排障路径..."}}
+{"event": "node_status", "data": {"node": "router_node", "status": "done", "label": "识别为规则/SOP 咨询，直连 Hybrid RAG 知识库"}}
+{"event": "node_status", "data": {"node": "rag_node", "status": "running", "label": "正在通过 Hybrid RAG (hybrid_rerank) 检索云仓规则与 SOP..."}}
+{"event": "citations", "data": {"items": [{"index": 1, "chunk_id": "06_wms_workflow_and_code_troubleshooting_s02_c01", "doc_title": "《跨境云仓业务流程与后台服务模块排障定位手册》", "section": "1. 云仓三大后台服务模块职责分工 > 1.1 接口收单网关服务（`wms-api`）", "snippet": "### 1.1 接口收单网关服务（`wms-api`）\n- **核心职责**：统一承接自有 OMS 推单、外部 ERP 定时同步、客户开放 API 推单与后台手工录单的接入校验与落库。标准订单的接口推单、创建订单、保存订单与初始费用估算入口均先走 `wms-api` 工程。\n- **关键校验逻辑**：\n  1. **租户鉴权与状态校验**：核验租户是否有效启用、账户余额加信用额度是否满足最低准入；\n  2. **幂等防重落库**：按租户加外部平台单号做唯一性去重，防止上游重复推单；\n  3. **入库初始态写入**：新单落库默认置为“待审核”状态，并触发下游审单引擎事件。\n- **典型卡点定位**：若卖家反馈“ERP 推单报错、根本没在云仓生成订单号”，优先排查 `wms-api` 的入参校验（收件邮编/国家代码缺失、外部单号重复或租户账户被冻结）。", "highlight": "- **核心职责**：统一承接自有 OMS 推单、外部 ERP 定时同步、客户开放 API 推单与后台手工录单的接入校验与落库。标准订单的接口推单、创建订单、保存订单与初始费用估算入口均先走 `wms-api` 工程。\n- **关键校验逻辑**：\n  1. **租户鉴权与状态校验**：核验租户是否有效启用、账户余额加信用额度是否满足最低准入；\n  2. **幂等防重落库**：按租户加外部平台单号做唯一性去重，防止上游重复推单；\n  3. **入库初始态写入**：新单落库默认置为“待审核”状态，并触发下游审单引擎事件。"}, {"index": 2, "chunk_id": "06_wms_workflow_and_code_troubleshooting_s01_c01", "doc_title": "《跨境云仓业务流程与后台服务模块排障定位手册》", "section": "1. 云仓三大后台服务模块职责分工", "snippet": "## 1. 云仓三大后台服务模块职责分工\n\n跨境云仓系统按在线入口、仓内作业执行与异步后台计算拆分为三大核心服务模块，排查问题时可按卡点阶段快速锁定归属模块：\n\n标准订单全链路入口顺序为：客户端/外部 ERP 推单 → `wms-api` 接口收单落库与初始处理 → `wms-exe` 审单与仓内出库执行 → `wms-run` 等后台定时/异步工程完成计费、轨迹与归档。", "highlight": "跨境云仓系统按在线入口、仓内作业执行与异步后台计算拆分为三大核心服务模块，排查问题时可按卡点阶段快速锁定归属模块：\n\n标准订单全链路入口顺序为：客户端/外部 ERP 推单 → `wms-api` 接口收单落库与初始处理 → `wms-exe` 审单与仓内出库执行 → `wms-run` 等后台定时/异步工程完成计费、轨迹与归档。"}, {"index": 3, "chunk_id": "02_billing_packaging_mes_sop_s01_c01", "doc_title": "《云仓操作费、包材费与 MES 增值加工费计费标准及调账 SOP》", "section": "1. 云仓基础费用与包材计费标准 > 1.1 标准出库操作费（HANDLING）", "snippet": "### 1.1 标准出库操作费（HANDLING）\n- **计费节点**：订单完成仓库打包出库（`warehouse_task_status = DONE`）时触发扣费。\n- **收费标准**：基础件（单包裹 ≤ 2 kg）统一收取 **3.50 元/单**；续重及多件附加费按阶梯合同另算。\n- **扣费幂等约束**：每笔订单仅允许扣除 1 次标准出库操作费（`charge_count = 1`）。", "highlight": "- **计费节点**：订单完成仓库打包出库（`warehouse_task_status = DONE`）时触发扣费。\n- **收费标准**：基础件（单包裹 ≤ 2 kg）统一收取 **3.50 元/单**；续重及多件附加费按阶梯合同另算。\n- **扣费幂等约束**：每笔订单仅允许扣除 1 次标准出库操作费（`charge_count = 1`）。"}, {"index": 4, "chunk_id": "06_wms_workflow_and_code_troubleshooting_s04_c02", "doc_title": "《跨境云仓业务流程与后台服务模块排障定位手册》", "section": "1. 云仓三大后台服务模块职责分工 > 1.3 异步计费、轨迹与归档调度服务（`wms-run` 及其他 `*-run` 调度工程）", "snippet": "### 1.3 异步计费、轨迹与归档调度服务（`wms-run` 及其他 `*-run` 调度工程）\n- **核心职责**：`wms-run` 及其他 `*-run` 调度工程（如 `wms-other-run`、`wms-trackInfo-run`、`wms-zipLabel-run`）负责异步计费、物流轨迹同步、面单压缩与归档等定时/异步任务，承载所有不阻塞仓库现场出库的异步批处理与定时调度任务，包括出库称重扣费、MES 增值加工完工回调入账、第三方物流轨迹定时同步、每日凌晨进销存仓位快照汇总、以及半年历史订单冷热归档。\n- **关键校验与排障逻辑**：\n  1. **出库扣费幂等校验**：打包称重出库后异步写入操作费、包材费与尾程运费；若批处理重试任务缺少单据加费用类型的幂等键，会导致包材费被重复扣款（扣费次数大于 1）；\n  2. **MES 增值加工回调对账**：仓库完成贴标、换标或组装后由 MES 车间回传完工消息给 `wms-run` 记账；若回传发生网络超时，会出现实际已加工出库但账单加工费漏扣（实扣 0 元），需凭 MES 工单号按净差额调账；\n  3. **物流轨迹轮询与超期预警**：定时拉取云途、燕文、递四方等承运商轨迹，连续 5 天无新扫描触发超期预警，达到各渠道门槛（如云途连续 7 天未上网）即转入赔付核查；已妥投运单自动停止轮询以节约接口配额；\n  4. **每日仓位快照与截断巡检**：每日凌晨 02:00 汇总各货位明细写入库存快照，老版本拼接库位文本超长截断会导致快照库存与体积少算，需按流水与线性拟合算法补数核销；\n  5. **半年订单定时归档**：每月 20 日凌晨将已完成超过 6 个月的订单从热表迁入历史归档库，热表搜不到老单属于正常冷热分离，只需引导查询归档记录即可。", "highlight": "- **关键校验与排障逻辑**：\n  1. **出库扣费幂等校验**：打包称重出库后异步写入操作费、包材费与尾程运费；若批处理重试任务缺少单据加费用类型的幂等键，会导致包材费被重复扣款（扣费次数大于 1）；\n  2. **MES 增值加工回调对账**：仓库完成贴标、换标或组装后由 MES 车间回传完工消息给 `wms-run` 记账；若回传发生网络超时，会出现实际已加工出库但账单加工费漏扣（实扣 0 元），需凭 MES 工单号按净差额调账；"}]}}
+{"event": "node_status", "data": {"node": "rag_node", "status": "done", "label": "规则检索完成，命中 4 条高相关条款"}}
+{"event": "node_status", "data": {"node": "action_proposal_node", "status": "skipped", "label": "只读排查/咨询模式，跳过工单写入提案"}}
+{"event": "node_status", "data": {"node": "synthesize_node", "status": "running", "label": "正在汇总排查证据与规则条款生成答复..."}}
+{"event": "token", "data": {"content": ">"}}
+{"event": "token", "data": {"content": " 订单"}}
+{"event": "token", "data": {"content": "从"}}
+{"event": "token", "data": {"content": "创建到估算"}}
+{"event": "token", "data": {"content": "费用的主"}}
+{"event": "token", "data": {"content": "链路为："}}
+{"event": "token", "data": {"content": "`"}}
+{"event": "token", "data": {"content": "wms-api"}}
+{"event": "token", "data": {"content": "` 收"}}
+{"event": "token", "data": {"content": "单校验"}}
+{"event": "token", "data": {"content": "落"}}
+{"event": "token", "data": {"content": "库（"}}
+{"event": "token", "data": {"content": "初始"}}
+{"event": "token", "data": {"content": "态"}}
+{"event": "token", "data": {"content": "“待审核”）→ `"}}
+{"event": "token", "data": {"content": "wms-exe"}}
+{"event": "token", "data": {"content": "` 审单与"}}
+{"event": "token", "data": {"content": "仓内出库"}}
+{"event": "token", "data": {"content": "执行 → `"}}
+{"event": "token", "data": {"content": "wms-run` 异步"}}
+{"event": "token", "data": {"content": "计"}}
+{"event": "token", "data": {"content": "费与"}}
+{"event": "token", "data": {"content": "轨迹"}}
+{"event": "token", "data": {"content": "归档"}}
+{"event": "token", "data": {"content": "。**初始"}}
+{"event": "token", "data": {"content": "费用估算在"}}
+{"event": "token", "data": {"content": " `wms-api"}}
+{"event": "token", "data": {"content": "` 落"}}
+{"event": "token", "data": {"content": "库阶段"}}
+{"event": "token", "data": {"content": "即"}}
+{"event": "token", "data": {"content": "触发**，实际扣"}}
+{"event": "token", "data": {"content": "费则在"}}
+{"event": "token", "data": {"content": "出库完成后"}}
+{"event": "token", "data": {"content": "由"}}
+{"event": "token", "data": {"content": "异步"}}
+{"event": "token", "data": {"content": "任务写入"}}
+{"event": "token", "data": {"content": "。\n\n"}}
+{"event": "token", "data": {"content": "## 全"}}
+{"event": "token", "data": {"content": "链路流程"}}
+{"event": "token", "data": {"content": "\n\n1"}}
+{"event": "token", "data": {"content": ". **接入"}}
+{"event": "token", "data": {"content": "与落库（"}}
+{"event": "token", "data": {"content": "`wms-api`）"}}
+{"event": "token", "data": {"content": "**：统一"}}
+{"event": "token", "data": {"content": "承接自有"}}
+{"event": "token", "data": {"content": " OMS 推"}}
+{"event": "token", "data": {"content": "单、外部 ERP 定时"}}
+{"event": "token", "data": {"content": "同步、客户开放"}}
+{"event": "token", "data": {"content": " API 与后台"}}
+{"event": "token", "data": {"content": "手工录单。"}}
+{"event": "token", "data": {"content": "依次"}}
+{"event": "token", "data": {"content": "执行"}}
+{"event": "token", "data": {"content": "租户鉴权与"}}
+{"event": "token", "data": {"content": "状态校验（租"}}
+{"event": "token", "data": {"content": "户有效启用"}}
+{"event": "token", "data": {"content": "、余额"}}
+{"event": "token", "data": {"content": "加信用额度满足"}}
+{"event": "token", "data": {"content": "最低准入）、按"}}
+{"event": "token", "data": {"content": "“"}}
+{"event": "token", "data": {"content": "租户 + 外部平台"}}
+{"event": "token", "data": {"content": "单号”幂"}}
+{"event": "token", "data": {"content": "等去重落"}}
+{"event": "token", "data": {"content": "库、写入"}}
+{"event": "token", "data": {"content": "初始态“"}}
+{"event": "token", "data": {"content": "待审核”并触发下游"}}
+{"event": "token", "data": {"content": "审单引擎事件；"}}
+{"event": "token", "data": {"content": "标准订单"}}
+{"event": "token", "data": {"content": "的创建、保存"}}
+{"event": "token", "data": {"content": "与初始费用估算入口"}}
+{"event": "token", "data": {"content": "均在此"}}
+{"event": "token", "data": {"content": "工程 [1]"}}
+{"event": "token", "data": {"content": "。\n2. **审"}}
+{"event": "token", "data": {"content": "单与仓内"}}
+{"event": "token", "data": {"content": "执行（`wms-ex"}}
+{"event": "token", "data": {"content": "e`）**：承接"}}
+{"event": "token", "data": {"content": " `"}}
+{"event": "token", "data": {"content": "wms-api` 落"}}
+{"event": "token", "data": {"content": "库后的订单"}}
+{"event": "token", "data": {"content": "，"}}
+{"event": "token", "data": {"content": "完成审核"}}
+{"event": "token", "data": {"content": "与仓库现场"}}
+{"event": "token", "data": {"content": "出库作业"}}
+{"event": "token", "data": {"content": "执行 [2"}}
+{"event": "token", "data": {"content": "]。\n3. **异步"}}
+{"event": "token", "data": {"content": "计费与归档"}}
+{"event": "token", "data": {"content": "（`wms-run`"}}
+{"event": "token", "data": {"content": " 等"}}
+{"event": "token", "data": {"content": " `*-run`"}}
+{"event": "token", "data": {"content": " 工程）**：出"}}
+{"event": "token", "data": {"content": "库称"}}
+{"event": "token", "data": {"content": "重后"}}
+{"event": "token", "data": {"content": "异步写入"}}
+{"event": "token", "data": {"content": "操作费、包"}}
+{"event": "token", "data": {"content": "材费与尾"}}
+{"event": "token", "data": {"content": "程运费；同时"}}
+{"event": "token", "data": {"content": "承担"}}
+{"event": "token", "data": {"content": " MES "}}
+{"event": "token", "data": {"content": "增值加工完工回调入"}}
+{"event": "token", "data": {"content": "账、物流轨迹定时"}}
+{"event": "token", "data": {"content": "同步、每日"}}
+{"event": "token", "data": {"content": "凌晨仓位快"}}
+{"event": "token", "data": {"content": "照与半年"}}
+{"event": "token", "data": {"content": "订单归档 [4"}}
+{"event": "token", "data": {"content": "]。\n\n## 费用估算"}}
+{"event": "token", "data": {"content": "与"}}
+{"event": "token", "data": {"content": "实"}}
+{"event": "token", "data": {"content": "扣的节点"}}
+{"event": "token", "data": {"content": "差异\n\n- **估算"}}
+{"event": "token", "data": {"content": "**"}}
+{"event": "token", "data": {"content": "：发生在"}}
+{"event": "token", "data": {"content": " `"}}
+{"event": "token", "data": {"content": "wms-api` 收"}}
+{"event": "token", "data": {"content": "单落库阶段"}}
+{"event": "token", "data": {"content": "，属"}}
+{"event": "token", "data": {"content": "订单创建"}}
+{"event": "token", "data": {"content": "时的初始"}}
+{"event": "token", "data": {"content": "费用预估"}}
+{"event": "token", "data": {"content": " [1]。\n"}}
+{"event": "token", "data": {"content": "- **实"}}
+{"event": "token", "data": {"content": "扣**：标准"}}
+{"event": "token", "data": {"content": "出"}}
+{"event": "token", "data": {"content": "库操作费在"}}
+{"event": "token", "data": {"content": "订单完成"}}
+{"event": "token", "data": {"content": "打包"}}
+{"event": "token", "data": {"content": "出库（`warehouse"}}
+{"event": "token", "data": {"content": "_task_status = DONE`"}}
+{"event": "token", "data": {"content": "）时触发，"}}
+{"event": "token", "data": {"content": "基础件（"}}
+{"event": "token", "data": {"content": "单包裹 ≤ 2"}}
+{"event": "token", "data": {"content": " kg）3"}}
+{"event": "token", "data": {"content": ".50 元/单"}}
+{"event": "token", "data": {"content": "，且"}}
+{"event": "token", "data": {"content": "每单"}}
+{"event": "token", "data": {"content": "仅允许"}}
+{"event": "token", "data": {"content": "扣 1 次（"}}
+{"event": "token", "data": {"content": "`charge_count = 1"}}
+{"event": "token", "data": {"content": "`）[3]"}}
+{"event": "token", "data": {"content": "；该"}}
+{"event": "token", "data": {"content": "扣费由"}}
+{"event": "token", "data": {"content": " `wms"}}
+{"event": "token", "data": {"content": "-run` 异步批"}}
+{"event": "token", "data": {"content": "处理执行"}}
+{"event": "token", "data": {"content": "，需依赖"}}
+{"event": "token", "data": {"content": "“"}}
+{"event": "token", "data": {"content": "单据 + 费用类型”"}}
+{"event": "token", "data": {"content": "幂等键防止"}}
+{"event": "token", "data": {"content": "重复扣"}}
+{"event": "token", "data": {"content": "款 [4]。\n\n##"}}
+{"event": "token", "data": {"content": " 排查"}}
+{"event": "token", "data": {"content": "定位"}}
+{"event": "token", "data": {"content": "提示"}}
+{"event": "token", "data": {"content": "\n\n按"}}
+{"event": "token", "data": {"content": "卡"}}
+{"event": "token", "data": {"content": "点阶段锁定"}}
+{"event": "token", "data": {"content": "归属模块：推"}}
+{"event": "token", "data": {"content": "单报"}}
+{"event": "token", "data": {"content": "错、"}}
+{"event": "token", "data": {"content": "未生成订单"}}
+{"event": "token", "data": {"content": "号查"}}
+{"event": "token", "data": {"content": " `wms-api` "}}
+{"event": "token", "data": {"content": "入参校验；审单"}}
+{"event": "token", "data": {"content": "与出库状态"}}
+{"event": "token", "data": {"content": "异常查 `wms-ex"}}
+{"event": "token", "data": {"content": "e`；费用"}}
+{"event": "token", "data": {"content": "重复"}}
+{"event": "token", "data": {"content": "扣、"}}
+{"event": "token", "data": {"content": "漏扣"}}
+{"event": "token", "data": {"content": "或轨迹"}}
+{"event": "token", "data": {"content": "不同"}}
+{"event": "token", "data": {"content": "步查 `wms-run"}}
+{"event": "token", "data": {"content": "` 批"}}
+{"event": "token", "data": {"content": "处理与"}}
+{"event": "token", "data": {"content": "幂等键 [1"}}
+{"event": "token", "data": {"content": "][2]["}}
+{"event": "token", "data": {"content": "4]。"}}
+{"event": "case_suggestion", "data": {"pattern_key": "order:ef03a5452c3cce815a5590d52829c4795c74fd34014b9faa7449e66d1e7e9f8c", "category": "order", "repeat_count": 4, "threshold": 3, "suggested_title": "订单创建到估算费用的整体业务流程是怎么走的？", "suggested_symptom": "订单创建到估算费用的整体业务流程是怎么走的？", "suggested_resolution": "> 订单从创建到估算费用的主链路为：`wms-api` 收单校验落库（初始态“待审核”）→ `wms-exe` 审单与仓内出库执行 → `wms-run` 异步计费与轨迹归档。**初始费用估算在 `wms-api` 落库阶段即触发**，实际扣费则在出库完成后由异步任务写入。\n\n## 全链路流程\n\n1. **接入与落库（`wms-api`）**：统一承接自有 OMS 推单、外部 ERP 定时同步、客户开放 API 与后台手工录单。依次执行租户鉴权与状态校验（租户有效启用、余额加信用额度满足最低准入）、按“租户 + 外部平台单号”幂等去重落库、写入初始态“待审核”并触发下游审单引擎事件；标准订单的创建、保存与初始费用估算入口均在此工程 [1]。\n2. **审单与仓内执行（`wms-exe`）**：承接 `wms-api` 落库后的订单，完成审核与仓库现场出库作业执行 [2]。\n3. **异步计费与归档（`wms-run` 等 `*-run` 工程）**：出库称重后异步写入操作费、包材费与尾程运费；同时承担 MES 增值加工完工回调入账、物流轨迹定时同步、每日凌晨仓位快照与半年订单归档 [4]。\n\n## 费用估算与实扣的节点差异\n\n- **估算**：发生在 `wms-api` 收单落库阶段，属订单创建时的初始费用预估 [1]。\n- **实扣**：标准出库操作费在订单完成打包出库（`warehouse_task_status = DONE`）时触发，基础件（单包裹 ≤ 2 kg）3.50 元/单，且每单仅允许扣 1 次（`charge_count = 1`）[3]；该扣费由 `wms-run` 异步批处理执行，需依赖“单据 + 费用类型”幂等键防止重复扣款 [4]。\n\n## 排查定位提示\n\n按卡点阶段锁定归属模块：推单报错、未生成订单号查 `wms-api` 入参校验；审单与出库状态异常查 `wms-exe`；费用重复扣、漏扣或轨迹不同步查 `wms-run` 批处理与幂等键 [1][2][4]。"}}
+{"event": "node_status", "data": {"node": "synthesize_node", "status": "done", "label": "答复生成完毕"}}
+{"event": "done", "data": {"thread_id": "thread-a786efbab322", "trace_id": "trace-b691ac906ba8", "usage": {"prompt_tokens": 2282, "completion_tokens": 553}}}
+{"event": "_answer", "data": "> 订单从创建到估算费用的主链路为：`wms-api` 收单校验落库（初始态“待审核”）→ `wms-exe` 审单与仓内出库执行 → `wms-run` 异步计费与轨迹归档。**初始费用估算在 `wms-api` 落库阶段即触发**，实际扣费则在出库完成后由异步任务写入。\n\n## 全链路流程\n\n1. **接入与落库（`wms-api`）**：统一承接自有 OMS 推单、外部 ERP 定时同步、客户开放 API 与后台手工录单。依次执行租户鉴权与状态校验（租户有效启用、余额加信用额度满足最低准入）、按“租户 + 外部平台单号”幂等去重落库、写入初始态“待审核”并触发下游审单引擎事件；标准订单的创建、保存与初始费用估算入口均在此工程 [1]。\n2. **审单与仓内执行（`wms-exe`）**：承接 `wms-api` 落库后的订单，完成审核与仓库现场出库作业执行 [2]。\n3. **异步计费与归档（`wms-run` 等 `*-run` 工程）**：出库称重后异步写入操作费、包材费与尾程运费；同时承担 MES 增值加工完工回调入账、物流轨迹定时同步、每日凌晨仓位快照与半年订单归档 [4]。\n\n## 费用估算与实扣的节点差异\n\n- **估算**：发生在 `wms-api` 收单落库阶段，属订单创建时的初始费用预估 [1]。\n- **实扣**：标准出库操作费在订单完成打包出库（`warehouse_task_status = DONE`）时触发，基础件（单包裹 ≤ 2 kg）3.50 元/单，且每单仅允许扣 1 次（`charge_count = 1`）[3]；该扣费由 `wms-run` 异步批处理执行，需依赖“单据 + 费用类型”幂等键防止重复扣款 [4]。\n\n## 排查定位提示\n\n按卡点阶段锁定归属模块：推单报错、未生成订单号查 `wms-api` 入参校验；审单与出库状态异常查 `wms-exe`；费用重复扣、漏扣或轨迹不同步查 `wms-run` 批处理与幂等键 [1][2][4]。"}
+{"event": "_thread_state", "data": {"thread_id": "thread-a786efbab322", "exists": true, "title": "订单创建到估算费用的整体业务流程是怎么走的？", "workspace_id": 1, "messages": [{"role": "user", "content": "订单创建到估算费用的整体业务流程是怎么走的？"}, {"role": "assistant", "content": "> 订单从创建到估算费用的主链路为：`wms-api` 收单校验落库（初始态“待审核”）→ `wms-exe` 审单与仓内出库执行 → `wms-run` 异步计费与轨迹归档。**初始费用估算在 `wms-api` 落库阶段即触发**，实际扣费则在出库完成后由异步任务写入。\n\n## 全链路流程\n\n1. **接入与落库（`wms-api`）**：统一承接自有 OMS 推单、外部 ERP 定时同步、客户开放 API 与后台手工录单。依次执行租户鉴权与状态校验（租户有效启用、余额加信用额度满足最低准入）、按“租户 + 外部平台单号”幂等去重落库、写入初始态“待审核”并触发下游审单引擎事件；标准订单的创建、保存与初始费用估算入口均在此工程 [1]。\n2. **审单与仓内执行（`wms-exe`）**：承接 `wms-api` 落库后的订单，完成审核与仓库现场出库作业执行 [2]。\n3. **异步计费与归档（`wms-run` 等 `*-run` 工程）**：出库称重后异步写入操作费、包材费与尾程运费；同时承担 MES 增值加工完工回调入账、物流轨迹定时同步、每日凌晨仓位快照与半年订单归档 [4]。\n\n## 费用估算与实扣的节点差异\n\n- **估算**：发生在 `wms-api` 收单落库阶段，属订单创建时的初始费用预估 [1]。\n- **实扣**：标准出库操作费在订单完成打包出库（`warehouse_task_status = DONE`）时触发，基础件（单包裹 ≤ 2 kg）3.50 元/单，且每单仅允许扣 1 次（`charge_count = 1`）[3]；该扣费由 `wms-run` 异步批处理执行，需依赖“单据 + 费用类型”幂等键防止重复扣款 [4]。\n\n## 排查定位提示\n\n按卡点阶段锁定归属模块：推单报错、未生成订单号查 `wms-api` 入参校验；审单与出库状态异常查 `wms-exe`；费用重复扣、漏扣或轨迹不同步查 `wms-run` 批处理与幂等键 [1][2][4]。"}], "next_nodes": [], "awaiting_approval": false, "interrupts": [], "route_intent": "rule_only", "wants_ticket_action": false, "pending_action": null, "execution_result": null, "citations_count": 4, "usage": {"prompt_tokens": 2282, "completion_tokens": 553}}}

@@ -23,22 +23,33 @@ import {
   type ThreadPendingAction,
   type ThreadStatePayload,
 } from "@/lib/api";
+import { mergeToolSummary } from "@/lib/snapshot";
 import {
   emptySnapshot,
   type ApprovalDecision,
   type ApprovalState,
   type AssistantMessage,
   type ChatMessage,
+  type CitationItem,
+  type OpsSnapshot,
   type Scenario,
   type Session,
   type SessionGroupOut,
   type SseEvent,
   type ThreadMetaOut,
+  type ThreadToolTrace,
   type TicketPayload,
+  type ToolCallView,
   type UserMessage,
 } from "@/lib/types";
 import { useDataMode } from "@/components/providers/data-mode";
 import { useAuth } from "@/components/providers/auth-provider";
+
+/** Real 模式按「用户:会话」缓存每轮助手消息快照，刷新后可回填历史轮次。 */
+const TURN_SNAPSHOTS_STORAGE_KEY = "wms-copilot-turn-snapshots-v1";
+const MAX_CACHED_TURN_SESSIONS = 20;
+
+type TurnSnapshotCache = Record<string, { updatedAt: number; turns: Record<number, OpsSnapshot> }>;
 
 /** 非 HTTPS 公网 IP 下 crypto.randomUUID 不可用，按优先级降级生成 ID。 */
 function makeId(prefix: string): string {
@@ -59,6 +70,94 @@ function makeId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function isNonEmptySnapshot(snapshot: OpsSnapshot | undefined | null): boolean {
+  if (!snapshot) return false;
+  if ((snapshot.datasourceQueries?.length ?? 0) > 0) return true;
+  if (snapshot.order || snapshot.billing || snapshot.tracking || snapshot.resync || snapshot.inventory) {
+    return true;
+  }
+  return (snapshot.tickets?.length ?? 0) > 0;
+}
+
+function turnCacheKey(userId: number | string | undefined, threadId: string): string {
+  return `${userId ?? "anon"}:${threadId}`;
+}
+
+function readTurnSnapshotCache(): TurnSnapshotCache {
+  try {
+    const raw = window.localStorage.getItem(TURN_SNAPSHOTS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return parsed as TurnSnapshotCache;
+  } catch {
+    return {};
+  }
+}
+
+function writeTurnSnapshotCache(cache: TurnSnapshotCache) {
+  try {
+    window.localStorage.setItem(TURN_SNAPSHOTS_STORAGE_KEY, JSON.stringify(cache));
+  } catch {
+    /* 存储配额或隐私模式异常时静默跳过 */
+  }
+}
+
+function getCachedTurns(
+  userId: number | string | undefined,
+  threadId: string,
+): Record<number, OpsSnapshot> | undefined {
+  try {
+    return readTurnSnapshotCache()[turnCacheKey(userId, threadId)]?.turns;
+  } catch {
+    return undefined;
+  }
+}
+
+function removeCachedTurns(userId: number | string | undefined, threadId: string) {
+  try {
+    const cache = readTurnSnapshotCache();
+    const key = turnCacheKey(userId, threadId);
+    if (!(key in cache)) return;
+    delete cache[key];
+    writeTurnSnapshotCache(cache);
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 将已加载历史且含非空轮次快照的会话写入本地缓存，最多保留最近 20 个会话。 */
+function syncTurnSnapshotCache(userId: number | string | undefined, sessions: Session[]) {
+  try {
+    const cache = readTurnSnapshotCache();
+    for (const session of sessions) {
+      if (!session.historyLoaded) continue;
+      const turns: Record<number, OpsSnapshot> = {};
+      let assistantIndex = 0;
+      for (const message of session.messages) {
+        if (message.role !== "assistant") continue;
+        if (message.snapshot && isNonEmptySnapshot(message.snapshot)) {
+          turns[assistantIndex] = message.snapshot;
+        }
+        assistantIndex += 1;
+      }
+      if (Object.keys(turns).length === 0) continue;
+      cache[turnCacheKey(userId, session.id)] = {
+        updatedAt: Date.now(),
+        turns,
+      };
+    }
+    const entries = Object.entries(cache).sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+    const trimmed: TurnSnapshotCache = {};
+    for (const [key, value] of entries.slice(0, MAX_CACHED_TURN_SESSIONS)) {
+      trimmed[key] = value;
+    }
+    writeTurnSnapshotCache(trimmed);
+  } catch {
+    /* ignore */
+  }
+}
+
 function createAssistant(): AssistantMessage {
   return {
     id: makeId("msg"),
@@ -69,6 +168,7 @@ function createAssistant(): AssistantMessage {
     tools: [],
     citations: [],
     streaming: true,
+    snapshot: emptySnapshot(),
   };
 }
 
@@ -107,22 +207,46 @@ function restoreSessions(raw: string | null): Session[] {
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter(isSession).map((session) => ({
-      ...session,
-      groupId: session.groupId ?? null,
-      isPinned: session.isPinned ?? false,
-      isArchived: session.isArchived ?? false,
-      historyLoaded: true,
-      snapshot: { ...emptySnapshot(), ...session.snapshot, tickets: session.snapshot.tickets ?? [] },
-      messages: session.messages.map((message) => {
-        if (message.role !== "assistant") return message;
-        return {
-          ...message,
-          streaming: false,
-          approval: message.approval ? { ...message.approval, submitting: false } : undefined,
-        };
-      }),
-    }));
+    return parsed.filter(isSession).map((session) => {
+      const snapshot = {
+        ...emptySnapshot(),
+        ...session.snapshot,
+        tickets: session.snapshot.tickets ?? [],
+      };
+      let lastAssistantIndex = -1;
+      for (let index = session.messages.length - 1; index >= 0; index -= 1) {
+        if (session.messages[index]?.role === "assistant") {
+          lastAssistantIndex = index;
+          break;
+        }
+      }
+      return {
+        ...session,
+        groupId: session.groupId ?? null,
+        isPinned: session.isPinned ?? false,
+        isArchived: session.isArchived ?? false,
+        historyLoaded: true,
+        snapshot,
+        messages: session.messages.map((message, index) => {
+          if (message.role !== "assistant") return message;
+          const settled: AssistantMessage = {
+            ...message,
+            streaming: false,
+            approval: message.approval ? { ...message.approval, submitting: false } : undefined,
+            timeline: (message.timeline ?? []).map((step) =>
+              step.status === "running" ? { ...step, status: "done" as const } : step,
+            ),
+            tools: (message.tools ?? []).map((tool) =>
+              tool.status === "running" ? { ...tool, status: "done" as const } : tool,
+            ),
+          };
+          if (!settled.snapshot && index === lastAssistantIndex) {
+            return { ...settled, snapshot };
+          }
+          return settled;
+        }),
+      };
+    });
   } catch {
     return [];
   }
@@ -266,7 +390,85 @@ function approvalFromThreadState(threadId: string, state: ThreadStatePayload): A
   };
 }
 
-function applyThreadStateToSession(session: Session, state: ThreadStatePayload): Session {
+function normalizeCitations(raw: unknown): CitationItem[] {
+  if (!Array.isArray(raw)) return [];
+  const items: CitationItem[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const row = entry as Record<string, unknown>;
+    const index = typeof row.index === "number" ? row.index : Number(row.index);
+    if (!Number.isFinite(index)) continue;
+    items.push({
+      index,
+      chunk_id: String(row.chunk_id ?? ""),
+      doc_title: String(row.doc_title ?? ""),
+      section: String(row.section ?? ""),
+      snippet: String(row.snippet ?? ""),
+      highlight: typeof row.highlight === "string" ? row.highlight : undefined,
+    });
+  }
+  return items;
+}
+
+function normalizeToolTraces(raw: unknown): ThreadToolTrace[] {
+  if (!Array.isArray(raw)) return [];
+  const traces: ThreadToolTrace[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const row = entry as Record<string, unknown>;
+    if (typeof row.call_id !== "string" || typeof row.tool !== "string") continue;
+    const args =
+      row.args && typeof row.args === "object" && !Array.isArray(row.args)
+        ? (row.args as Record<string, unknown>)
+        : {};
+    const summary =
+      row.summary && typeof row.summary === "object" && !Array.isArray(row.summary)
+        ? (row.summary as Record<string, unknown>)
+        : undefined;
+    const durationRaw = row.duration_ms;
+    const durationMs =
+      typeof durationRaw === "number"
+        ? durationRaw
+        : typeof durationRaw === "string"
+          ? Number.parseFloat(durationRaw)
+          : undefined;
+    traces.push({
+      call_id: row.call_id,
+      tool: row.tool,
+      args,
+      duration_ms: Number.isFinite(durationMs) ? durationMs : undefined,
+      summary,
+    });
+  }
+  return traces;
+}
+
+function toolTracesToViews(traces: ThreadToolTrace[]): ToolCallView[] {
+  return traces.map((trace) => ({
+    callId: trace.call_id,
+    tool: trace.tool,
+    args: trace.args ?? {},
+    status: "done" as const,
+    durationMs: trace.duration_ms,
+    summary: trace.summary,
+  }));
+}
+
+function snapshotFromToolTraces(traces: ThreadToolTrace[]) {
+  let snapshot = emptySnapshot();
+  for (const trace of traces) {
+    if (trace.summary) {
+      snapshot = mergeToolSummary(snapshot, trace.tool, trace.summary);
+    }
+  }
+  return snapshot;
+}
+
+function applyThreadStateToSession(
+  session: Session,
+  state: ThreadStatePayload,
+  cachedTurns?: Record<number, OpsSnapshot>,
+): Session {
   const messages = stateMessagesToChat(state.messages ?? []);
   const approval = approvalFromThreadState(session.id, state);
   if (approval) {
@@ -290,8 +492,71 @@ function applyThreadStateToSession(session: Session, state: ThreadStatePayload):
         citations: [],
         streaming: false,
         approval,
+        snapshot: emptySnapshot(),
       });
     }
+  }
+
+  // C3：把最后一轮 citations / tool_traces 挂到最后一条 assistant，并重建右侧快照
+  const citations = normalizeCitations(state.citations);
+  const toolTraces = normalizeToolTraces(state.tool_traces);
+  const tools = toolTracesToViews(toolTraces);
+  const snapshot =
+    toolTraces.length > 0 ? snapshotFromToolTraces(toolTraces) : emptySnapshot();
+
+  if (citations.length > 0 || tools.length > 0) {
+    let attached = false;
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const message = messages[index];
+      if (message?.role === "assistant") {
+        messages[index] = {
+          ...message,
+          citations: citations.length > 0 ? citations : message.citations,
+          tools: tools.length > 0 ? tools : message.tools,
+        };
+        attached = true;
+        break;
+      }
+    }
+    if (!attached && (citations.length > 0 || tools.length > 0)) {
+      messages.push({
+        id: makeId("msg"),
+        role: "assistant",
+        content: "",
+        createdAt: Date.now(),
+        timeline: [],
+        tools,
+        citations,
+        streaming: false,
+        snapshot: emptySnapshot(),
+      });
+    }
+  }
+
+  // 按助手序号回填轮次快照：最后一轮优先服务端 tool_traces；历史轮次走本地缓存
+  let lastAssistantMsgIndex = -1;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index]?.role === "assistant") {
+      lastAssistantMsgIndex = index;
+      break;
+    }
+  }
+  let assistantIndex = 0;
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index];
+    if (!message || message.role !== "assistant") continue;
+    const currentAssistantIndex = assistantIndex;
+    assistantIndex += 1;
+    const isLast = index === lastAssistantMsgIndex;
+    let turnSnapshot: OpsSnapshot;
+    if (isLast && toolTraces.length > 0) {
+      turnSnapshot = snapshot;
+    } else if (cachedTurns?.[currentAssistantIndex]) {
+      turnSnapshot = cachedTurns[currentAssistantIndex];
+    } else {
+      turnSnapshot = emptySnapshot();
+    }
+    messages[index] = { ...message, snapshot: turnSnapshot };
   }
 
   return {
@@ -299,6 +564,7 @@ function applyThreadStateToSession(session: Session, state: ThreadStatePayload):
     title: state.title || session.title,
     workspaceId: state.workspace_id ?? session.workspaceId,
     messages,
+    snapshot,
     historyLoaded: true,
     updatedAt: Date.now(),
   };
@@ -397,18 +663,19 @@ export function useWorkbench() {
     try {
       const state = await fetchThreadState(sessionId, signal);
       if (signal?.aborted) return;
+      const cachedTurns = getCachedTurns(user?.id, sessionId);
       setSessions((prev) => {
         const target = prev.find((item) => item.id === sessionId);
         if (!target || target.historyLoaded) return prev;
         return prev.map((item) =>
-          item.id === sessionId ? applyThreadStateToSession(item, state) : item,
+          item.id === sessionId ? applyThreadStateToSession(item, state, cachedTurns) : item,
         );
       });
     } catch (error) {
       if (signal?.aborted) return;
       reportThreadsError(error instanceof Error ? error.message : "历史会话加载失败");
     }
-  }, [reportThreadsError]);
+  }, [reportThreadsError, user]);
 
   const loadRemoteThreads = useCallback(
     async (wsId: number, signal?: AbortSignal) => {
@@ -520,6 +787,12 @@ export function useWorkbench() {
     if (!hydrated || mode !== "mock" || !mockPersistReady) return;
     persistGroupsBucket(mockGroupsScope, groups);
   }, [hydrated, groups, mode, mockPersistReady, mockGroupsScope]);
+
+  // Real：将已加载历史且含非空轮次快照的会话同步到本地轻量缓存
+  useEffect(() => {
+    if (!hydrated || mode !== "real") return;
+    syncTurnSnapshotCache(user?.id, sessions);
+  }, [hydrated, mode, sessions, user?.id]);
 
   const consume = useCallback(async (sessionId: string, messageId: string, request: Parameters<typeof openEventStream>[0]) => {
     abortRef.current?.abort();
@@ -864,12 +1137,14 @@ export function useWorkbench() {
         }
       }
 
+      removeCachedTurns(user?.id, sessionId);
+
       if (wasActive) {
         setActiveId(null);
         activeIdRef.current = null;
       }
     },
-    [activeId, reportThreadsError],
+    [activeId, reportThreadsError, user],
   );
 
   const createSessionGroup = useCallback(

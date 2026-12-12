@@ -6,6 +6,12 @@ import { resolveToolDisplayMeta } from "@/components/providers/workbench-state";
 import type { ToolCallView, UserRole } from "@/lib/types";
 
 const SQL_DETAIL_TOOLS = new Set(["safe_readonly_query", "inspect_datasource_schema"]);
+const CODE_DETAIL_TOOLS = new Set([
+  "search_code_symbol",
+  "locate_symbol_definition",
+  "trace_cross_repo_flow",
+  "read_code_slice",
+]);
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -65,6 +71,80 @@ function pickGuardStatus(tool: ToolCallView): { label: string; tone: "ok" | "war
   }
   if (tool.status === "running") return { label: "执行中", tone: "warn" };
   return { label: "已完成", tone: "neutral" };
+}
+
+type CodeHitView = {
+  repo: string;
+  file: string;
+  line?: string;
+  preview?: string;
+};
+
+function lineRangeLabel(start?: number, end?: number): string | undefined {
+  if (start == null) return undefined;
+  if (end != null && end !== start) return `${start}-${end}`;
+  return String(start);
+}
+
+function pushCodeHit(target: CodeHitView[], value: unknown) {
+  const rec = asRecord(value);
+  if (!rec) return;
+  const repo = asString(rec.repo_name) ?? "";
+  const file = asString(rec.rel_path) ?? asString(rec.file_path) ?? "";
+  if (!repo && !file) return;
+  const line =
+    asString(rec.line_no) ??
+    asString(rec.definition_line) ??
+    lineRangeLabel(asNumber(rec.start_line), asNumber(rec.end_line));
+  const preview =
+    asString(rec.preview) ??
+    asString(rec.snippet) ??
+    asString(rec.content)?.split("\n").find((part) => part.trim());
+  target.push({ repo, file, line, preview });
+}
+
+function extractCodeHits(tool: ToolCallView): {
+  hits: CodeHitView[];
+  slice?: CodeHitView & { content?: string };
+} {
+  const summary = asRecord(tool.summary);
+  if (!summary) return { hits: [] };
+
+  if (tool.tool === "read_code_slice") {
+    const repo = asString(summary.repo_name) ?? "";
+    const file = asString(summary.rel_path) ?? asString(summary.file_path) ?? "";
+    const line = lineRangeLabel(asNumber(summary.start_line), asNumber(summary.end_line));
+    return {
+      hits: [],
+      slice: {
+        repo,
+        file,
+        line,
+        content: asString(summary.content),
+      },
+    };
+  }
+
+  const hits: CodeHitView[] = [];
+  for (const item of Array.isArray(summary.matches) ? summary.matches : []) {
+    pushCodeHit(hits, item);
+  }
+  for (const item of Array.isArray(summary.definitions) ? summary.definitions : []) {
+    pushCodeHit(hits, item);
+  }
+  const stages = asRecord(summary.flow_stages);
+  if (stages) {
+    for (const stageHits of Object.values(stages)) {
+      if (!Array.isArray(stageHits)) continue;
+      for (const item of stageHits) pushCodeHit(hits, item);
+    }
+  }
+  return { hits };
+}
+
+function formatCodeHitLine(hit: CodeHitView): string {
+  const filePart = hit.line ? `${hit.file || "未知文件"}:${hit.line}` : hit.file || "未知文件";
+  return [hit.repo || "未知仓库", filePart, hit.preview].filter(Boolean).join(" · ");
 }
 
 function SqlDetailBody({ tool }: { tool: ToolCallView }) {
@@ -131,6 +211,47 @@ function SqlDetailBody({ tool }: { tool: ToolCallView }) {
   );
 }
 
+function CodeDetailBody({ tool }: { tool: ToolCallView }) {
+  const { hits, slice } = extractCodeHits(tool);
+  const summary = asRecord(tool.summary);
+  const failed = summary?.ok === false;
+  const message = asString(summary?.message);
+
+  return (
+    <div className="space-y-2.5 pb-3">
+      {tool.durationMs !== undefined ? (
+        <p className="text-[11px] text-muted">{tool.durationMs} ms</p>
+      ) : null}
+      {failed && message ? <p className="text-[12px] leading-5 text-over">{message}</p> : null}
+      {slice ? (
+        <div className="space-y-1.5">
+          <p className="text-[12px] leading-5 text-ink-2">{formatCodeHitLine(slice)}</p>
+          {slice.content ? (
+            <pre className="max-h-56 overflow-auto rounded-md border border-line bg-surface p-2.5 font-mono text-[11px] leading-5 whitespace-pre-wrap text-ink-2">
+              {slice.content}
+            </pre>
+          ) : null}
+        </div>
+      ) : null}
+      {hits.length > 0 ? (
+        <ul className="space-y-1.5">
+          {hits.slice(0, 20).map((hit, idx) => (
+            <li
+              key={`${hit.repo}-${hit.file}-${hit.line ?? idx}`}
+              className="rounded-md border border-line bg-surface px-2.5 py-1.5 text-[12px] leading-5 text-ink-2"
+            >
+              {formatCodeHitLine(hit)}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {!slice && hits.length === 0 && !failed ? (
+        <p className="text-[12px] leading-5 text-muted">暂无代码命中</p>
+      ) : null}
+    </div>
+  );
+}
+
 function GenericDetailBody({ tool }: { tool: ToolCallView }) {
   return (
     <div className="space-y-2 pb-3">
@@ -152,31 +273,37 @@ function GenericDetailBody({ tool }: { tool: ToolCallView }) {
 
 export function ToolCallCard({
   tool,
-  userRole,
 }: {
   tool: ToolCallView;
+  /** 兼容调用方；详情可见性只看 hidden_details */
   userRole?: UserRole | null;
 }) {
   const { displayLabel, hiddenDetails } = resolveToolDisplayMeta(tool);
-  const canSeeDetails =
-    (userRole === "developer" || userRole === "admin") && !hiddenDetails;
-  if (!canSeeDetails) return null;
+  // C2：详情可见性只由后端 hidden_details 决定
+  if (hiddenDetails) return null;
 
   const running = tool.status === "running";
   const showSqlDetail = SQL_DETAIL_TOOLS.has(tool.tool);
-  const title = displayLabel || tool.tool;
+  const showCodeDetail = CODE_DETAIL_TOOLS.has(tool.tool);
+  const title = displayLabel || "工具调用";
 
   return (
     <Collapsible.Root className="rounded-[10px] border border-line bg-canvas px-3">
       <Collapsible.Trigger className="flex w-full items-center gap-2 py-2.5 text-left">
         <Badge tone={running ? "warn" : "ok"}>{running ? "调用中" : "完成"}</Badge>
-        <span className={showSqlDetail ? "text-xs text-ink" : "font-mono text-xs"}>{title}</span>
+        <span className="text-xs text-ink">{title}</span>
         {tool.durationMs !== undefined ? (
           <span className="ml-auto text-xs text-muted">{tool.durationMs} ms</span>
         ) : null}
       </Collapsible.Trigger>
       <Collapsible.Panel>
-        {showSqlDetail ? <SqlDetailBody tool={tool} /> : <GenericDetailBody tool={tool} />}
+        {showSqlDetail ? (
+          <SqlDetailBody tool={tool} />
+        ) : showCodeDetail ? (
+          <CodeDetailBody tool={tool} />
+        ) : (
+          <GenericDetailBody tool={tool} />
+        )}
       </Collapsible.Panel>
     </Collapsible.Root>
   );

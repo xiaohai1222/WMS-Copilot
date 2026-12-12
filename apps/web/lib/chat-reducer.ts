@@ -6,6 +6,20 @@ import type {
   Session,
   SseEvent,
 } from "@/lib/types";
+import { emptySnapshot } from "@/lib/types";
+
+/** 将仍处于 running 的时间线/工具状态收尾为 done，避免流结束后残留“执行中”。 */
+function settleRunningStates(message: AssistantMessage): AssistantMessage {
+  return {
+    ...message,
+    timeline: message.timeline.map((step) =>
+      step.status === "running" ? { ...step, status: "done" as const } : step,
+    ),
+    tools: message.tools.map((tool) =>
+      tool.status === "running" ? { ...tool, status: "done" as const } : tool,
+    ),
+  };
+}
 
 function reduceAssistant(message: AssistantMessage, event: SseEvent): AssistantMessage {
   switch (event.event) {
@@ -102,9 +116,9 @@ function reduceAssistant(message: AssistantMessage, event: SseEvent): AssistantM
             },
       };
     case "done":
-      return { ...message, done: event.data, streaming: false };
+      return settleRunningStates({ ...message, done: event.data, streaming: false });
     case "error":
-      return { ...message, error: event.data, streaming: false };
+      return settleRunningStates({ ...message, error: event.data, streaming: false });
     default:
       return message;
   }
@@ -114,9 +128,13 @@ export function applyEvent(session: Session, messageId: string, event: SseEvent)
   let snapshot = session.snapshot;
   const messages: ChatMessage[] = session.messages.map((message) => {
     if (message.id !== messageId || message.role !== "assistant") return message;
-    const next = reduceAssistant(message, event);
+    let next = reduceAssistant(message, event);
     if (event.event === "tool_end" && event.data.summary) {
       snapshot = mergeToolSummary(snapshot, event.data.tool, event.data.summary);
+      next = {
+        ...next,
+        snapshot: mergeToolSummary(next.snapshot ?? emptySnapshot(), event.data.tool, event.data.summary),
+      };
     }
     return next;
   });
@@ -168,7 +186,7 @@ export function finishStreaming(session: Session, messageId: string): Session {
       const approval = message.approval?.submitting
         ? { ...message.approval, submitting: false }
         : message.approval;
-      return { ...message, streaming: false, approval };
+      return settleRunningStates({ ...message, streaming: false, approval });
     }),
   };
 }

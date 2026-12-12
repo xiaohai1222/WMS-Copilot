@@ -81,7 +81,7 @@ CODE_CHAT_TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "properties": {
                     "query": {"type": "string", "description": "要搜索的符号名、函数名、类名或关键词"},
                     "repo_id": {"type": "integer", "description": "可选：限定搜索的目标仓库 ID"},
-                    "limit": {"type": "integer", "description": "可选：返回匹配条数上限"},
+                    "max_results": {"type": "integer", "description": "可选：返回匹配条数上限"},
                 },
                 "required": ["query"],
                 "additionalProperties": False,
@@ -97,11 +97,11 @@ CODE_CHAT_TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "repo_id": {"type": "integer", "description": "目标仓库 ID"},
-                    "file_path": {"type": "string", "description": "仓库内相对文件路径"},
-                    "start_line": {"type": "integer", "description": "可选：起始行号（从 1 开始）"},
-                    "end_line": {"type": "integer", "description": "可选：结束行号"},
+                    "rel_path": {"type": "string", "description": "仓库内相对文件路径"},
+                    "start_line": {"type": "integer", "description": "起始行号（从 1 开始）"},
+                    "end_line": {"type": "integer", "description": "结束行号"},
                 },
-                "required": ["repo_id", "file_path"],
+                "required": ["repo_id", "rel_path", "start_line", "end_line"],
                 "additionalProperties": False,
             },
         },
@@ -115,6 +115,7 @@ CODE_CHAT_TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "symbol": {"type": "string"},
+                    "max_repos": {"type": "integer"},
                     "max_hits_per_repo": {"type": "integer"},
                 },
                 "required": ["symbol"],
@@ -141,6 +142,28 @@ CODE_CHAT_TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
 ]
+
+
+def _normalize_code_tool_args(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """将历史别名参数对齐 MCP 真实签名，并为缺行号的 read_code_slice 补默认区间。"""
+    args = dict(arguments)
+    if "rel_path" not in args and "file_path" in args:
+        args["rel_path"] = args.pop("file_path")
+    elif "file_path" in args:
+        args.pop("file_path")
+    if "max_results" not in args and "limit" in args:
+        args["max_results"] = args.pop("limit")
+    elif "limit" in args:
+        args.pop("limit")
+    if tool_name == "read_code_slice":
+        has_start = "start_line" in args
+        has_end = "end_line" in args
+        if not has_start and not has_end:
+            args["start_line"] = 1
+            args["end_line"] = 150
+        elif has_start and not has_end:
+            args["end_line"] = int(args["start_line"]) + 149
+    return args
 
 
 class MCPToolsetClient:
@@ -300,7 +323,11 @@ class MCPToolsetClient:
     async def call_code_tool(self, tool_name: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], int]:
         if tool_name not in CODE_TOOLS:
             raise PermissionError("工具不在代码工具白名单内")
-        return await self._call_trusted_tool(tool_name, arguments, timeout_seconds=30.0)
+        return await self._call_trusted_tool(
+            tool_name,
+            _normalize_code_tool_args(tool_name, arguments),
+            timeout_seconds=30.0,
+        )
 
     async def _call_tool(
         self, tool_name: str, arguments: dict[str, Any], http_client: httpx.AsyncClient,

@@ -5,10 +5,23 @@ import pytest
 from langchain_core.messages import AIMessage
 
 from wms_agent.graph import nodes
-from wms_agent.mcp_client import CODE_CHAT_TOOL_SCHEMAS, CODE_READ_TOOLS
+from wms_agent.mcp_client import (
+    CODE_CHAT_TOOL_SCHEMAS,
+    CODE_READ_TOOLS,
+    MCPToolsetClient,
+    _normalize_code_tool_args,
+)
 
 
 TRACE_TOOL = "trace_cross_repo_flow"
+
+# 契约 C9：与 MCP server.py 真实签名对齐的参数名集合（不含 workspace_id / ctx）
+_MCP_CODE_TOOL_PARAM_NAMES = {
+    "search_code_symbol": {"query", "repo_id", "max_results"},
+    "read_code_slice": {"repo_id", "rel_path", "start_line", "end_line"},
+    "locate_symbol_definition": {"symbol_name", "repo_id", "max_definitions", "body_lines"},
+    "trace_cross_repo_flow": {"symbol", "max_repos", "max_hits_per_repo"},
+}
 
 
 @pytest.fixture
@@ -25,6 +38,80 @@ def diagnosis(monkeypatch):
     return repos, llm
 
 
+def test_code_chat_tool_schemas_match_mcp_signatures():
+    schema_by_name = {
+        entry["function"]["name"]: entry["function"]["parameters"]
+        for entry in CODE_CHAT_TOOL_SCHEMAS
+    }
+    assert set(schema_by_name) == set(_MCP_CODE_TOOL_PARAM_NAMES)
+    for tool_name, expected_params in _MCP_CODE_TOOL_PARAM_NAMES.items():
+        params = schema_by_name[tool_name]
+        assert set(params["properties"]) == expected_params
+    read_slice = schema_by_name["read_code_slice"]
+    assert set(read_slice["required"]) == {"repo_id", "rel_path", "start_line", "end_line"}
+
+
+def test_call_code_tool_alias_fallback():
+    assert _normalize_code_tool_args(
+        "search_code_symbol", {"query": "x", "limit": 3}
+    ) == {"query": "x", "max_results": 3}
+    assert _normalize_code_tool_args(
+        "read_code_slice", {"repo_id": 1, "file_path": "src/A.java"}
+    ) == {"repo_id": 1, "rel_path": "src/A.java", "start_line": 1, "end_line": 150}
+    assert _normalize_code_tool_args(
+        "read_code_slice", {"repo_id": 1, "rel_path": "src/A.java", "start_line": 20}
+    ) == {"repo_id": 1, "rel_path": "src/A.java", "start_line": 20, "end_line": 169}
+
+
+@pytest.mark.asyncio
+async def test_call_code_tool_forwards_normalized_args(monkeypatch):
+    client = MCPToolsetClient(mcp_url="http://127.0.0.1:8101/mcp", internal_token="test-token")
+    captured: list[tuple[str, dict]] = []
+
+    async def fake_trusted(tool_name: str, arguments: dict, *, timeout_seconds: float):
+        captured.append((tool_name, dict(arguments)))
+        return {"ok": True}, 1
+
+    monkeypatch.setattr(client, "_call_trusted_tool", fake_trusted)
+
+    await client.call_code_tool(
+        "search_code_symbol",
+        {"workspace_id": 1, "query": "OrderService", "limit": 5},
+    )
+    await client.call_code_tool(
+        "read_code_slice",
+        {"workspace_id": 1, "repo_id": 7, "file_path": "a/Order.java"},
+    )
+    await client.call_code_tool(
+        "read_code_slice",
+        {"workspace_id": 1, "repo_id": 7, "rel_path": "b/X.java", "start_line": 10},
+    )
+
+    assert captured == [
+        ("search_code_symbol", {"workspace_id": 1, "query": "OrderService", "max_results": 5}),
+        (
+            "read_code_slice",
+            {
+                "workspace_id": 1,
+                "repo_id": 7,
+                "rel_path": "a/Order.java",
+                "start_line": 1,
+                "end_line": 150,
+            },
+        ),
+        (
+            "read_code_slice",
+            {
+                "workspace_id": 1,
+                "repo_id": 7,
+                "rel_path": "b/X.java",
+                "start_line": 10,
+                "end_line": 159,
+            },
+        ),
+    ]
+
+
 def test_trace_cross_repo_flow_schema():
     assert TRACE_TOOL in CODE_READ_TOOLS
     schema = next(
@@ -35,12 +122,13 @@ def test_trace_cross_repo_flow_schema():
     assert schema["required"] == ["symbol"]
     assert {name: value["type"] for name, value in schema["properties"].items()} == {
         "symbol": "string",
+        "max_repos": "integer",
         "max_hits_per_repo": "integer",
     }
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("has_repos", "max_steps"), [(False, 4), (True, 8)])
+@pytest.mark.parametrize(("has_repos", "max_steps"), [(False, 4), (True, 10)])
 async def test_diagnosis_round_limit_and_rag_prefetch(monkeypatch, diagnosis, has_repos, max_steps):
     repos, llm = diagnosis
     if has_repos:
@@ -66,9 +154,9 @@ async def test_diagnosis_round_limit_and_rag_prefetch(monkeypatch, diagnosis, ha
     }
 
     assert llm.ainvoke.await_count == tool.await_count == max_steps
-    assert [entry.kwargs["query"] for entry in prefetch.call_args_list] == [
-        str(step) for step in range(1, max_steps)
-    ]
+    # 挂仓/挂库场景关闭 RAG prefetch，避免与真实数据源排查抢窗口
+    expected_prefetch = [] if has_repos else [str(step) for step in range(1, max_steps)]
+    assert [entry.kwargs["query"] for entry in prefetch.call_args_list] == expected_prefetch
     schemas = llm.bind_tools.call_args.args[0]
     assert (TRACE_TOOL in [entry["function"]["name"] for entry in schemas]) == has_repos
     prompt = llm.ainvoke.call_args.args[0][0].content
@@ -85,8 +173,8 @@ async def test_diagnosis_preserves_cross_repo_trace_and_both_slices(monkeypatch,
     repos, llm = diagnosis
     repos.return_value = [{"id": 7, "name": "orders"}, {"id": 8, "name": "jobs"}]
     trace_args = {"symbol": "dispatch_order", "max_hits_per_repo": 2}
-    first_slice = {"repo_id": 7, "file_path": "dispatch.py", "start_line": 2, "end_line": 8}
-    second_slice = {"repo_id": 8, "file_path": "jobs.py", "start_line": 4, "end_line": 9}
+    first_slice = {"repo_id": 7, "rel_path": "dispatch.py", "start_line": 2, "end_line": 8}
+    second_slice = {"repo_id": 8, "rel_path": "jobs.py", "start_line": 4, "end_line": 9}
     llm.ainvoke.side_effect = [
         AIMessage(content="", tool_calls=[{"name": TRACE_TOOL, "args": trace_args, "id": "trace"}]),
         AIMessage(
@@ -354,7 +442,8 @@ async def test_operator_role_hides_repos_and_scrubs_repo_and_system_terms(monkey
     )
     assert "运营 → 客服 → 技术" in captured_prompts["system"]
     assert "运营自查" in captured_prompts["system"]
-    assert "客服参考回复" in captured_prompts["system"]
+    assert "联系客服跟进" in captured_prompts["system"]
+    assert "客服参考回复" not in captured_prompts["system"]
 
     answer = result["final_answer"]
     for forbidden in (
@@ -402,8 +491,11 @@ def test_app_chat_event_data_operator_tool_labels():
             "operator",
         )
         assert end_ev["display_label"] == f"已{action}"
-        assert end_ev["summary"] == {"ok": True}
+        if tool_name == "safe_readonly_query":
+            assert end_ev["summary"] == {"ok": True, "row_count": 0, "rows": []}
+        else:
+            assert end_ev["summary"] == {"ok": True}
 
     raw = {"call_id": "c2", "tool": "get_order_detail", "args": {"order_no": "CB1"}}
-    assert _chat_event_data("tool_start", raw, "developer") is raw
-    assert _chat_event_data("tool_start", raw, "admin") is raw
+    assert _chat_event_data("tool_start", raw, "developer") == {**raw, "hidden_details": False}
+    assert _chat_event_data("tool_start", raw, "admin") == {**raw, "hidden_details": False}

@@ -24,6 +24,8 @@ DEFAULT_IGNORE_DIRS = frozenset(
         ".git",
         ".svn",
         ".idea",
+        ".metadata",
+        ".settings",
         ".vscode",
         "node_modules",
         "target",
@@ -38,6 +40,10 @@ DEFAULT_IGNORE_DIRS = frozenset(
 )
 DEFAULT_IGNORE_FILE_GLOBS = (
     "*.min.js",
+    "app.*.js",
+    "chunk-*.js",
+    "*.bundle.js",
+    "*.index",
     "*.map",
     "*.jar",
     "*.class",
@@ -57,8 +63,8 @@ SENSITIVE_FILE_GLOBS = (
     "*password*",
 )
 
-MAX_FILE_SIZE_BYTES = 512 * 1024
-SEARCH_TIMEOUT_SECONDS = 5.0
+MAX_FILE_SIZE_BYTES = 4 * 1024 * 1024
+SEARCH_TIMEOUT_SECONDS = 12.0
 MAX_SEARCH_RESULTS = 30
 MAX_PREVIEW_CHARS = 180
 MAX_SLICE_LINES = 150
@@ -382,7 +388,7 @@ def _search_repo_with_rg(
     *,
     fallback_on_error: bool = False,
 ) -> tuple[list[dict[str, Any]], bool]:
-    """使用 rg 在单个仓库中检索（5 秒超时保护）。"""
+    """使用 rg 在单个仓库中检索（遵守检索截止时间保护）。"""
     cmd = [
         rg_bin,
         "--no-config",
@@ -395,7 +401,7 @@ def _search_repo_with_rg(
         "--no-ignore",
         "--hidden",
         "--max-filesize",
-        "512K",
+        str(MAX_FILE_SIZE_BYTES),
         "--max-count",
         str(remaining_limit + 1),
         *_build_rg_exclude_globs(extra_patterns),
@@ -511,7 +517,7 @@ def _search_repo_python(
     remaining_limit: int,
     deadline: float,
 ) -> tuple[list[dict[str, Any]], bool]:
-    """无 rg 时降级使用 Python 遍历单个仓库（5 秒超时，跳过 >512KB 与二进制文件）。"""
+    """无 rg 时降级使用 Python 遍历单个仓库（遵守检索截止时间，跳过 >4 MB 与二进制文件）。"""
     query_lower = query.lower()
     matches: list[dict[str, Any]] = []
     truncated = False
@@ -579,64 +585,54 @@ def _search_sync(
     rg_bin = shutil.which("rg")
     git_bin = shutil.which("git") if not any(char in query for char in "\x00\r\n") else None
     engine = "rg" if rg_bin else "git_grep" if git_bin else "python"
-    deadline = monotonic() + SEARCH_TIMEOUT_SECONDS
-    all_matches: list[dict[str, Any]] = []
-    truncated = False
 
-    for repo in repos:
-        remaining_time = deadline - monotonic()
-        if remaining_time <= 0:
-            truncated = True
-            break
-
+    def search_one(repo: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, str]:
+        deadline = monotonic() + SEARCH_TIMEOUT_SECONDS
         root = Path(str(repo.get("root_path", "")))
         if not root.is_dir():
-            continue
-
-        extra_patterns = _parse_ignore_patterns(repo.get("ignore_patterns"))
-        remaining_limit = max_results - len(all_matches)
-        if remaining_limit <= 0:
-            truncated = True
-            break
-
-        repo_matches = None
+            return [], False, engine
+        patterns = _parse_ignore_patterns(repo.get("ignore_patterns"))
         if rg_bin:
-            engine = "rg"
             try:
-                repo_matches, repo_truncated = _search_repo_with_rg(
-                    rg_bin, repo, root, query, extra_patterns, remaining_limit, remaining_time,
+                hits, cut = _search_repo_with_rg(
+                    rg_bin, repo, root, query, patterns, max_results, SEARCH_TIMEOUT_SECONDS,
                     fallback_on_error=True,
                 )
+                return hits, cut, "rg"
             except subprocess.TimeoutExpired:
-                truncated = True
-                break
+                return [], True, "rg"
             except (OSError, subprocess.SubprocessError):
                 pass
-        if repo_matches is None and git_bin:
-            remaining_time = deadline - monotonic()
-            if remaining_time <= 0:
-                truncated = True
-                break
-            engine = "git_grep"
+        if git_bin:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return [], True, engine
             try:
-                repo_matches, repo_truncated = _search_repo_with_git_grep(
-                    git_bin, repo, root, query, extra_patterns, remaining_limit, remaining_time,
+                hits, cut = _search_repo_with_git_grep(
+                    git_bin, repo, root, query, patterns, max_results, remaining,
                 )
+                return hits, cut, "git_grep"
             except (OSError, subprocess.SubprocessError):
                 pass
-        if repo_matches is None:
-            engine = "python"
-            repo_matches, repo_truncated = _search_repo_python(
-                repo, root, query, extra_patterns, remaining_limit, deadline
-            )
+        hits, cut = _search_repo_python(repo, root, query, patterns, max_results, deadline)
+        return hits, cut, "python"
 
-        all_matches.extend(repo_matches)
-        if repo_truncated:
-            truncated = True
-        if len(all_matches) >= max_results and repo_truncated:
+    if not repos:
+        return [], False, engine
+    if len(repos) == 1:
+        return search_one(repos[0])
+
+    with ThreadPoolExecutor(max_workers=min(len(repos), 6)) as pool:
+        scans = list(pool.map(search_one, repos))
+
+    quota = max(2, max_results // len(repos))
+    matches = [hit for hits, _, _ in scans for hit in hits[:quota]]
+    for hits, _, _ in scans:
+        if len(matches) >= max_results:
             break
-
-    return all_matches[:max_results], truncated, engine
+        matches.extend(hits[quota:quota + max_results - len(matches)])
+    truncated = any(cut for _, cut, _ in scans) or sum(len(hits) for hits, _, _ in scans) > max_results
+    return matches[:max_results], truncated, scans[-1][2]
 
 
 async def _active_repos(workspace_id: int, repo_id: int | None) -> list[dict[str, Any]]:
@@ -708,7 +704,7 @@ def _read_slice_sync(
             return {
                 "ok": False,
                 "error_code": "FILE_TOO_LARGE",
-                "message": "文件超过 512KB 读取限制",
+                "message": "文件超过 4 MB 读取限制",
             }
     except OSError:
         return {
@@ -888,7 +884,7 @@ def _locate_definitions_sync(
     candidates = []
     engine = "none"
     for repo in repos:
-        hits, _, engine = _search_sync([repo], target_name, 60)
+        hits, _, engine = _search_sync([repo], target_name, 400)
         root = Path(str(repo["root_path"]))
         ignore_patterns = _parse_ignore_patterns(repo.get("ignore_patterns"))
         files: dict[str, list[str]] = {}

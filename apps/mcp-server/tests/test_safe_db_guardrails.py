@@ -906,6 +906,41 @@ async def test_g6_statically_rejected_sql_does_not_consume_budget(monkeypatch):
     assert (await safe_db.safe_readonly_query(1, 7, GOOD_SQL, thread_id="turn-C"))["ok"] is True
 
 
+async def test_g6_cache_hit_does_not_consume_budget(monkeypatch):
+    """缓存命中不扣单轮额度：6 次未命中打满额度后，重复 SQL 命中仍成功。"""
+    harness = Harness(monkeypatch, make_datasource(), OK_RESULT)
+    for index in range(6):
+        sql = f"SELECT order_no FROM wms_orders WHERE order_no = 'SOc{index}' LIMIT 10"
+        result = await safe_db.safe_readonly_query(1, 7, sql, thread_id="turn-cache")
+        assert result["ok"] is True and result["cached"] is False
+    # 额度已满（6/6）；同 SQL 缓存命中仍应成功且不扣次
+    cached = await safe_db.safe_readonly_query(
+        1, 7, "SELECT order_no FROM wms_orders WHERE order_no = 'SOc0' LIMIT 10", thread_id="turn-cache",
+    )
+    assert cached["ok"] is True and cached["cached"] is True
+    assert harness.run_calls == 6
+    # 未命中新 SQL 才触发 G6
+    blocked = await safe_db.safe_readonly_query(
+        1, 7, "SELECT order_no FROM wms_orders WHERE order_no = 'SOc99' LIMIT 10", thread_id="turn-cache",
+    )
+    assert blocked["ok"] is False and blocked["guardrail_code"] == "G6_TURN_BUDGET_EXCEEDED"
+    assert harness.run_calls == 6
+
+
+def test_g6_budget_resets_after_300s_window(monkeypatch):
+    """超过 300 秒窗口后额度重置（用 monkeypatch 替换 monotonic）。"""
+    clock = {"now": 1_000.0}
+    monkeypatch.setattr(safe_db, "monotonic", lambda: clock["now"])
+    for _ in range(6):
+        safe_db._charge_turn(1, "turn-window")
+    with pytest.raises(GuardrailError) as info:
+        safe_db._charge_turn(1, "turn-window")
+    assert info.value.code == "G6_TURN_BUDGET_EXCEEDED"
+    clock["now"] += 301.0
+    safe_db._charge_turn(1, "turn-window")
+    assert safe_db._turns[(1, "turn-window")][1] == 1
+
+
 # ---------------------------------------------------------------- G7 缓存
 
 

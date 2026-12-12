@@ -17,7 +17,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from langchain_core.messages import AIMessage, HumanMessage
-from langgraph.types import Command
+from langgraph.types import Command, Overwrite
 
 from wms_agent.api.auth import (
     AuthenticatedUser,
@@ -75,12 +75,31 @@ _OPERATOR_TOOL_LABELS: dict[str, str] = {
     "get_logistics_tracking": "查询物流轨迹",
     "get_inventory_ledger": "核对库存流水",
     "list_related_tickets": "查询关联工单",
+    "create_compensation_ticket": "提交处理工单",
+    "trigger_track_resync": "同步物流轨迹",
 }
 
 
+def _timeline_row(row: dict[str, Any]) -> dict[str, str | None]:
+    def first(*keys: str) -> str | None:
+        for key in keys:
+            if row.get(key) is not None:
+                return str(row[key])
+        return None
+
+    content = first("content", "remark", "message")
+    return {
+        "time": first("operTime", "createTime", "create_time", "updateTime", "update_time", "time"),
+        "title": first("title", "action", "status"),
+        "content": content[:200] if content else content,
+    }
+
+
 def _chat_event_data(event: str, data: dict[str, Any], role: str) -> dict[str, Any]:
-    if role in ("admin", "developer", "support") or event not in ("tool_start", "tool_end"):
+    if event not in ("tool_start", "tool_end"):
         return data
+    if role in ("admin", "developer", "support"):
+        return {**data, "hidden_details": False}
     tool_name = str(data.get("tool") or "")
     action = _OPERATOR_TOOL_LABELS.get(tool_name, "核查业务信息")
     visible = {
@@ -92,7 +111,24 @@ def _chat_event_data(event: str, data: dict[str, Any], role: str) -> dict[str, A
     }
     if event == "tool_end":
         visible["duration_ms"] = data.get("duration_ms", 0)
-        visible["summary"] = {"ok": (data.get("summary") or {}).get("ok") is True}
+        source = data.get("summary") or {}
+        summary: dict[str, Any] = {"ok": source.get("ok") is True}
+        if tool_name == "safe_readonly_query":
+            rows = source.get("rows") or []
+            count = source.get("row_count")
+            summary["row_count"] = count if isinstance(count, int) else len(rows)
+            summary["rows"] = [_timeline_row(row) for row in rows[:20] if isinstance(row, dict)]
+        elif tool_name == "create_compensation_ticket" and summary["ok"] and isinstance(source.get("ticket"), dict):
+            # 运营审批建单成功后需在前端展示工单卡片：仅保留业务可读字段
+            summary["ticket"] = {
+                key: source["ticket"][key]
+                for key in ("ticket_no", "order_no", "tenant_code", "ticket_type", "amount_cny", "amount", "reason", "status")
+                if key in source["ticket"]
+            }
+        elif tool_name in ("create_compensation_ticket", "trigger_track_resync") and not summary["ok"]:
+            if isinstance(source.get("message"), str):
+                summary["message"] = source["message"]
+        visible["summary"] = summary
     return visible
 
 
@@ -415,6 +451,9 @@ def create_app() -> FastAPI:
                     pending_interrupts.append(getattr(intr, "value", intr))
 
         dialog_messages = _extract_dialog_messages(values.get("messages"))
+        role = current_user.role if current_user else "operator"
+        citation_keys = ("index", "chunk_id", "doc_title", "section", "snippet", "highlight")
+        trace_keys = ("call_id", "tool", "args", "duration_ms", "summary")
         return {
             "thread_id": thread_id,
             "exists": bool(values) or thread_meta is not None,
@@ -429,6 +468,14 @@ def create_app() -> FastAPI:
             "pending_action": values.get("pending_action"),
             "execution_result": values.get("execution_result"),
             "citations_count": len(values.get("citations") or []),
+            "citations": [
+                {key: citation.get(key) for key in citation_keys}
+                for citation in values.get("citations") or []
+            ],
+            "tool_traces": [
+                _chat_event_data("tool_end", {key: trace.get(key) for key in trace_keys}, role)
+                for trace in values.get("tool_traces") or []
+            ],
             "usage": values.get("usage") or {"prompt_tokens": 0, "completion_tokens": 0},
         }
 
@@ -512,6 +559,9 @@ def create_app() -> FastAPI:
 
             initial_state: dict[str, Any] = {
                 "messages": [HumanMessage(content=req.message)],
+                # 新提问覆盖跨节点累积的轨迹，审批续跑仍沿用本轮状态。
+                "tool_traces": Overwrite([]),
+                "citations": [],
                 "thread_id": thread_id,
                 "user_query": req.message,
                 "retrieval_mode": retrieval_mode,

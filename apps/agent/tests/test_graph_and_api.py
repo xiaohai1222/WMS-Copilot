@@ -10,12 +10,15 @@ import time
 import uuid
 from collections.abc import Generator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 
-from wms_agent.api.app import create_app
+from wms_agent.api.app import _chat_event_data, create_app, get_optional_chat_user
+from wms_agent.api.routes_v2 import list_all_workspaces
 from wms_agent.config import REPO_ROOT
 from wms_agent.db import db
 from wms_agent.graph.builder import reset_compiled_graph
@@ -116,14 +119,71 @@ def cleanup_hitl_artifacts() -> Generator[tuple[list[str], list[str]], None, Non
                 )
             for tid in thread_ids:
                 cur.execute("DELETE FROM compensation_tickets WHERE thread_id = %s", (tid,))
+                cur.execute("DELETE FROM query_analytics_logs WHERE thread_id = %s", (tid,))
+                cur.execute("DELETE FROM db_query_audit_logs WHERE thread_id = %s", (tid,))
+                cur.execute("DELETE FROM resolved_cases WHERE source_thread_id = %s", (tid,))
+                cur.execute("DELETE FROM chat_threads WHERE thread_id = %s", (tid,))
         conn.commit()
 
     saver = checkpointer_manager.get_saver()
     for tid in thread_ids:
-        try:
-            saver.delete_thread(tid)
-        except Exception:
-            pass
+        saver.delete_thread(tid)
+
+
+@pytest.fixture
+def query_trace() -> dict[str, Any]:
+    row = {"operTime": "10:30", "action": "入库", "remark": "验" * 210, "id": 42, "operId": 5}
+    return {
+        "call_id": "call-1", "tool": "safe_readonly_query", "duration_ms": 12,
+        "args": {"sql": "SELECT 1"},
+        "summary": {"ok": True, "row_count": 25, "rows": [row] * 25, "datasource_name": "demo"},
+    }
+
+
+def test_query_timeline(query_trace: dict[str, Any]) -> None:
+    result = _chat_event_data("tool_end", query_trace, "operator")
+    assert result["hidden_details"] is True
+    assert result["args"] == {}
+    assert result["summary"] == {
+        "ok": True, "row_count": 25,
+        "rows": [{"time": "10:30", "title": "入库", "content": "验" * 200}] * 20,
+    }
+
+
+@pytest.mark.parametrize("event", ["tool_start", "tool_end"])
+def test_support_tool_details(event: str, query_trace: dict[str, Any]) -> None:
+    assert _chat_event_data(event, query_trace, "support") == {**query_trace, "hidden_details": False}
+
+
+@pytest.mark.asyncio
+async def test_operator_history(monkeypatch: pytest.MonkeyPatch, query_trace: dict[str, Any]) -> None:
+    app = create_app()
+    app.dependency_overrides[get_optional_chat_user] = lambda: SimpleNamespace(id=1, role="operator")
+    meta = {"title": "入库", "workspace_id": 1}
+    monkeypatch.setattr("wms_agent.api.app.ensure_thread_access", AsyncMock(return_value=meta))
+    citation = dict(index=1, chunk_id="demo", doc_title="入库", section="1", snippet="验货", highlight="验")
+    snapshot = SimpleNamespace(next=(), values={"citations": [citation], "tool_traces": [query_trace]})
+    graph = SimpleNamespace(aget_state=AsyncMock(return_value=snapshot))
+    monkeypatch.setattr("wms_agent.api.app.get_compiled_graph", lambda: graph)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/api/threads/demo/state")
+    assert response.status_code == 200
+    assert response.json()["citations"] == [citation]
+    assert response.json()["tool_traces"] == [_chat_event_data("tool_end", query_trace, "operator")]
+
+
+@pytest.mark.asyncio
+async def test_workspace_source_flag() -> None:
+    workspaces = await list_all_workspaces()
+    assert workspaces
+    for workspace in workspaces:
+        expected = await db.fetch_one(
+            """SELECT EXISTS (SELECT 1 FROM workspace_repos WHERE workspace_id = %s AND is_active)
+                   OR EXISTS (SELECT 1 FROM workspace_datasources WHERE workspace_id = %s AND is_active)
+                   AS active""",
+            (workspace["id"], workspace["id"]),
+        )
+        assert workspace["has_real_sources"] is expected["active"]
 
 
 @pytest.mark.asyncio
@@ -201,7 +261,14 @@ async def test_readonly_diagnose_does_not_interrupt_and_matches_eval_contract(
         assert "幂等键" not in answer
 
 
+@pytest.fixture
+def demo_workspace() -> Generator[None, None, None]:
+    with patch("wms_agent.graph.nodes._workspace_has_real_sources", return_value=False):
+        yield
+
+
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("demo_workspace")
 async def test_rule_only_skips_mcp_tools(
     live_mcp_server: str, cleanup_hitl_artifacts: tuple[list[str], list[str]]
 ) -> None:
@@ -221,13 +288,13 @@ async def test_rule_only_skips_mcp_tools(
         events = _parse_sse_text(resp.text)
         event_names = [e for e, _ in events]
 
+        done_data = next(d for e, d in events if e == "done")
+        thread_ids.append(done_data["thread_id"])
+
         assert "tool_start" not in event_names, "纯规则咨询不应调用业务 MCP 工具"
         assert "citations" in event_names
         assert "done" in event_names
         assert "interrupt_approval" not in event_names
-
-        done_data = next(d for e, d in events if e == "done")
-        thread_ids.append(done_data["thread_id"])
 
         answer = "".join(d["content"] for e, d in events if e == "token")
         assert "300" in answer
@@ -241,12 +308,13 @@ async def test_rule_only_skips_mcp_tools(
         assert wf_resp.status_code == 200
         wf_events = _parse_sse_text(wf_resp.text)
         wf_names = [e for e, _ in wf_events]
-        assert "tool_start" not in wf_names, "纯流程咨询不应调用包括日志在内的任何 MCP 工具"
-        assert "done" in wf_names
         wf_done = next(d for e, d in wf_events if e == "done")
         thread_ids.append(wf_done["thread_id"])
+        assert "tool_start" not in wf_names, "纯流程咨询不应调用包括日志在内的任何 MCP 工具"
+        assert "done" in wf_names
         wf_answer = "".join(d["content"] for e, d in wf_events if e == "token")
-        assert "wms-exe" in wf_answer
+        assert "待审核" in wf_answer or "面单" in wf_answer
+        assert "wms-exe" not in wf_answer
         assert "create_compensation_ticket" not in wf_answer
 
 
@@ -352,15 +420,17 @@ async def test_hitl_interrupt_restart_recovery_auth_and_approve(
         assert len(write_ends) == 1
         summary = write_ends[0]["summary"]
         assert summary["ok"] is True
-        ticket = summary["ticket"]
-        ticket_nos.append(ticket["ticket_no"])
+        # 运营建单成功后保留业务可读工单字段（前端工单卡片依赖），但不泄露审批人等内部字段
+        assert summary["ticket"]["ticket_no"]
+        assert "approved_by" not in summary["ticket"]
 
         # 核查数据库真实落库记录：approved_by 必须是网关可信主体，绝不是客户端伪造的 evil_hacker
         db_row = await db.fetch_one(
-            "SELECT ticket_no, approved_by, amount_cny, thread_id FROM compensation_tickets WHERE ticket_no = %s",
-            (ticket["ticket_no"],),
+            "SELECT ticket_no, approved_by, amount_cny, thread_id FROM compensation_tickets WHERE thread_id = %s",
+            (tid,),
         )
         assert db_row is not None
+        ticket_nos.append(db_row["ticket_no"])
         assert db_row["approved_by"] == "finance_lead_zhang"
         assert db_row["thread_id"] == tid
         assert float(db_row["amount_cny"]) == 1.5
@@ -449,7 +519,7 @@ async def test_ops_troubleshooting_uses_logs_and_plain_chinese(
         assert answer.startswith(">"), f"首段应为引用块核心结论，实际开头: {answer[:80]}"
         assert "## " in answer
         assert "<div" not in answer.lower() and "<span" not in answer.lower() and "<table" not in answer.lower()
-        assert "wms-exe" in answer
+        assert "wms-exe" not in answer
         assert "create_compensation_ticket" not in answer
         assert "get_operation_logs" not in answer
         assert "PENDING_AUDIT" not in answer

@@ -2,20 +2,28 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import get_args
+from unittest.mock import Mock
 
 import pytest
+from langchain_core.messages import AIMessage, HumanMessage
 
 from wms_agent.api.app import _chat_event_data
 from wms_agent.api.schemas import UserRole
 from wms_agent.graph.builder import _route_after_router
 from wms_agent.graph.nodes import (
     _DEVELOPER_SYNTHESIS_RULE,
+    _OPERATOR_RETRY_ANSWER,
     _OPERATOR_SYNTHESIS_RULE,
     _SUPPORT_SYNTHESIS_RULE,
+    _SYNTHESIS_COMMON_BASE,
+    _SYNTHESIS_EVIDENCE_RULE,
     _TECHNICAL_SYNTHESIS_RULE,
     _check_missing_tenant_prompt,
+    _flush_operator_line_buffer,
     detect_route_intent,
+    rag_node,
     router_node,
+    synthesize_node,
 )
 from wms_agent.migrations import DEFAULT_DEMO_USERS
 
@@ -42,7 +50,7 @@ def test_user_role_literal_and_sse_masking() -> None:
     assert set(get_args(UserRole)) == {"operator", "support", "developer", "admin"}
     raw = {"call_id": "c1", "tool": "search_code_symbol", "args": {"symbol": "OrderService"}}
     for role in ("admin", "developer", "support"):
-        assert _chat_event_data("tool_start", raw, role) == raw
+        assert _chat_event_data("tool_start", raw, role) == {**raw, "hidden_details": False}
     masked = _chat_event_data("tool_start", raw, "operator")
     assert masked["hidden_details"] is True
     assert masked["args"] == {}
@@ -91,8 +99,431 @@ async def test_router_node_and_builder_short_circuit() -> None:
 def test_synthesis_rules_and_alias() -> None:
     assert _TECHNICAL_SYNTHESIS_RULE == _DEVELOPER_SYNTHESIS_RULE
     assert "严禁直接向运营承认系统缺陷" in _OPERATOR_SYNTHESIS_RULE
+    assert "客服参考回复" not in _OPERATOR_SYNTHESIS_RULE
+    assert "**联系客服跟进**" in _OPERATOR_SYNTHESIS_RULE
+    assert "关键业务节点记录" in _OPERATOR_SYNTHESIS_RULE
+    assert "绝不暴露表名、英文字段名、SQL 或系统模块名" in _OPERATOR_SYNTHESIS_RULE
     assert "## 内部排查结论" in _SUPPORT_SYNTHESIS_RULE
     assert "## 对运营/卖家回复话术" in _SUPPORT_SYNTHESIS_RULE
     assert "## 转研发排查单" in _SUPPORT_SYNTHESIS_RULE
     assert "## 关键库表与日志证据" in _DEVELOPER_SYNTHESIS_RULE
     assert "## 代码分支与根因判断" in _DEVELOPER_SYNTHESIS_RULE
+    assert "_diagnose_step_limit_reached" in _DEVELOPER_SYNTHESIS_RULE
+    assert "本轮已查完可用步数，以下线索待人工补查" in _DEVELOPER_SYNTHESIS_RULE
+    assert "本轮已查完可用步数，以下线索待人工补查" in _TECHNICAL_SYNTHESIS_RULE
+
+
+@pytest.mark.asyncio
+async def test_rag_node_filters_internal_citations_for_operator(monkeypatch) -> None:
+    """运营过滤内部架构/排障手册类引用并重排 index；客服/研发完整保留。"""
+    from wms_agent.graph import nodes
+
+    class FakeChunk:
+        def __init__(
+            self,
+            *,
+            index: int,
+            chunk_uid: str,
+            doc_title: str,
+            section_title: str,
+            parent_content: str,
+        ) -> None:
+            self.index = index
+            self.chunk_uid = chunk_uid
+            self.doc_title = doc_title
+            self.section_title = section_title
+            self.parent_content = parent_content
+            self.child_content = parent_content[:20]
+            self.char_start = 0
+            self.char_end = 20
+            self.retrieval_mode = "hybrid_rerank"
+            self.rerank_applied = True
+
+    fake_chunks = [
+        FakeChunk(
+            index=1,
+            chunk_uid="c1",
+            doc_title="跨境云仓业务流程与后台服务模块排障定位手册",
+            section_title="接口收单网关服务（wms-api）",
+            parent_content="优先排查 wms-api / wms-exe 校验点",
+        ),
+        FakeChunk(
+            index=2,
+            chunk_uid="c2",
+            doc_title="运费计费与包材费规则",
+            section_title="包材费重复扣费处理",
+            parent_content="同一订单重复扣包材费时应合并净差额调账",
+        ),
+        FakeChunk(
+            index=3,
+            chunk_uid="c3",
+            doc_title="客服协作规范",
+            section_title="面向仓库与客服的沟通原则",
+            parent_content="对内可指明后台模块，对外使用业务话术",
+        ),
+        FakeChunk(
+            index=4,
+            chunk_uid="c4",
+            doc_title="物流超期赔付规则",
+            section_title="超期未上网赔付公式",
+            parent_content="按承运商与延误天数计算赔付上限",
+        ),
+    ]
+
+    async def fake_search(*, query, mode, top_n=4):
+        return fake_chunks
+
+    emitted: list[tuple[str, dict]] = []
+    monkeypatch.setattr(nodes.retriever, "search", fake_search)
+    monkeypatch.setattr(
+        nodes,
+        "_emit",
+        lambda event, data: emitted.append((event, data)),
+    )
+
+    state = {"user_query": "包材费怎么处理", "order_context": {}}
+
+    operator_res = await rag_node(state, config={"metadata": {"user_role": "operator"}})
+    op_cites = operator_res["citations"]
+    assert [c["chunk_id"] for c in op_cites] == ["c2", "c4"]
+    assert [c["index"] for c in op_cites] == [1, 2]
+    cite_events = [d for e, d in emitted if e == "citations"]
+    assert cite_events
+    assert [item["index"] for item in cite_events[-1]["items"]] == [1, 2]
+    assert [item["chunk_id"] for item in cite_events[-1]["items"]] == ["c2", "c4"]
+
+    for role in ("support", "developer"):
+        emitted.clear()
+        res = await rag_node(
+            {**state, "user_role": role},
+            config={"metadata": {"user_role": role}},
+        )
+        cites = res["citations"]
+        assert len(cites) == 4
+        assert [c["chunk_id"] for c in cites] == ["c1", "c2", "c3", "c4"]
+        assert [c["index"] for c in cites] == [1, 2, 3, 4]
+
+
+@pytest.mark.asyncio
+async def test_router_node_merges_tenant_supplement_and_skips_normal_multiturn() -> None:
+    """missing_tenant_prompt 后补发服务商应合并上一轮问题；普通多轮不误合并。"""
+    prior = "查下 订单 SO202612110001"
+    missing = "请补充要排查的**服务商/租户 ID**（例如 `服务商 1008`），以便精准命中分表与记录。"
+
+    merged = await router_node(
+        {
+            "user_query": "服务商 1008",
+            "user_role": "support",
+            "data_scope": {},
+            "allowed_tenants": [],
+            "missing_tenant_prompt": missing,
+            "messages": [
+                HumanMessage(content=prior),
+                AIMessage(content=missing),
+            ],
+        },
+        config={"metadata": {"user_role": "support"}},
+    )
+    assert merged["missing_tenant_prompt"] is None
+    assert merged["user_query"] == f"{prior}（补充：服务商 1008）"
+    assert merged["route_intent"] == "ops_diagnose"
+    assert _route_after_router(merged) != "__end__"
+
+    # 当前轮已写入 messages 时，仍应跳过最新 HumanMessage 取上一轮
+    merged_in_msgs = await router_node(
+        {
+            "user_query": "服务商 1008",
+            "user_role": "support",
+            "data_scope": {},
+            "allowed_tenants": [],
+            "missing_tenant_prompt": missing,
+            "messages": [
+                HumanMessage(content=prior),
+                AIMessage(content=missing),
+                HumanMessage(content="服务商 1008"),
+            ],
+        },
+        config={"metadata": {"user_role": "support"}},
+    )
+    assert merged_in_msgs["missing_tenant_prompt"] is None
+    assert merged_in_msgs["user_query"] == f"{prior}（补充：服务商 1008）"
+
+    # 普通多轮（无 missing_tenant_prompt）即使带服务商也不合并
+    normal = await router_node(
+        {
+            "user_query": "服务商 1008 的运费规则是什么",
+            "user_role": "support",
+            "data_scope": {},
+            "allowed_tenants": [],
+            "messages": [
+                HumanMessage(content=prior),
+                AIMessage(content="上轮答复"),
+            ],
+        },
+        config={"metadata": {"user_role": "support"}},
+    )
+    assert normal["user_query"] == "服务商 1008 的运费规则是什么"
+    assert "补充" not in normal["user_query"]
+
+
+def test_developer_synthesis_prompt_excludes_business_audience() -> None:
+    """研发视角最终 system_prompt 不含客服/运营互斥指令，且保留三段技术结构。"""
+    prompt = _SYNTHESIS_COMMON_BASE + _DEVELOPER_SYNTHESIS_RULE.removesuffix(
+        _SYNTHESIS_EVIDENCE_RULE
+    )
+    for forbidden in (
+        "面向云仓客服专员与运营人员",
+        "回复卖家",
+        "严禁在正文主句出现数据库表名",
+    ):
+        assert forbidden not in prompt
+    assert "## 关键库表与日志证据" in prompt
+    assert "## 代码分支与根因判断" in prompt
+    assert "## 待人工补查项与建议排查顺序" in prompt
+
+
+def test_operator_line_buffer_scrubs_sql_and_table_names() -> None:
+    """运营按行脱敏：SQL 行降级，表名替换为业务数据。"""
+    state = {
+        "tool_traces": [
+            {
+                "tool": "safe_readonly_query",
+                "args": {"sql": "SELECT * FROM tb_task_order8 LIMIT 1"},
+                "summary": {"ok": True, "tables": ["tb_task_order8"], "datasource_name": "wms_biz"},
+            }
+        ]
+    }
+    buf, lines = _flush_operator_line_buffer(
+        "结论如下\n请执行 SELECT id FROM tb_task_order8 WHERE id=1\n后续联系客服\n",
+        state,  # type: ignore[arg-type]
+        flush_all=False,
+    )
+    assert buf == ""
+    assert len(lines) == 3
+    assert lines[0] == "结论如下\n"
+    assert lines[1] == _OPERATOR_RETRY_ANSWER + "\n"
+    assert "tb_task_order8" not in lines[2]
+    assert "业务数据" in lines[2] or "后续联系客服" in lines[2]
+
+    residual, flushed = _flush_operator_line_buffer(
+        "疑似 wms-api 模块异常",
+        {},  # type: ignore[arg-type]
+        flush_all=True,
+    )
+    assert residual == ""
+    assert len(flushed) == 1
+    assert "wms-api" not in flushed[0]
+    assert "业务数据" in flushed[0]
+
+
+@pytest.mark.asyncio
+async def test_synthesize_operator_streams_scrubbed_lines(monkeypatch) -> None:
+    """运营 synthesize 按行流式脱敏，且文案不含客服参考回复。"""
+    llm = Mock()
+    captured: dict[str, str] = {}
+    emitted: list[str] = []
+
+    async def stream(messages, *, config):
+        captured["system"] = messages[0].content
+        yield AIMessage(content="> 单据处理异常\n")
+        yield AIMessage(content="SELECT * FROM orders_archive\n")
+        yield AIMessage(content="请联系客服")
+
+    llm.astream = stream
+    monkeypatch.setattr(
+        "wms_agent.graph.nodes._build_llm", Mock(return_value=llm)
+    )
+    monkeypatch.setattr(
+        "wms_agent.graph.nodes._emit",
+        lambda event, data: emitted.append(data.get("content", "")) if event == "token" else None,
+    )
+
+    result = await synthesize_node(
+        {
+            "user_query": "订单为什么卡住",
+            "user_role": "operator",
+            "order_context": {"get_order_detail": {"ok": True}},
+        }
+    )
+    assert "客服参考回复" not in captured["system"]
+    assert "**联系客服跟进**" in captured["system"]
+    assert any("单据处理异常" in part for part in emitted)
+    assert any(_OPERATOR_RETRY_ANSWER in part for part in emitted)
+    assert "SELECT" not in result["final_answer"]
+    assert "orders_archive" not in result["final_answer"]
+
+
+@pytest.mark.asyncio
+async def test_router_tenant_supplement_typo_and_short_id(monkeypatch) -> None:
+    from wms_agent.graph import nodes
+
+    monkeypatch.setattr(nodes, "_emit", lambda *_args, **_kwargs: None)
+    base_messages = [
+        HumanMessage(content="订单 2012119D2PPTUE 创建后提示“估算处理费用失败”，怎么回事"),
+        AIMessage(content="请补充要排查的服务商/租户 ID"),
+    ]
+    for reply in ("务商 1008", "1008"):
+        result = await nodes.router_node(
+            {
+                "user_query": reply,
+                "user_role": "operator",
+                "data_scope": {"tenant_ids": ["1008", "1009"]},
+                "allowed_tenants": ["1008", "1009"],
+                "missing_tenant_prompt": "请补充要排查的服务商/租户 ID",
+                "messages": base_messages,
+            }
+        )
+        assert "2012119D2PPTUE" in result["user_query"]
+        assert "服务商 1008" in result["user_query"]
+        assert result["route_intent"] == "ops_diagnose"
+        assert result["missing_tenant_prompt"] is None
+
+    for non_tenant in ("不用查了", "hello"):
+        ignored = await nodes.router_node(
+            {
+                "user_query": non_tenant,
+                "user_role": "operator",
+                "data_scope": {"tenant_ids": ["1008", "1009"]},
+                "allowed_tenants": ["1008", "1009"],
+                "missing_tenant_prompt": "请补充要排查的服务商/租户 ID",
+                "messages": base_messages,
+            }
+        )
+        assert "2012119D2PPTUE" not in ignored["user_query"]
+
+
+@pytest.mark.asyncio
+async def test_diagnose_strips_demo_tools_for_real_order_with_datasources(monkeypatch) -> None:
+    from wms_agent.graph import nodes
+
+    monkeypatch.setattr(nodes, "_emit", lambda *_args, **_kwargs: None)
+
+    async def fake_list_read_only_tool_schemas():
+        return [
+            {"type": "function", "function": {"name": "get_order_detail"}},
+            {"type": "function", "function": {"name": "get_operation_logs"}},
+        ]
+
+    async def fake_fetch_all(sql, params=None):
+        if "workspace_datasources" in sql:
+            return [
+                {
+                    "id": 1,
+                    "name": "wms_prod_ro",
+                    "engine": "mysql",
+                    "max_rows": 50,
+                    "sharding_rules": {},
+                }
+            ]
+        return []
+
+    monkeypatch.setattr(nodes.mcp_client, "list_read_only_tool_schemas", fake_list_read_only_tool_schemas)
+    monkeypatch.setattr(nodes.db, "fetch_all", fake_fetch_all)
+
+    bound_tools_names: list[list[str]] = []
+
+    class FakeLLM:
+        def bind_tools(self, schemas):
+            names = [s.get("function", {}).get("name") or s.get("name") for s in schemas]
+            bound_tools_names.append(names)
+            return self
+
+        async def ainvoke(self, *_args, **_kwargs):
+            return AIMessage(content="DONE")
+
+    build_llm = Mock(return_value=FakeLLM())
+    monkeypatch.setattr(nodes, "_build_llm", build_llm)
+
+    await nodes.diagnose_agent_node(
+        {
+            "user_query": "服务商 1008，订单 2012119D2PPTUE 提示估算处理费用失败",
+            "user_role": "operator",
+            "user_id": 1,
+            "workspace_id": 1,
+            "data_scope": {"tenant_ids": ["1008"]},
+            "allowed_tenants": ["1008"],
+            "needs_rag": False,
+        }
+    )
+    assert build_llm.call_args.kwargs["max_tokens"] == 1024
+    assert "get_order_detail" not in bound_tools_names[-1]
+    assert "get_operation_logs" not in bound_tools_names[-1]
+    assert "inspect_datasource_schema" in bound_tools_names[-1]
+    assert "safe_readonly_query" in bound_tools_names[-1]
+
+    await nodes.diagnose_agent_node(
+        {
+            "user_query": "订单 CB202603010001 状态异常",
+            "user_role": "operator",
+            "user_id": 1,
+            "workspace_id": 1,
+            "data_scope": {"tenant_ids": ["1008"]},
+            "allowed_tenants": ["1008"],
+            "needs_rag": False,
+        }
+    )
+    assert "get_order_detail" in bound_tools_names[-1]
+    assert "safe_readonly_query" in bound_tools_names[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["operator", "support", "developer"])
+async def test_role_system_prompt(monkeypatch, role) -> None:
+    from wms_agent.graph import nodes
+
+    prompts = []
+
+    async def stream(messages, *, config):
+        prompts.append(messages[0].content)
+        yield AIMessage(content="已完成核查")
+
+    monkeypatch.setattr(nodes, "_build_llm", Mock(return_value=Mock(astream=stream)))
+    monkeypatch.setattr(nodes, "_emit", Mock())
+    await synthesize_node({"user_query": "订单为什么卡住", "user_role": role})
+    prompt, = prompts
+    assert "CB202611200002" not in prompt
+    if role == "operator":
+        assert prompt == _SYNTHESIS_COMMON_BASE + _OPERATOR_SYNTHESIS_RULE
+        for phrase in ("回复卖家客户", "建议回复口径", "wms-exe"):
+            assert phrase not in prompt
+    elif role == "support":
+        assert "转研发排查单" in prompt
+    else:
+        assert "## 代码分支与根因判断" in prompt
+        assert "转研发排查单" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_real_workspace_skips_demo_rules(monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+    from wms_agent.graph import nodes
+
+    monkeypatch.setattr(nodes, "_workspace_has_real_sources", AsyncMock(return_value=True))
+    search = AsyncMock(return_value=[])
+    monkeypatch.setattr(nodes.retriever, "search", search)
+    emit = Mock()
+    monkeypatch.setattr(nodes, "_emit", emit)
+    state = {"workspace_id": 7, "user_query": "运费计费规则是什么", "user_role": "developer"}
+    route = await nodes.router_node(state)
+    assert route["route_intent"] == "ops_diagnose"
+    assert not route.get("missing_tenant_prompt")
+    assert (await nodes.rag_node(state))["citations"] == []
+    search.assert_not_awaited()
+    assert emit.call_args.args[1]["label"] == "本工作区尚未接入规则文档"
+
+
+def test_node_status_labels_use_business_language() -> None:
+    import ast
+    import inspect
+    from wms_agent.graph import nodes
+
+    tree = ast.parse(inspect.getsource(nodes))
+    labels = [
+        ast.unparse(value).lower()
+        for item in ast.walk(tree) if isinstance(item, ast.Dict)
+        for key, value in zip(item.keys, item.values)
+        if isinstance(key, ast.Constant) and key.value == "label"
+    ]
+    assert labels
+    for label in labels:
+        assert not any(term in label for term in ("mcp", "rag", "hybrid", "rerank", "langgraph"))

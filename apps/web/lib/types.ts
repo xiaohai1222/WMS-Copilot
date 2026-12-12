@@ -245,6 +245,14 @@ export interface OrderMeta {
   references: Record<string, unknown>[];
 }
 
+export interface DatasourceQueryRecord {
+  datasource_name?: string;
+  row_count: number;
+  columns: string[];
+  rows: Record<string, unknown>[];
+  ok?: boolean;
+}
+
 export interface OpsSnapshot {
   order: Record<string, unknown> | null;
   orderMeta: OrderMeta | null;
@@ -253,6 +261,7 @@ export interface OpsSnapshot {
   resync: Record<string, unknown> | null;
   inventory: Record<string, unknown> | null;
   tickets: TicketView[];
+  datasourceQueries?: DatasourceQueryRecord[];
 }
 
 export interface UserMessage {
@@ -277,6 +286,8 @@ export interface AssistantMessage {
   caseHit?: CaseHitData;
   caseSuggestion?: CaseSuggestionData;
   caseConfirmed?: boolean;
+  /** 本轮对话对应的运维快照（按助手消息维度缓存） */
+  snapshot?: OpsSnapshot;
 }
 
 export type ChatMessage = UserMessage | AssistantMessage;
@@ -309,6 +320,8 @@ export interface WorkspaceOut {
   is_default: boolean;
   repo_count: number;
   datasource_count: number;
+  /** 启用中的代码仓或数据源数量 > 0；旧后端可能不返回 */
+  has_real_sources?: boolean;
   created_at: string;
 }
 
@@ -335,6 +348,15 @@ export interface SessionGroupOut {
 export interface ThreadStateMessage {
   role: "user" | "assistant";
   content: string;
+}
+
+/** 历史会话还原：最后一轮工具轨迹（可选，兼容旧后端） */
+export interface ThreadToolTrace {
+  call_id: string;
+  tool: string;
+  args?: Record<string, unknown>;
+  duration_ms?: number;
+  summary?: Record<string, unknown>;
 }
 
 export interface AdminSettings {
@@ -414,6 +436,7 @@ export function emptySnapshot(): OpsSnapshot {
     resync: null,
     inventory: null,
     tickets: [],
+    datasourceQueries: [],
   };
 }
 

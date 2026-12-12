@@ -1,5 +1,5 @@
 import { MCP_TOOLS, isTicketType, type TicketType } from "@/lib/constants";
-import type { OpsSnapshot, TicketStatus, TicketView } from "@/lib/types";
+import type { DatasourceQueryRecord, OpsSnapshot, TicketStatus, TicketView } from "@/lib/types";
 
 const TICKET_STATUS = new Set<TicketStatus>([
   "APPROVED",
@@ -71,7 +71,11 @@ export function mergeToolSummary(
   tool: string,
   summary: Record<string, unknown>,
 ): OpsSnapshot {
-  const next: OpsSnapshot = { ...snapshot, tickets: snapshot.tickets };
+  const next: OpsSnapshot = {
+    ...snapshot,
+    tickets: snapshot.tickets,
+    datasourceQueries: snapshot.datasourceQueries ?? [],
+  };
 
   if (tool === MCP_TOOLS.GET_ORDER_DETAIL) {
     next.order = asRecord(summary.order);
@@ -120,6 +124,34 @@ export function mergeToolSummary(
     if (created) {
       next.tickets = upsertTickets(snapshot.tickets, [created]);
     }
+    return next;
+  }
+
+  if (tool === "safe_readonly_query") {
+    if (summary.ok === true && Array.isArray(summary.rows) && summary.rows.length > 0) {
+      const rows = asRecordList(summary.rows).slice(0, 20);
+      if (rows.length > 0) {
+        const columns = Array.isArray(summary.columns)
+          ? summary.columns.filter((col): col is string => typeof col === "string" && col.length > 0)
+          : Object.keys(rows[0] ?? {});
+        const rowCount =
+          typeof summary.row_count === "number" && Number.isFinite(summary.row_count)
+            ? summary.row_count
+            : rows.length;
+        const record: DatasourceQueryRecord = {
+          datasource_name:
+            typeof summary.datasource_name === "string" && summary.datasource_name.trim()
+              ? summary.datasource_name
+              : undefined,
+          row_count: rowCount,
+          columns,
+          rows,
+          ok: true,
+        };
+        next.datasourceQueries = [...(snapshot.datasourceQueries ?? []), record].slice(-8);
+      }
+    }
+    return next;
   }
 
   return next;

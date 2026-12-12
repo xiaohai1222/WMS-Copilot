@@ -55,9 +55,11 @@ WRITE_TOOL_NAMES = {
 RUN_COMMAND_TOOL_NAMES = {"run_command", "run_shell_command", "execute_command", "bash", "shell"}
 REPORTING_TABLES_RULE = (
     "派单与收官铁律：发车前必先输出简短「拆单思路（拆分逻辑、依赖/瓶颈与预计耗时）」，"
-    "再报 4 列「派单明细表」（编号/执行体/模型/任务）；"
+    "再报 5 列「派单明细表」（编号/执行体/具体模型/预估耗时/独占文件与单一职责）；"
+    "派单明细表与收官结算表必须同时覆盖外部 CLI 与反重力内置子 Agent，逐路写明具体执行体与具体模型"
+    "（如 codex + gpt-6.3-astra、antigravity_subagent + flash/flash_lite/inherit(主控同模型)，禁止笼统写“默认”或漏掉内置子 Agent）；"
     "派单 `hub.py dispatch` 时必传中文 `--title` 与 `--eta-seconds`；"
-    "收工必跑 `python .agent-hub/bin/hub.py summary --last <N>` 输出「收官结算表」（耗时/Token/结果）。"
+    "收工必跑 `python .agent-hub/bin/hub.py summary --last <N>` 输出「收官结算表」（编号/执行体/具体模型/耗时/Token/结果/说明）。"
 )
 SUBAGENT_TITLE_RULE = (
     "调用 `invoke_subagent` 时，Role 必须是 6–14 字的中文动宾任务标题，"
@@ -1158,7 +1160,7 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     if should_nudge:
         lines.append(_format_quota_summary(compact=True))
         lines.append(
-            "方案输出前必做二次复核；≤2文件小改/微调直接动手不套娃，≥3文件大模块先报4列表再并发派单，收工报结算表。"
+            "出方案必一次自查完边界并标路径行号；禁加无用测试(前端只跑tsc+eslint/后端只跑核心单测)；改代码必先报5列派单表(含预估耗时)与收官结算表；单路≤3文件且重文件独占1路，按水位智能混排(≤2文件直改，≥3文件走调度；后端codex/前端cursor，长Prompt用--prompt-file)。"
         )
     if should_warn_ctx:
         compactions = _count_conversation_compactions(conv_id)

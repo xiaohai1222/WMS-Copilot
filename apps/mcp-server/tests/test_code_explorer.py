@@ -133,7 +133,7 @@ async def test_search_ignores_sensitive_binary_large_and_custom_patterns(
     tmp_path: Path,
     engine: str,
 ) -> None:
-    """检索必须跳过敏感文件、忽略目录/后缀、>512KB 文件、二进制文件及自定义 ignore_patterns。"""
+    """检索必须跳过敏感文件、忽略目录/后缀、>4 MB 文件、二进制文件及自定义 ignore_patterns。"""
     repo_dir = tmp_path / "repo"
     (repo_dir / "src").mkdir(parents=True)
     (repo_dir / "node_modules" / "pkg").mkdir(parents=True)
@@ -171,8 +171,8 @@ async def test_search_ignores_sensitive_binary_large_and_custom_patterns(
     # 自定义 ignore_patterns
     (repo_dir / "generated" / "schema.py").write_text("TOKEN_MARKER\n", encoding="utf-8")
 
-    # >512KB 文件
-    (repo_dir / "src" / "huge.py").write_text("TOKEN_MARKER\n" + ("a" * (520 * 1024)), encoding="utf-8")
+    # >4 MB 文件
+    (repo_dir / "src" / "huge.py").write_text("TOKEN_MARKER\n" + ("a" * (4 * 1024 * 1024)), encoding="utf-8")
 
     # 二进制文件
     (repo_dir / "src" / "blob.dat").write_bytes(b"TOKEN_MARKER\x00\x01\x02")
@@ -195,6 +195,34 @@ async def test_search_ignores_sensitive_binary_large_and_custom_patterns(
     assert match["rel_path"] == "src/service.py"
     assert match["line_no"] == 1
     assert len(match["preview"]) <= 180
+
+
+@pytest.mark.asyncio
+async def test_search_and_slice_large_java(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "Service.java").write_bytes(b"x" * (600 * 1024) + b"\nclass LargeService {}\n")
+    FakeDbHarness(monkeypatch, [_make_repo(1, "service", tmp_path)])
+    monkeypatch.setattr(code_explorer.shutil, "which", lambda _: None)
+
+    result = await code_explorer.search_code_symbol(1, "LargeService")
+    assert result["matches"][0]["line_no"] == 2
+    snippet = await code_explorer.read_code_slice(1, 1, "Service.java", 2, 2)
+    assert snippet["ok"] and "class LargeService" in snippet["content"]
+
+
+@pytest.mark.asyncio
+async def test_search_repo_quota_and_refill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repos = []
+    for repo_id, count in [(1, 12), (2, 1)]:
+        root = tmp_path / str(repo_id)
+        root.mkdir()
+        (root / "Service.java").write_text("QuotaHit\n" * count, encoding="utf-8")
+        repos.append(_make_repo(repo_id, f"repo-{repo_id}", root))
+    FakeDbHarness(monkeypatch, repos)
+    monkeypatch.setattr(code_explorer.shutil, "which", lambda _: None)
+
+    result = await code_explorer.search_code_symbol(1, "QuotaHit", max_results=5)
+    assert [hit["repo_id"] for hit in result["matches"]] == [1, 1, 2, 1, 1]
+    assert result["truncated"] and result["engine"] == "python"
 
 
 @pytest.mark.asyncio
@@ -296,6 +324,38 @@ async def test_locate_java_definition_ranks_implementation_and_keeps_annotations
     qualified = await code_explorer.locate_symbol_definition(1, " billingtest.charge ", max_definitions=0)
     assert qualified["symbol_name"] == "billingtest.charge"
     assert [item["rel_path"] for item in qualified["definitions"]] == ["BillingTest.java"]
+
+
+@pytest.mark.asyncio
+async def test_search_ignores_ide_metadata_and_build_artifacts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    for name in (
+        ".metadata/cache.js", ".settings/config.js", "app.xxx.js", "chunk-orders.js",
+        "orders.bundle.js", "orders.index", "orders.js.map", "app.js",
+    ):
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("loadOrders()", encoding="utf-8")
+    FakeDbHarness(monkeypatch, [_make_repo(1, "demo", tmp_path)])
+
+    result = await code_explorer.search_code_symbol(1, "loadOrders")
+    assert result["ok"]
+    assert [hit["rel_path"] for hit in result["matches"]] == ["app.js"]
+
+
+@pytest.mark.asyncio
+async def test_locate_definition_after_many_calls(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    (tmp_path / "orders.py").write_text(
+        "load_orders()\n" * 70 + "def load_orders():\n    pass\n", encoding="utf-8"
+    )
+    FakeDbHarness(monkeypatch, [_make_repo(1, "demo", tmp_path)])
+
+    result = await code_explorer.locate_symbol_definition(1, "load_orders")
+    assert result["ok"]
+    assert [item["definition_line"] for item in result["definitions"]] == [71]
 
 
 @pytest.mark.asyncio

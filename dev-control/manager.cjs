@@ -865,9 +865,12 @@ class Manager {
       if (target === 'all') {
         const startAllLayered = async () => {
           op.message = '正在并发拉起全栈服务与调度中心…';
-          const backendChain = this._startInfra()
-            .then(() => this._startProcess('mcp', { silentOpMsg: true }))
-            .then(() => this._startProcess('agent', { silentOpMsg: true }));
+          const backendChain = this._startInfra().then(() =>
+            Promise.all([
+              this._startProcess('mcp', { silentOpMsg: true }),
+              this._startProcess('agent', { silentOpMsg: true }),
+            ])
+          );
           const webTask = this._startProcess('web', { silentOpMsg: true });
           const hubTask = this._startProcess('hub', { silentOpMsg: true });
           await Promise.all([backendChain, webTask, hubTask]);

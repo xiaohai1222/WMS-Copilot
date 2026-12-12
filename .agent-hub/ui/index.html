@@ -897,6 +897,15 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       return `${trim(n / 1000000, 2)}M`;
     }
 
+    function formatRunModel(r) {
+      const raw = String(
+        (r && (r.model || (r.token_breakdown && r.token_breakdown.model))) || ""
+      ).trim();
+      if (!raw) return "";
+      if (raw.toLowerCase() === "inherit") return "主控同模型";
+      return raw;
+    }
+
     function formatRunTokens(r) {
       const used = Number(r && r.tokens_used);
       const valid = Number.isFinite(used) && used > 0 && Math.floor(used) === used;
@@ -1913,6 +1922,7 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
         const tokenText = formatRunTokens(r);
         const tokenTip = formatRunTokensTip(r);
         const tokenEstimated = !!(r.token_breakdown && r.token_breakdown.estimated);
+        const modelText = formatRunModel(r);
         const openState = OPEN_RUN_LOGS.get(runKey);
         const filesHtml = exclusiveFiles.length
           ? exclusiveFiles.slice(0, 2).map(f => {
@@ -1944,6 +1954,7 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
             <div class="kv">
               ${shortId ? `<span style="color:var(--ink3)">${escapeHtml(shortId)}</span>` : ""}
               <span>执行体 <b>${escapeHtml(progressExecutorLabel(r.agent || "未分配"))}</b></span>
+              ${modelText ? `<span>模型 <b class="mono">${escapeHtml(modelText)}</b></span>` : ""}
               <span>耗时 <b>${escapeHtml(durText)}</b></span>
               ${tokenText !== null ? `<span title="${escapeHtml(tokenTip)}">Token <b class="num"${tokenEstimated ? ` style="color:var(--ink2);font-weight:400"` : ""}>${escapeHtml(tokenText)}</b></span>` : ""}
             </div>
@@ -2766,6 +2777,8 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
         const title = rawTitle.length > 42 ? (rawTitle.slice(0, 40) + "…") : rawTitle;
         const executorRaw = (item && (item.executor || item.agent || item.source)) || "";
         const executorLabel = progressExecutorLabel(executorRaw);
+        const modelText = formatRunModel(item);
+        const executorWithModel = modelText ? `${executorLabel} · ${modelText}` : executorLabel;
         const src = String((item && item.source) || "").toLowerCase();
         const st = String((item && item.status) || "").toLowerCase();
         const isStopped = st === "stopped" || st === "cancelled" || st === "canceled";
@@ -2797,7 +2810,7 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
             <b>任务：${escapeHtml(title)}</b>
             <div class="pg-tags">
               ${progressStatusBadge(item)}
-              <span class="pg-exec">${escapeHtml(executorLabel)}</span>
+              <span class="pg-exec">${escapeHtml(executorWithModel)}</span>
             </div>
           </div>
           ${doingHtml}

@@ -19,7 +19,7 @@ import {
   INSPECTOR_WIDTH_STORAGE_KEY,
 } from "@/lib/constants";
 import { cn } from "@/lib/utils";
-import { emptySnapshot, type CitationItem } from "@/lib/types";
+import { emptySnapshot, type AssistantMessage, type CitationItem, type OpsSnapshot } from "@/lib/types";
 
 function maxInspectorWidth(viewportWidth: number): number {
   return Math.min(640, Math.floor(viewportWidth * 0.5));
@@ -40,13 +40,18 @@ function persistInspectorWidth(width: number) {
   window.localStorage.setItem(INSPECTOR_WIDTH_STORAGE_KEY, String(width));
 }
 
+function turnSnapshot(message: AssistantMessage | undefined): OpsSnapshot | undefined {
+  if (!message) return undefined;
+  return (message as AssistantMessage & { snapshot?: OpsSnapshot }).snapshot;
+}
+
 export function Workbench() {
   const desk = useWorkbenchState();
   const { user } = useAuth();
   const shell = useShellChrome();
   const setInspectorOpen = shell.setInspectorOpen;
   const [focus, setFocus] = useState<{ items: CitationItem[]; index: number } | null>(null);
-  const snapshot = desk.activeSession?.snapshot ?? emptySnapshot();
+  const [selectedTurnId, setSelectedTurnId] = useState<string | null>(null);
   const messages = desk.activeSession?.messages ?? [];
   const waitingApproval = messages.some(
     (message) => message.role === "assistant" && message.approval && !message.approval.decision,
@@ -64,16 +69,46 @@ export function Workbench() {
   const [captureSource, setCaptureSource] = useState<CaseCaptureSource | null>(null);
   const [caseActionBusy, setCaseActionBusy] = useState(false);
 
+  const assistantMessages = messages.filter(
+    (message): message is AssistantMessage => message.role === "assistant",
+  );
+  const latestAssistant = assistantMessages[assistantMessages.length - 1];
+  const selectedTurn =
+    selectedTurnId != null
+      ? assistantMessages.find((message) => message.id === selectedTurnId)
+      : undefined;
+  const activeTurn = selectedTurn ?? latestAssistant;
+  const activeTurnNumber = activeTurn
+    ? assistantMessages.findIndex((message) => message.id === activeTurn.id) + 1
+    : 0;
+  const isViewingHistory = Boolean(
+    selectedTurnId && latestAssistant && activeTurn && activeTurn.id !== latestAssistant.id,
+  );
+  const activeSnapshot =
+    turnSnapshot(activeTurn) ??
+    (activeTurn?.id === latestAssistant?.id ? desk.activeSession?.snapshot : undefined) ??
+    emptySnapshot();
+
+  const lastLatestAssistantId = useRef<string | undefined>(latestAssistant?.id);
+
   useEffect(() => {
     if (seenSession.current === desk.activeId) return;
     seenSession.current = desk.activeId;
     pinnedCite.current = null;
     queueMicrotask(() => {
+      setSelectedTurnId(null);
       setLiveCite(null);
       setFocus(null);
       setInspectorOpen(false);
     });
   }, [desk.activeId, setInspectorOpen]);
+
+  useEffect(() => {
+    const nextId = latestAssistant?.id;
+    if (lastLatestAssistantId.current === nextId) return;
+    lastLatestAssistantId.current = nextId;
+    queueMicrotask(() => setSelectedTurnId(null));
+  }, [latestAssistant?.id]);
 
   useEffect(() => {
     const stored = readStoredInspectorWidth();
@@ -121,20 +156,44 @@ export function Workbench() {
     };
   }, [resizing]);
 
-  function openCitation(items: CitationItem[], index: number) {
+  function selectTurn(messageId: string) {
+    const target = assistantMessages.find((message) => message.id === messageId);
+    if (messageId === latestAssistant?.id) {
+      setSelectedTurnId(null);
+    } else {
+      setSelectedTurnId(messageId);
+    }
+    if (target && target.citations.length > 0) {
+      setFocus({ items: target.citations, index: target.citations[0]!.index });
+    } else {
+      setFocus(null);
+    }
+    pinnedCite.current = null;
+    setLiveCite(null);
+    shell.setInspectorOpen(true);
+  }
+
+  function openCitation(items: CitationItem[], index: number, messageId: string) {
+    if (messageId !== latestAssistant?.id) {
+      setSelectedTurnId(messageId);
+    } else {
+      setSelectedTurnId(null);
+    }
     pinnedCite.current = index;
     setLiveCite(index);
     setFocus({ items, index });
     shell.setInspectorOpen(true);
   }
 
-  function hoverCitation(items: CitationItem[], index: number) {
+  function hoverCitation(items: CitationItem[], index: number, messageId: string) {
+    void messageId;
     if (!shell.inspectorOpen) return;
     setLiveCite(index);
     setFocus({ items, index });
   }
 
-  function leaveCitation(items: CitationItem[]) {
+  function leaveCitation(items: CitationItem[], messageId: string) {
+    void messageId;
     const pinned = pinnedCite.current;
     setLiveCite(pinned);
     if (pinned != null) setFocus({ items, index: pinned });
@@ -145,8 +204,21 @@ export function Workbench() {
     shell.setMobileNavOpen(false);
     shell.setInspectorOpen(false);
     pinnedCite.current = null;
+    setSelectedTurnId(null);
     setLiveCite(null);
     setFocus(null);
+  }
+
+  function returnToLatest() {
+    if (!latestAssistant) return;
+    setSelectedTurnId(null);
+    if (latestAssistant.citations.length > 0) {
+      setFocus({ items: latestAssistant.citations, index: latestAssistant.citations[0]!.index });
+    } else {
+      setFocus(null);
+    }
+    pinnedCite.current = null;
+    setLiveCite(null);
   }
 
   function onResizePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
@@ -198,6 +270,8 @@ export function Workbench() {
             messages={messages}
             userRole={user?.role}
             caseActionBusy={caseActionBusy}
+            activeTurnId={activeTurn?.id ?? null}
+            onSelectTurn={selectTurn}
             onCite={openCitation}
             onCiteHover={hoverCitation}
             onCiteLeave={leaveCitation}
@@ -292,8 +366,20 @@ export function Workbench() {
             <X className="size-4" />
           </button>
         </div>
+        {isViewingHistory ? (
+          <div className="flex shrink-0 items-center justify-between border-y border-line bg-fill/60 px-[18px] py-1.5">
+            <p className="text-[12px] text-ink-2">正在查看第 {activeTurnNumber} 轮</p>
+            <button
+              type="button"
+              className="text-[12px] text-ink-2 underline-offset-2 hover:text-ink hover:underline"
+              onClick={returnToLatest}
+            >
+              回到最新
+            </button>
+          </div>
+        ) : null}
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <InspectorPanel snapshot={snapshot} focus={focus} />
+          <InspectorPanel snapshot={activeSnapshot} focus={focus} />
         </div>
       </aside>
     </div>

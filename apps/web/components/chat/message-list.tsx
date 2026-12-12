@@ -7,12 +7,14 @@ import { HitlApprovalCard } from "@/components/chat/hitl-approval-card";
 import { MarkdownMessage } from "@/components/chat/markdown-message";
 import { Button } from "@/components/ui/button";
 import { CONTENT_MAX_WIDTH } from "@/lib/constants";
+import { cn } from "@/lib/utils";
 import type {
   ApprovalDecision,
   AssistantMessage,
   CaseSuggestionData,
   ChatMessage,
   CitationItem,
+  OpsSnapshot,
   TicketPayload,
   UserRole,
 } from "@/lib/types";
@@ -37,14 +39,36 @@ function precedingUserQuery(messages: ChatMessage[], index: number): string {
   return "";
 }
 
+/** 兼容并发任务尚未合入 types 时的 per-message snapshot */
+function messageSnapshot(message: AssistantMessage): OpsSnapshot | null | undefined {
+  return (message as AssistantMessage & { snapshot?: OpsSnapshot | null }).snapshot;
+}
+
+function hasTurnEvidence(message: AssistantMessage): boolean {
+  if (message.citations.length > 0) return true;
+  const snapshot = messageSnapshot(message);
+  if (!snapshot) return false;
+  return (
+    (snapshot.datasourceQueries?.length ?? 0) > 0 ||
+    Boolean(snapshot.order) ||
+    Boolean(snapshot.billing) ||
+    Boolean(snapshot.tracking) ||
+    Boolean(snapshot.resync) ||
+    Boolean(snapshot.inventory) ||
+    snapshot.tickets.length > 0
+  );
+}
+
 export function MessageList({
   messages,
   userRole,
   activeCite,
+  activeTurnId,
   caseActionBusy = false,
   onCite,
   onCiteHover,
   onCiteLeave,
+  onSelectTurn,
   onRetry,
   onApproval,
   onConfirmCaseHit,
@@ -54,10 +78,12 @@ export function MessageList({
   messages: ChatMessage[];
   userRole?: UserRole | null;
   activeCite?: number | null;
+  activeTurnId?: string | null;
   caseActionBusy?: boolean;
-  onCite: (items: CitationItem[], index: number) => void;
-  onCiteHover?: (items: CitationItem[], index: number) => void;
-  onCiteLeave?: (items: CitationItem[]) => void;
+  onCite: (items: CitationItem[], index: number, messageId: string) => void;
+  onCiteHover?: (items: CitationItem[], index: number, messageId: string) => void;
+  onCiteLeave?: (items: CitationItem[], messageId: string) => void;
+  onSelectTurn?: (messageId: string) => void;
   onRetry: () => void;
   onApproval: (messageId: string, decision: ApprovalDecision, payload: TicketPayload) => void;
   onConfirmCaseHit?: (messageId: string, caseId: number, queryLogId: number | null) => void;
@@ -87,6 +113,9 @@ export function MessageList({
           }
 
           const userQuery = precedingUserQuery(messages, index);
+          const turnActive = !activeTurnId || activeTurnId === message.id;
+          const viewingThisTurn = activeTurnId === message.id;
+          const showEvidenceEntry = !message.streaming && hasTurnEvidence(message);
 
           return (
             <article key={message.id}>
@@ -115,10 +144,10 @@ export function MessageList({
               {message.content ? (
                 <MarkdownMessage
                   content={message.content}
-                  activeCite={activeCite}
-                  onCite={(citeIndex) => onCite(message.citations, citeIndex)}
-                  onCiteHover={(citeIndex) => onCiteHover?.(message.citations, citeIndex)}
-                  onCiteLeave={() => onCiteLeave?.(message.citations)}
+                  activeCite={turnActive ? activeCite : null}
+                  onCite={(citeIndex) => onCite(message.citations, citeIndex, message.id)}
+                  onCiteHover={(citeIndex) => onCiteHover?.(message.citations, citeIndex, message.id)}
+                  onCiteLeave={() => onCiteLeave?.(message.citations, message.id)}
                 />
               ) : message.streaming && message.timeline.length === 0 ? (
                 <p className="text-[15px] leading-7 text-muted">正在连接事件流…</p>
@@ -132,7 +161,7 @@ export function MessageList({
                   onSubmit={(decision, payload) => onApproval(message.id, decision, payload)}
                 />
               ) : null}
-              {message.caseSuggestion && !message.streaming ? (
+              {message.caseSuggestion && !message.streaming && userRole !== "operator" ? (
                 <div className="mt-4 flex flex-wrap items-center gap-2 rounded-lg border border-line bg-fill/50 px-3.5 py-2.5">
                   <p className="min-w-0 flex-1 text-[12.5px] leading-5 text-ink-2">
                     同类问题近期已被咨询 {message.caseSuggestion.repeat_count} 次，建议沉淀为公共案例
@@ -165,7 +194,23 @@ export function MessageList({
                   </Button>
                 </div>
               ) : null}
-              {message.done ? (
+              {showEvidenceEntry ? (
+                <div className="mt-3">
+                  <button
+                    type="button"
+                    onClick={() => onSelectTurn?.(message.id)}
+                    className={cn(
+                      "inline-flex h-7 items-center rounded-md border px-2.5 text-[12px] transition-colors",
+                      viewingThisTurn
+                        ? "border-ink/25 bg-fill text-ink"
+                        : "border-line bg-surface text-ink-2 hover:border-line-strong hover:text-ink",
+                    )}
+                  >
+                    {viewingThisTurn ? "正在查看本轮" : "查看本轮查证"}
+                  </button>
+                </div>
+              ) : null}
+              {message.done && userRole !== "operator" ? (
                 <details className="meta">
                   <summary>运行信息</summary>
                   <div>{runMeta(message)}</div>

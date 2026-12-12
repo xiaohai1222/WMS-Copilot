@@ -307,7 +307,7 @@ def _charge_turn(workspace_id: int, thread_id: str | None) -> None:
         _, count = _turns.get(key, (0, 0))
         if count >= 6 or (key not in _turns and len(_turns) >= 50_000):
             raise GuardrailError("G6_TURN_BUDGET_EXCEEDED", "本轮只读查询额度已用完")
-        _turns[key] = (now + 86_400, count + 1)
+        _turns[key] = (now + 300, count + 1)
         _turns.move_to_end(key)
 
 
@@ -410,7 +410,6 @@ async def safe_readonly_query(
         shard_rule = datasource["sharding_rules"] or {}
         query = check_query(sql, engine, max_rows, shard_rule, datasource["sensitive_columns"])
         normalized = query.audit_sql
-        _charge_turn(workspace_id, thread_id)
         scope_rules = shard_rule.get("scope_rules")
         scoped = scope_context is not None
         if not dry_run and not scoped:
@@ -420,6 +419,9 @@ async def safe_readonly_query(
         if entry and entry[0] > monotonic():
             result = {**entry[1], "cached": True}
         else:
+            # 缓存未命中才扣单轮额度；命中不扣次
+            _charge_turn(workspace_id, thread_id)
+
             def execute(conn):
                 if scoped:
                     validate_scope_guardrail(

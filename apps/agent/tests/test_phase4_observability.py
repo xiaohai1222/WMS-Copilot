@@ -90,6 +90,7 @@ async def test_synthesize_llm_timeout_graceful_degradation(monkeypatch: pytest.M
     result = await graph_nodes.synthesize_node(
         {
             "thread_id": "thread-degrade-01",
+            "user_role": "developer",  # 运营视角降级为重试提示；结构化事实降级仅面向内部角色
             "user_query": "排查 CB202611200002 账单差异",
             "route_intent": "ops_diagnose",
             "wants_ticket_action": False,

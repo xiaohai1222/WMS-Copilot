@@ -1551,6 +1551,11 @@ def _active_run_to_progress_item(run: dict[str, Any], now: float) -> dict[str, A
         "id": run_id,
         "title": title,
         "executor": executor,
+        "model": str(
+            run.get("model")
+            or ((run.get("token_breakdown") or {}).get("model") if isinstance(run.get("token_breakdown"), dict) else "")
+            or ""
+        ).strip(),
         "source": "active_run",
         "status": "running",
         "percent": None,
@@ -3429,6 +3434,62 @@ def _estimate_text_tokens(text: str) -> int:
     return max(1, int(math.ceil(non_ascii * 1.5 + ascii_count * 0.25)))
 
 
+def _detect_cli_default_model(agent_id: str) -> str:
+    """读取外部 CLI 的默认模型配置（当前支持 Codex config.toml 顶层 model）。"""
+    if str(agent_id or "").strip().lower() != "codex":
+        return ""
+    codex_home = str(os.environ.get("CODEX_HOME") or "").strip()
+    cfg_path = (Path(codex_home) if codex_home else (Path.home() / ".codex")) / "config.toml"
+    try:
+        text = cfg_path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("["):
+            break
+        match = re.match(r'^model\s*=\s*["\']([^"\']+)["\']', stripped)
+        if match:
+            return match.group(1).strip()
+    return ""
+
+
+def _extract_live_cli_model(agent_id: str, chunks: list[str]) -> str:
+    """从运行中的 CLI 输出前段增量提取实际模型名（限制扫描前 16KB）。"""
+    if not chunks:
+        return ""
+    sample_parts: list[str] = []
+    total_len = 0
+    for chunk in chunks:
+        if not chunk:
+            continue
+        remain = 16384 - total_len
+        if remain <= 0:
+            break
+        part = chunk[:remain]
+        sample_parts.append(part)
+        total_len += len(part)
+    sample = "".join(sample_parts)
+    if not sample:
+        return ""
+    if str(agent_id or "").strip().lower() == "codex":
+        match = re.search(r"^model:\s*(\S+)", sample, re.MULTILINE | re.IGNORECASE)
+        return match.group(1).strip() if match else ""
+    for line in sample.splitlines():
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except Exception:
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("model"), str) and obj["model"].strip():
+            return obj["model"].strip()
+    return ""
+
+
 def _extract_cli_token_usage(
     agent_id: str, output_text: str, prompt_text: str = ""
 ) -> tuple[int | None, dict | None]:
@@ -3677,6 +3738,7 @@ def execute_dispatch(
         f"角色: {role} | 执行 Agent: {target_agent} | 任务: {task_id or '-'} | 日志: {log_path.name}\n"
         f"================================================================\n"
     )
+    detected_model = _detect_cli_default_model(target_agent)
     active_entry: dict[str, Any] = {
         "run_id": run_id,
         "plan_id": plan_id,
@@ -3685,6 +3747,7 @@ def execute_dispatch(
         "role": role,
         "capability": role,
         "agent": target_agent,
+        **({"model": detected_model} if detected_model else {}),
         "wave": wave,
         "status": "running",
         "log_file": log_path.name,
@@ -3740,6 +3803,7 @@ def execute_dispatch(
     spawn_error: str | None = None
     tokens_used: int | None = None
     token_breakdown: dict | None = None
+    final_model: str = detected_model
     last_output_ts = None
     wt_path: Path | None = None
     wt_branch: str | None = None
@@ -3859,15 +3923,22 @@ def execute_dispatch(
                 threading.Thread(target=send_prompt, daemon=True).start()
 
             codex_seen_tokens = False
+            live_model_confirmed = False
             while proc.poll() is None:
                 now = time.monotonic()
                 if now >= next_heartbeat or has_output.is_set():
                     has_output.clear()
+                    if not live_model_confirmed and output_chunks:
+                        live_model = _extract_live_cli_model(target_agent, list(output_chunks))
+                        if live_model:
+                            detected_model = live_model
+                            live_model_confirmed = True
                     with contextlib.suppress(OSError):
                         _upsert_active_run({
                             "run_id": run_id,
                             "heartbeat_ts": time.time(),
                             "last_output_ts": last_output_ts,
+                            **({"model": detected_model} if detected_model else {}),
                         }, plan_id=plan_id)
                     next_heartbeat = now + 10
                 elapsed = now - execution_start
@@ -3933,6 +4004,9 @@ def execute_dispatch(
             tokens_used, token_breakdown = _extract_cli_token_usage(
                 target_agent, full_output_so_far, final_prompt
             )
+            final_model = str(
+                (token_breakdown or {}).get("model") or detected_model or ""
+            ).strip()
             if (
                 target_agent == "codex"
                 and returncode == 0
@@ -4021,6 +4095,7 @@ def execute_dispatch(
                 "returncode": returncode,
                 "tokens_used": tokens_used,
                 "token_breakdown": token_breakdown,
+                **({"model": final_model} if final_model else {}),
             },
         )
         _upsert_active_run(
@@ -4032,6 +4107,7 @@ def execute_dispatch(
                 "returncode": returncode,
                 "tokens_used": tokens_used,
                 "token_breakdown": token_breakdown,
+                **({"model": final_model} if final_model else {}),
                 "out_of_scope_files": out_of_scope_files,
                 "last_output_ts": last_output_ts,
                 **wt_update,
@@ -4134,6 +4210,7 @@ def execute_dispatch(
         "duration_seconds": duration,
         "tokens_used": tokens_used,
         "token_breakdown": token_breakdown,
+        **({"model": final_model} if final_model else {}),
         "log_file": str(log_path),
         "output_tail": tail,
         "out_of_scope_files": out_of_scope_files,
