@@ -21,6 +21,7 @@ from langgraph.types import interrupt
 from wms_agent.config import settings
 from wms_agent.db import db
 from wms_agent.graph.state import AgentState
+from wms_agent.graph.order_playbook import run_order_playbook, sanitize_playbook_for_operator
 from wms_agent.graph.guards import (
     _BUSINESS_ENTITY_RE,
     _CODE_DIAGNOSE_HINTS,
@@ -428,6 +429,7 @@ async def diagnose_agent_node(
                 "engine": row["engine"],
                 "max_rows": row.get("max_rows"),
                 "sharding_rules": _compact_sharding_rules(row["sharding_rules"] or {}),
+                "raw_sharding_rules": row["sharding_rules"] or {},
             }
             for row in rows
         }
@@ -459,9 +461,13 @@ async def diagnose_agent_node(
         }
     system_prompt = _DIAGNOSE_SYSTEM_PROMPT
     if datasources:
+        datasources_for_prompt = [
+            {k: v for k, v in ds.items() if k != "raw_sharding_rules"}
+            for ds in datasources.values()
+        ]
         system_prompt += (
             "\n\n【当前工作区已启用的数据源】\n"
-            + json.dumps(list(datasources.values()), ensure_ascii=False)
+            + json.dumps(datasources_for_prompt, ensure_ascii=False)
             + "\n工作区业务数据优先从适用的数据源查证。先查看表和字段，再用对应数据库方言编写只读 SELECT。"
             "SQL 中的 `LIMIT` 严禁超过对应数据源的 `max_rows` 上限（建议默认 `LIMIT 10~20`），避免触发 `G2_LIMIT_EXCEEDED`。"
             "按分表规则及其中的 scope_rules，在每个相关表上添加账号范围的精确过滤条件。"
@@ -600,6 +606,36 @@ async def diagnose_agent_node(
                 "error_code": "TOOL_EXECUTION_ERROR",
                 "message": str(exc),
             }, 1
+
+    if datasources and not is_demo_query:
+        playbook_result, pb_traces, pb_evidences = await run_order_playbook(
+            query=query,
+            datasources=datasources,
+            scope_context=scope_context,
+            allowed_tenants=list(state.get("allowed_tenants") or []),
+            workspace_id=workspace_id,
+            actor_user_id=state.get("user_id"),
+            actor_username=state.get("operator_id"),
+            thread_id=state.get("thread_id"),
+            turn_id=state.get("turn_id"),
+            call_datasource_tool=mcp_client.call_datasource_tool,
+            emit=_emit,
+            is_demo_query=is_demo_query,
+        )
+        if playbook_result is not None:
+            tool_traces.extend(pb_traces)
+            order_context.setdefault("datasource_evidences", []).extend(pb_evidences)
+            order_context["playbook_result"] = playbook_result
+            convo.append(
+                SystemMessage(
+                    content=(
+                        "【A2 确定性订单排查剧本前置结果】\n"
+                        f"{json.dumps(playbook_result, ensure_ascii=False)}\n"
+                        "约束：当 status 为 permission_denied / timeout / shard_unknown 时，"
+                        "严禁下“订单不存在”结论；严禁绕过归档前置条件盲查归档表。"
+                    )
+                )
+            )
 
     # 按角色与是否挂载代码仓控制排查步数，避免运营/无仓场景空转。
     if role == "operator":
@@ -1411,7 +1447,12 @@ async def synthesize_node(
             name: value for name, value in order_context.items()
             if name not in DATASOURCE_READ_TOOLS
             and name not in CODE_READ_TOOLS
-            and name not in ("datasource_evidences", "code_evidences", "_diagnose_step_limit_reached")
+            and name not in (
+                "datasource_evidences",
+                "code_evidences",
+                "_diagnose_step_limit_reached",
+                "playbook_result",
+            )
         }
         tool_facts["工作区业务查询记录"] = [
             {"ok": ev["summary"].get("ok"), "rows": ev["summary"].get("rows") or []}
@@ -1424,6 +1465,10 @@ async def synthesize_node(
                 "ok": query_result.get("ok"),
                 "rows": query_result.get("rows") or [],
             }
+        if order_context.get("playbook_result"):
+            tool_facts["订单排查结论"] = sanitize_playbook_for_operator(
+                order_context["playbook_result"]
+            )
     evidence_payload = {
         "user_query": state["user_query"],
         "route_intent": state.get("route_intent"),

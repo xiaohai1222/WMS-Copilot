@@ -742,3 +742,510 @@ def test_a11_evaluate_auto_check_strict_gate() -> None:
     )
 
 
+def _a2_test_datasources(*, include_archive: bool = True, include_log: bool = True) -> dict[int, dict[str, Any]]:
+    order_semantics: dict[str, dict[str, Any]] = {
+        "order_main": {
+            "base_table": "tb_task_order",
+            "shard_mod": 100,
+            "suffix_format": "{mod}",
+            "order_col": "order_no",
+            "tenant_col": "supplier_id",
+            "shard_key": "supplier_id",
+            "select_cols": ["order_no", "status", "supplier_id"],
+        }
+    }
+    if include_archive:
+        order_semantics["order_archive"] = {
+            "base_table": "tb_task_order_history",
+            "shard_mod": 10,
+            "suffix_format": "{mod}",
+            "order_col": "order_no",
+            "tenant_col": "supplier_id",
+            "shard_key": "supplier_id",
+            "select_cols": ["order_no", "status", "supplier_id"],
+        }
+    datasources: dict[int, dict[str, Any]] = {
+        1: {
+            "id": 1,
+            "name": "wms-order",
+            "engine": "mysql",
+            "max_rows": 10,
+            "raw_sharding_rules": {"table_semantics": order_semantics},
+        }
+    }
+    if include_log:
+        datasources[2] = {
+            "id": 2,
+            "name": "wms-log",
+            "engine": "mysql",
+            "max_rows": 10,
+            "raw_sharding_rules": {
+                "table_semantics": {
+                    "order_log": {
+                        "base_table": "tb_ordertask_log",
+                        "shard_mod": 100,
+                        "suffix_format": "{mod}",
+                        "order_col": "order_no",
+                        "tenant_col": "supplier_id",
+                        "shard_key": "supplier_id",
+                        "select_cols": ["order_no", "action", "remark"],
+                    }
+                }
+            },
+        }
+    return datasources
+
+
+@pytest.mark.asyncio
+async def test_a2_playbook_main_hit_and_archive_hit() -> None:
+    """A2-1: 主表命中返回 main_hit（不查归档）；主表空且归档命中返回 archive_hit。"""
+    from wms_agent.graph.order_playbook import run_order_playbook
+
+    datasources = _a2_test_datasources()
+
+    async def _main_hit_tool(_tool_name: str, args: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        sql = args["sql"]
+        if "tb_task_order8" in sql:
+            return {
+                "ok": True,
+                "returned_rows": 1,
+                "rows": [{"order_no": "2012119D2PPTUE", "status": "shipped", "supplier_id": "1008"}],
+            }, 5
+        if "tb_ordertask_log8" in sql:
+            return {
+                "ok": True,
+                "returned_rows": 1,
+                "rows": [{"order_no": "2012119D2PPTUE", "action": "dispatch", "remark": "已派单"}],
+            }, 4
+        raise AssertionError(f"主表命中不应查询其他表: {sql}")
+
+    main_mock = AsyncMock(side_effect=_main_hit_tool)
+    main_res, main_traces, _ = await run_order_playbook(
+        query="服务商 1008 订单 2012119D2PPTUE 状态",
+        datasources=datasources,
+        scope_context={"tenant_ids": ["1008"]},
+        allowed_tenants=["1008"],
+        workspace_id=1,
+        actor_user_id=10,
+        actor_username="dev_li",
+        thread_id="thread-a2-1a",
+        turn_id="turn-a2-1a",
+        call_datasource_tool=main_mock,
+    )
+    assert main_res is not None
+    assert main_res["status"] == "main_hit"
+    assert main_res["checked_archive"] is False
+    assert main_res["scope_complete"] is True
+    assert "order_archive" not in main_res["tables_checked"]
+    assert all("tb_task_order_history" not in t["args"]["sql"] for t in main_traces)
+
+    async def _archive_hit_tool(_tool_name: str, args: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        sql = args["sql"]
+        if "tb_task_order_history8" in sql:
+            return {
+                "ok": True,
+                "returned_rows": 1,
+                "rows": [{"order_no": "2012119D2PPTUE", "status": "archived", "supplier_id": "1008"}],
+            }, 6
+        return {"ok": True, "returned_rows": 0, "rows": []}, 4
+
+    archive_mock = AsyncMock(side_effect=_archive_hit_tool)
+    archive_res, _, _ = await run_order_playbook(
+        query="服务商 1008 订单 2012119D2PPTUE 状态",
+        datasources=datasources,
+        scope_context={"tenant_ids": ["1008"]},
+        allowed_tenants=["1008"],
+        workspace_id=1,
+        actor_user_id=10,
+        actor_username="dev_li",
+        thread_id="thread-a2-1b",
+        turn_id="turn-a2-1b",
+        call_datasource_tool=archive_mock,
+    )
+    assert archive_res is not None
+    assert archive_res["status"] == "archive_hit"
+    assert archive_res["checked_archive"] is True
+    assert archive_res["scope_complete"] is True
+    assert archive_res["tables_checked"].get("order_archive") == "tb_task_order_history8"
+
+
+@pytest.mark.asyncio
+async def test_a2_playbook_hot_cold_conflict() -> None:
+    """A2-2: 主表空+归档空但日志有记录，以及主表命中但日志含归档信号时，均返回 hot_cold_conflict。"""
+    from wms_agent.graph.order_playbook import run_order_playbook
+
+    datasources = _a2_test_datasources()
+
+    async def _empty_main_archive_log_hit(_tool_name: str, args: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        sql = args["sql"]
+        if "tb_ordertask_log8" in sql:
+            return {
+                "ok": True,
+                "returned_rows": 1,
+                "rows": [{"order_no": "2012119D2PPTUE", "action": "create", "remark": "创建完成"}],
+            }, 4
+        return {"ok": True, "returned_rows": 0, "rows": []}, 4
+
+    conflict_empty = AsyncMock(side_effect=_empty_main_archive_log_hit)
+    res_a, _, _ = await run_order_playbook(
+        query="服务商 1008 订单 2012119D2PPTUE 状态",
+        datasources=datasources,
+        scope_context={"tenant_ids": ["1008"]},
+        allowed_tenants=["1008"],
+        workspace_id=1,
+        actor_user_id=10,
+        actor_username="dev_li",
+        thread_id="thread-a2-2a",
+        turn_id="turn-a2-2a",
+        call_datasource_tool=conflict_empty,
+    )
+    assert res_a is not None
+    assert res_a["status"] == "hot_cold_conflict"
+    assert res_a["checked_archive"] is True
+    assert res_a["scope_complete"] is True
+
+    async def _main_hit_with_archive_log(_tool_name: str, args: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        sql = args["sql"]
+        if "tb_task_order8" in sql:
+            return {
+                "ok": True,
+                "returned_rows": 1,
+                "rows": [{"order_no": "2012119D2PPTUE", "status": "pending", "supplier_id": "1008"}],
+            }, 4
+        if "tb_ordertask_log8" in sql:
+            return {
+                "ok": True,
+                "returned_rows": 1,
+                "rows": [{"order_no": "2012119D2PPTUE", "action": "archive", "remark": "订单已归档"}],
+            }, 4
+        raise AssertionError(f"不应查询归档表: {sql}")
+
+    conflict_main = AsyncMock(side_effect=_main_hit_with_archive_log)
+    res_b, _, _ = await run_order_playbook(
+        query="服务商 1008 订单 2012119D2PPTUE 状态",
+        datasources=datasources,
+        scope_context={"tenant_ids": ["1008"]},
+        allowed_tenants=["1008"],
+        workspace_id=1,
+        actor_user_id=10,
+        actor_username="dev_li",
+        thread_id="thread-a2-2b",
+        turn_id="turn-a2-2b",
+        call_datasource_tool=conflict_main,
+    )
+    assert res_b is not None
+    assert res_b["status"] == "hot_cold_conflict"
+    assert res_b["checked_archive"] is False
+    assert res_b["scope_complete"] is True
+
+    # 日志为「未归档」不得误判为冷热冲突，应保持 main_hit
+    async def not_archived_main(_tool_name: str, args: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        if args["datasource_id"] == 5:
+            return {"ok": True, "returned_rows": 1, "rows": [{"orderId": "2012119D2PPTUE"}]}, 3
+        return {"ok": True, "returned_rows": 1, "rows": [{"status": "未归档", "title": "订单未归档"}]}, 3
+
+    res_c, _, _ = await run_order_playbook(
+        query="服务商 1008 订单 2012119D2PPTUE 状态",
+        datasources=datasources,
+        scope_context={"tenant_ids": ["1008"]},
+        allowed_tenants=["1008"],
+        workspace_id=1,
+        actor_user_id=10,
+        actor_username="dev_li",
+        thread_id="thread-a2-2c",
+        turn_id="turn-a2-2c",
+        call_datasource_tool=not_archived_main,
+    )
+    assert res_c is not None
+    assert res_c["status"] == "main_hit"
+    assert res_c["scope_complete"] is True
+
+
+@pytest.mark.asyncio
+async def test_a2_playbook_non_empty_errors_never_verified_empty() -> None:
+    """A2-3: 权限拒绝、超时、分片不明、归档缺配及归档预算耗尽均不得误判为 verified_empty。"""
+    from wms_agent.graph.order_playbook import run_order_playbook
+
+    datasources = _a2_test_datasources()
+
+    async def _scope_denied(_tool_name: str, _args: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        return {"ok": False, "guardrail_code": "G7_SCOPE_DENIED", "error_code": "G7_SCOPE_DENIED"}, 2
+
+    res_denied, _, _ = await run_order_playbook(
+        query="服务商 1008 订单 2012119D2PPTUE 状态",
+        datasources=datasources,
+        scope_context={"tenant_ids": ["1009"]},
+        allowed_tenants=["1009"],
+        workspace_id=1,
+        actor_user_id=10,
+        actor_username="ops_alice",
+        thread_id="thread-a2-3a",
+        turn_id="turn-a2-3a",
+        call_datasource_tool=AsyncMock(side_effect=_scope_denied),
+    )
+    assert res_denied is not None
+    assert res_denied["status"] == "permission_denied"
+    assert res_denied["scope_complete"] is False
+
+    async def _query_timeout(_tool_name: str, _args: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        return {"ok": False, "guardrail_code": "G5_QUERY_TIMEOUT", "error_code": "G5_QUERY_TIMEOUT"}, 5
+
+    res_timeout, _, _ = await run_order_playbook(
+        query="服务商 1008 订单 2012119D2PPTUE 状态",
+        datasources=datasources,
+        scope_context={"tenant_ids": ["1008"]},
+        allowed_tenants=["1008"],
+        workspace_id=1,
+        actor_user_id=10,
+        actor_username="dev_li",
+        thread_id="thread-a2-3b",
+        turn_id="turn-a2-3b",
+        call_datasource_tool=AsyncMock(side_effect=_query_timeout),
+    )
+    assert res_timeout is not None
+    assert res_timeout["status"] == "timeout"
+    assert res_timeout["scope_complete"] is False
+
+    shard_mock = AsyncMock(side_effect=_query_timeout)
+    res_shard, traces_shard, _ = await run_order_playbook(
+        query="订单 2012119D2PPTUE 为什么异常",
+        datasources=datasources,
+        scope_context={"tenant_ids": ["1008", "1009"]},
+        allowed_tenants=["1008", "1009"],
+        workspace_id=1,
+        actor_user_id=10,
+        actor_username="dev_li",
+        thread_id="thread-a2-3c",
+        turn_id="turn-a2-3c",
+        call_datasource_tool=shard_mock,
+    )
+    assert res_shard is not None
+    assert res_shard["status"] == "shard_unknown"
+    assert res_shard["scope_complete"] is False
+    assert res_shard["checked_archive"] is False
+    assert res_shard["budget_used"] == 0
+    assert shard_mock.await_count == 0
+    assert traces_shard == []
+
+    async def _always_empty(_tool_name: str, _args: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        return {"ok": True, "returned_rows": 0, "rows": []}, 3
+
+    res_no_archive, _, _ = await run_order_playbook(
+        query="服务商 1008 订单 2012119D2PPTUE 状态",
+        datasources=_a2_test_datasources(include_archive=False),
+        scope_context={"tenant_ids": ["1008"]},
+        allowed_tenants=["1008"],
+        workspace_id=1,
+        actor_user_id=10,
+        actor_username="dev_li",
+        thread_id="thread-a2-3d",
+        turn_id="turn-a2-3d",
+        call_datasource_tool=AsyncMock(side_effect=_always_empty),
+    )
+    assert res_no_archive is not None
+    assert res_no_archive["status"] == "shard_unknown"
+    assert res_no_archive["scope_complete"] is False
+    assert res_no_archive["checked_archive"] is False
+
+    async def _archive_budget_exceeded(_tool_name: str, args: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        if "tb_task_order_history8" in args["sql"]:
+            return {
+                "ok": False,
+                "guardrail_code": "G6_TURN_BUDGET_EXCEEDED",
+                "error_code": "G6_TURN_BUDGET_EXCEEDED",
+            }, 2
+        return {"ok": True, "returned_rows": 0, "rows": []}, 3
+
+    res_archive_budget, _, _ = await run_order_playbook(
+        query="服务商 1008 订单 2012119D2PPTUE 状态",
+        datasources=datasources,
+        scope_context={"tenant_ids": ["1008"]},
+        allowed_tenants=["1008"],
+        workspace_id=1,
+        actor_user_id=10,
+        actor_username="dev_li",
+        thread_id="thread-a2-3e",
+        turn_id="turn-a2-3e",
+        call_datasource_tool=AsyncMock(side_effect=_archive_budget_exceeded),
+    )
+    assert res_archive_budget is not None
+    assert res_archive_budget["status"] == "timeout"
+    assert res_archive_budget["scope_complete"] is False
+
+    # 主表单表(shard_mod=1)但日志/归档分片不明(shard_mod=100且缺租户)时，必须严格 0 SQL 返回 shard_unknown
+    partial_shard_ds = _a2_test_datasources()
+    first_ds = next(iter(partial_shard_ds.values()))
+    ts = (first_ds.get("raw_sharding_rules") or first_ds["sharding_rules"])["table_semantics"]
+    if isinstance(ts, dict):
+        ts["order_main"]["shard_mod"] = 1
+    else:
+        ts[0]["shard_mod"] = 1
+    partial_shard_mock = AsyncMock(return_value=({"ok": True, "returned_rows": 0, "rows": []}, 1))
+    res_partial_shard, partial_traces, _ = await run_order_playbook(
+        query="订单 2012119D2PPTUE 状态",
+        datasources=partial_shard_ds,
+        scope_context={},
+        allowed_tenants=[],
+        workspace_id=1,
+        actor_user_id=10,
+        actor_username="dev_li",
+        thread_id="thread-a2-3f",
+        turn_id="turn-a2-3f",
+        call_datasource_tool=partial_shard_mock,
+    )
+    assert res_partial_shard is not None
+    assert res_partial_shard["status"] == "shard_unknown"
+    assert res_partial_shard["checked_archive"] is False
+    assert res_partial_shard["scope_complete"] is False
+    assert partial_shard_mock.await_count == 0
+    assert partial_traces == []
+
+    for item in (res_denied, res_timeout, res_shard, res_no_archive, res_archive_budget, res_partial_shard):
+        assert item["status"] != "verified_empty"
+        assert item["scope_complete"] is False
+
+
+@pytest.mark.asyncio
+async def test_a2_playbook_verified_empty_and_budget_guard() -> None:
+    """A2-4: 主表+日志+归档全空返回 verified_empty；同轮第 7 次 _charge_turn 抛出 G6_TURN_BUDGET_EXCEEDED。"""
+    import sys
+    from wms_agent.graph.order_playbook import run_order_playbook
+
+    async def _all_empty(_tool_name: str, _args: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        return {"ok": True, "returned_rows": 0, "rows": []}, 3
+
+    res, _, _ = await run_order_playbook(
+        query="服务商 1008 订单 2012119D2PPTUE 状态",
+        datasources=_a2_test_datasources(),
+        scope_context={"tenant_ids": ["1008"]},
+        allowed_tenants=["1008"],
+        workspace_id=1,
+        actor_user_id=10,
+        actor_username="dev_li",
+        thread_id="thread-a2-4",
+        turn_id="turn-a2-4",
+        call_datasource_tool=AsyncMock(side_effect=_all_empty),
+    )
+    assert res is not None
+    assert res["status"] == "verified_empty"
+    assert res["scope_complete"] is True
+    assert res["checked_archive"] is True
+    assert res["budget_used"] == 3
+
+    for extra_path in (
+        str(REPO_ROOT / "apps" / "mcp-server" / "src"),
+        str(REPO_ROOT / "apps" / "mcp-server" / ".venv" / "Lib" / "site-packages"),
+    ):
+        if extra_path not in sys.path:
+            sys.path.append(extra_path)
+
+    from wms_mcp.guardrails import GuardrailError
+    from wms_mcp.tools.safe_db import _charge_turn
+
+    thread_id = f"thr_{uuid.uuid4().hex}"
+    turn_id = f"turn_{uuid.uuid4().hex}"
+    for _ in range(6):
+        _charge_turn(9901, thread_id, turn_id)
+
+    with pytest.raises(GuardrailError) as exc_info:
+        _charge_turn(9901, thread_id, turn_id)
+    assert exc_info.value.code == "G6_TURN_BUDGET_EXCEEDED"
+
+
+@pytest.mark.asyncio
+async def test_a2_operator_view_sanitizes_playbook_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A2-5: 运营视角下 sanitize_playbook_for_operator 与 synthesize_node 输出不得泄露表名、SQL、库名或护栏码。"""
+    from unittest.mock import Mock
+    from langchain_core.messages import AIMessage
+    from wms_agent.graph.nodes import synthesize_node
+    from wms_agent.graph.order_playbook import sanitize_playbook_for_operator
+
+    raw_playbook = {
+        "status": "timeout",
+        "order_no": "2012119D2PPTUE",
+        "tenant_id": "1008",
+        "base_table": "tb_task_order",
+        "datasource_name": "wms-order",
+        "safe_summary": (
+            "数据源 wms-order 查询 tb_task_order8 失败："
+            "SELECT order_no, status FROM tb_task_order8 WHERE order_no = '2012119D2PPTUE' LIMIT 10 "
+            "触发 G5_QUERY_TIMEOUT"
+        ),
+        "checked_archive": True,
+        "budget_used": 2,
+        "scope_complete": False,
+        "tables_checked": {"order_main": "tb_task_order8"},
+        "guardrail_code": "G5_QUERY_TIMEOUT",
+        "evidence": [
+            {
+                "role": "order_main",
+                "datasource_id": 1,
+                "datasource_name": "wms-order",
+                "sql": "SELECT order_no, status FROM tb_task_order8 WHERE order_no = '2012119D2PPTUE' LIMIT 10",
+                "summary": {"ok": False, "guardrail_code": "G5_QUERY_TIMEOUT"},
+            }
+        ],
+    }
+
+    sanitized = sanitize_playbook_for_operator(raw_playbook)
+    sanitized_blob = json.dumps(sanitized, ensure_ascii=False)
+    assert set(sanitized.keys()) == {
+        "status",
+        "order_no",
+        "safe_summary",
+        "checked_archive",
+        "budget_used",
+        "scope_complete",
+    }
+    for forbidden in ("tb_task_order", "SELECT", "wms-order", "guardrail_code", "G5_QUERY_TIMEOUT"):
+        assert forbidden not in sanitized_blob
+
+    llm = Mock()
+    captured: dict[str, str] = {}
+    emitted_tokens: list[str] = []
+
+    async def _fake_stream(messages, *, config):
+        captured["user"] = messages[1].content
+        yield AIMessage(content="订单 2012119D2PPTUE 在 wms-order 的 tb_task_order8 查询超时。\n")
+        yield AIMessage(content="建议联系技术支持跟进核实。")
+
+    llm.astream = _fake_stream
+    monkeypatch.setattr("wms_agent.graph.nodes._build_llm", Mock(return_value=llm))
+    monkeypatch.setattr(
+        "wms_agent.graph.nodes._emit",
+        lambda event, data: emitted_tokens.append(data.get("content", "")) if event == "token" else None,
+    )
+
+    result = await synthesize_node(
+        {
+            "user_query": "服务商 1008 订单 2012119D2PPTUE 状态",
+            "user_role": "operator",
+            "order_context": {
+                "playbook_result": raw_playbook,
+                "datasource_evidences": raw_playbook["evidence"],
+            },
+            "tool_traces": [
+                {
+                    "tool": "safe_readonly_query",
+                    "args": {
+                        "sql": "SELECT order_no, status FROM tb_task_order8 WHERE order_no = '2012119D2PPTUE' LIMIT 10"
+                    },
+                    "summary": {
+                        "ok": False,
+                        "datasource_name": "wms-order",
+                        "tables": ["tb_task_order", "tb_task_order8"],
+                        "guardrail_code": "G5_QUERY_TIMEOUT",
+                    },
+                }
+            ],
+        }
+    )
+
+    prompt_and_output = "\n".join(
+        [captured["user"], result["final_answer"], "".join(emitted_tokens)]
+    )
+    for forbidden in ("tb_task_order", "SELECT", "wms-order", "guardrail_code", "G5_QUERY_TIMEOUT"):
+        assert forbidden not in prompt_and_output
+
+
+
