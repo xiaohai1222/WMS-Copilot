@@ -7,7 +7,7 @@
 ### 五条硬门禁（出方案与派单必守）
 1. **出方案先自查完**：关联边界文件必须一次读全，严禁留坑等用户提醒；
 2. **精细化拆单防长尾**：单路 `≤ 3 文件` 且职责单一；复杂 UI 重构或 >300 行核心大文件必须**独占 1 路**；
-3. **按水位智能混排调度**：看实时绿/黄/红水位灵活混排（前端优先 `cursor`、后端优先 `codex`、调研/补位用 `antigravity_subagent`），同回合并发且文件零重叠，超时或连错 2 次自动切备选 Agent 接管；
+3. **按水位智能混排调度**：看实时绿/黄/红水位灵活混排（大头开发：后端优先 `antigravity` + `cursor`，前端优先 `cursor` + `antigravity`；独立验收/Review 优先 `codex`；少量前后端小任务可灵活派给 `codex` 补位），同回合并发且文件零重叠，超时或连错 2 次自动切备选 Agent 接管；
 4. **固定 5 列派单表**：`编号 / 执行体 / 具体模型 / 预估耗时 / 独占文件与单一职责`（预估耗时必须贴近执行体真实基线，如 `cursor`/`codex` 常规多文件或大文件改动按 `2–3m` 估，且与 `--eta-seconds` 完全一致），收官必报结算表；
 5. **禁加无用测试**：前端默认只跑 `tsc` + `eslint`，后端只跑受影响的核心单测。
 
@@ -50,7 +50,7 @@
      - `frontend`：`apps/web/**`
      - `reviewer`：`evals/**`、`data/eval_dataset.jsonl`、`docs/review_*.md`
      - `tooling`：`.agent-hub/**`、`dev-control/**`、`scripts/**`、`docs/05_*`
-     - 派单参数约定：`backend` 优先 `--agent codex`，`frontend` 优先 `--agent cursor`，含代码/引号的长 Prompt 一律用 `--prompt-file`。
+     - 派单参数约定：大头开发 `backend` 优先 `antigravity` + `cursor`，`frontend` 优先 `cursor` + `antigravity`；独立验收 `reviewer` 优先 `--agent codex`；少量前后端小任务可派 `--agent codex` 补位；含代码/引号的长 Prompt 一律用 `--prompt-file`。
 - **进度大纲唯一回写权**：仅当前总控（Commander）在验收完成后统一回写 `docs/04_V2_AI执行大纲与阶段任务清单.md` 或 `docs/05_AgentHub_智能额度调度总纲.md`。
 - **轻量钩子护栏（`.agents/hooks.json` + `.agent-hub/bin/agy_hook.py`）**：保留数据库写操作安全红线、并发文件租约防撞车锁与 `150K/220K/300K` 上下文压缩预警（当单会话已压缩 `≥ 2` 次且上下文再次触达 150K 时，自动提醒直接开新会话，不再继续 `/compact`），每 12 步注入 2 行极简防漂移心跳。
 - **派单与收官透明（零灰色地带）**：凡修改任何代码文件（无论 1~2 文件由反重力执行模型直改，还是 ≥ 3 文件走外部 CLI / 内部子 Agent 调度），开工前必输出 5 列「派单明细表」（编号/执行体/具体模型/预估耗时/独占文件与单一职责），收官必输出「收官结算表」（编号/执行体/具体模型/耗时/Token/结果/说明；涉及外部 CLI 时同步跑 `python .agent-hub/bin/hub.py summary --last <N>`）。两张表必须逐路写明具体执行体与具体模型（如 `antigravity_executor` + 执行模型、`codex` + `gpt-6.3-astra`、`cursor` + `Auto`、`antigravity_subagent` + `flash`/`flash_lite`/`inherit(主控同模型)`），严禁省略或含糊写法。

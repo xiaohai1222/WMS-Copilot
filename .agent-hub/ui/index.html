@@ -1371,7 +1371,9 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       if (remaining === null || remaining === undefined || remaining === "" || !Number.isFinite(n)) {
         return `<div class="qrow"><span class="tag">${safeTag}</span><div class="pbar"><i style="width:0%"></i></div><span class="num r hint">-</span><span class="rs">-</span></div>`;
       }
-      const pct = Math.max(0, Math.min(100, n));
+      const resetTs = parseQuotaTs(resetsAt);
+      const isReset = resetTs !== null && resetTs <= Date.now();
+      const pct = isReset ? 100 : Math.max(0, Math.min(100, n));
       const cls = pct < 5 ? "bad" : (pct < 20 ? "warn" : "");
       return `<div class="qrow">
         <span class="tag">${safeTag}</span>

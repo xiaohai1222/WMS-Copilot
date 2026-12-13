@@ -5,13 +5,13 @@
   "roles": {
     "backend": {
       "title": "后端与 AI 编排（FastAPI / LangGraph / RAG / MCP）",
-      "prefer": ["codex", "cursor", "antigravity", "claude", "self"],
+      "prefer": ["antigravity", "cursor", "codex", "claude", "self"],
       "scope": ["apps/agent/**", "apps/mcp-server/**", "data/kb_docs/**", "infra/**"],
       "readonly_only": false
     },
     "frontend": {
       "title": "前端工作台（Next.js Agentic UI）",
-      "prefer": ["cursor", "codex", "claude", "antigravity", "self"],
+      "prefer": ["cursor", "antigravity", "codex", "claude", "self"],
       "scope": ["apps/web/**"],
       "readonly_only": false
     },

@@ -312,6 +312,12 @@ class UsageStatsTests(unittest.TestCase):
         for private_text in ("email", "credential", email, credential, "inactive@example.invalid"):
             self.assertNotIn(private_text, serialized)
 
+        reset_codex = usage_stats._read_codex_quota_snapshot(
+            sessions_dir=self.sessions_dir, now=1796523601.0
+        )
+        self.assertEqual(reset_codex["remaining_5h"], 100.0)
+        self.assertEqual(reset_codex["remaining_7d"], 60.0)
+
     def test_quota_guard_and_auto_degrade(self) -> None:
         import hub as hub_mod
 

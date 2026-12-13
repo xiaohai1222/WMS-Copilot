@@ -316,7 +316,9 @@ def _reverse_jsonl_lines(file: BinaryIO) -> Iterator[bytes]:
 
 def _read_codex_quota_snapshot(
     sessions_dir: Path | str | None = None,
+    now: float | None = None,
 ) -> dict[str, Any]:
+    now_ts = time.time() if now is None else float(now)
     unavailable = {
         "available": False, "source": "codex_sessions", "plan_tier": "", "updated_at": None,
         "remaining_5h": None, "remaining_7d": None,
@@ -368,8 +370,13 @@ def _read_codex_quota_snapshot(
                             continue
                         if isinstance(used, float) and not math.isfinite(used):
                             continue
-                        quota[f"remaining_{window}"] = round(100.0 - min(used, 100.0), 1)
-                        quota[f"resets_at_{window}"] = _parse_nonneg_int(limit.get("resets_at"))
+                        resets_at = _parse_nonneg_int(limit.get("resets_at"))
+                        quota[f"remaining_{window}"] = (
+                            100.0
+                            if resets_at is not None and resets_at <= now_ts
+                            else round(100.0 - min(used, 100.0), 1)
+                        )
+                        quota[f"resets_at_{window}"] = resets_at
                     if quota["remaining_5h"] is None and quota["remaining_7d"] is None:
                         continue
                     plan_type = limits.get("plan_type")
@@ -635,7 +642,7 @@ def summarize_usage(now: float | None = None, brain_dir: Path | None = None) -> 
         "external": external_stats,
         "quotas": {
             "antigravity": _read_antigravity_quota_snapshot(),
-            "codex": _read_codex_quota_snapshot(),
+            "codex": _read_codex_quota_snapshot(now=now_ts),
             "cursor": {
                 "available": False,
                 "source": "token_ledger",

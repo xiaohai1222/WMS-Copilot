@@ -41,6 +41,7 @@
 
 - [ ] **C1**：补齐 Claude Code `.claude/settings.json` 钩子适配器。
 - [ ] **C2**：整理为独立开源仓结构（脱敏、CLI 打包、README）。
+- [x] Codex 官方额度面板在 5H 重置后若未触发新调用仍显示旧快照（13:49 滞后），待解冻后修复自动刷新。
 
 ## 四、核心数据契约 `local.override.json`
 
