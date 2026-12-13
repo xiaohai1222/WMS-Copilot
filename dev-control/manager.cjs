@@ -333,6 +333,35 @@ async function waitUntilPort(port, wantOpen, maxMs = 15000) {
   return false;
 }
 
+const elapsed = (start) => `${((Date.now() - start) / 1000).toFixed(1)} 秒`;
+
+async function probeService(id) {
+  if (id === 'web') {
+    const response = await fetch('http://127.0.0.1:3001/next.svg', {
+      signal: AbortSignal.timeout(3000), redirect: 'manual',
+    });
+    await response.body?.cancel();
+    return { ready: response.ok && response.headers.get('content-type')?.includes('image/svg') };
+  }
+  const [url, service] = {
+    agent: ['http://127.0.0.1:8100/api/ready', 'wms-copilot-agent'],
+    mcp: ['http://127.0.0.1:8101/health', 'wms-copilot-mcp'],
+    hub: ['http://127.0.0.1:8200/api/health', 'agent-hub-ui'],
+  }[id];
+  const { status, data } = await requestJson(url, { timeoutMs: 3000 });
+  const ready = status === 200 && data?.service === service &&
+    (id === 'hub' ? data.ok === true : data.status === 'ok');
+  return { ready, tracing: data?.tracing, reason: data?.database === false ? '数据库未连接'
+    : data?.mcp === false ? '工具服务未就绪' : `健康检查 HTTP ${status}` };
+}
+
+async function finishParallel(tasks) {
+  // 保持操作锁直到所有并发启动都结束，避免失败后重复拉起。
+  const results = await Promise.allSettled(tasks);
+  const errors = results.filter(r => r.status === 'rejected');
+  if (errors.length) throw new Error(errors.map(r => r.reason.message).join('；'));
+}
+
 class Manager {
   constructor() {
     ensureRuntimeDir();
@@ -340,6 +369,8 @@ class Manager {
     this.operation = null;
     this.lastOperation = null;
     this.opSeq = 0;
+    this.starting = new Map();
+    this.startErrors = new Map();
   }
 
   addEvent(message) {
@@ -401,7 +432,13 @@ class Manager {
       const conflict = Boolean(foreign);
       let status = '未运行';
       let detail = `监听端口 :${port}`;
-      if (running) {
+      if (this.starting.has(def.id) && !conflict) {
+        status = '启动中';
+        detail = `等待就绪检查 · 已用 ${elapsed(this.starting.get(def.id))}`;
+      } else if (this.startErrors.has(def.id) && !conflict) {
+        status = '启动检查失败';
+        detail = this.startErrors.get(def.id);
+      } else if (running) {
         status = '运行中';
         detail = `PID ${mine.pid} · 端口 :${port}`;
       } else if (conflict) {
@@ -865,15 +902,21 @@ class Manager {
       if (target === 'all') {
         const startAllLayered = async () => {
           op.message = '正在并发拉起全栈服务与调度中心…';
-          const backendChain = this._startInfra().then(() =>
-            Promise.all([
-              this._startProcess('mcp', { silentOpMsg: true }),
-              this._startProcess('agent', { silentOpMsg: true }),
-            ])
-          );
-          const webTask = this._startProcess('web', { silentOpMsg: true });
-          const hubTask = this._startProcess('hub', { silentOpMsg: true });
-          await Promise.all([backendChain, webTask, hubTask]);
+          const launch = (id, owners) => this._startProcess(id, { silentOpMsg: true, owners });
+          const frontend = inspectPortOwners([3001, 8200]).then(owners =>
+            finishParallel([launch('web', owners), launch('hub', owners)]));
+          const backend = this._startDatabase().then(info => finishParallel([
+            inspectPortOwners([8100, 8101]).then(owners =>
+              finishParallel([launch('mcp', owners), launch('agent', owners)])),
+            this._startTracing(info).catch(err => {
+              op.tracingFailed = true;
+              this.addEvent(err.message);
+            }),
+          ]));
+          await finishParallel([backend, frontend]);
+          const tracing = op.tracingFailed || op.tracing === 'unavailable' ? '，Langfuse 不可用，请检查服务或认证'
+            : op.tracing === 'warming' ? '，Langfuse 后台预热中' : '';
+          this._finishOp(op, `一键${verb === 'start' ? '启动' : '重启'}完成，业务服务与调度中心已就绪，用时 ${elapsed(op.started)}${tracing}`);
         };
         const stopAllConcurrent = async () => {
           op.message = '正在并发停止全部服务…';
@@ -882,14 +925,12 @@ class Manager {
 
         if (verb === 'start') {
           await startAllLayered();
-          this._finishOp(op, '一键启动完成，全栈服务与调度中心已就绪');
         } else if (verb === 'stop') {
           await stopAllConcurrent();
           this._finishOp(op, '已停止调度中心、前端、网关和工具服务（数据库容器保留运行，如需关闭可点基础底座的停止）');
         } else {
           await stopAllConcurrent();
           await startAllLayered();
-          this._finishOp(op, '一键重启完成，全栈服务与调度中心已重新拉起');
         }
         return;
       }
@@ -927,18 +968,35 @@ class Manager {
   }
 
   async _startInfra() {
-    this.operation.message = '正在检查并启动 Docker 基础底座（PG + Langfuse）…';
-    const dockerInfo = await inspectDockerContainers();
-    const pgUp = dockerInfo.containers['wms-copilot-pg']?.state === 'running';
-    const lfUp = dockerInfo.containers['wms-copilot-langfuse']?.state === 'running';
-    if (dockerInfo.dockerReady && pgUp && lfUp && (await checkPortOpen(5435))) {
-      this.addEvent('基础底座已在运行，跳过重复拉起');
-      return;
+    await this._startTracing(await this._startDatabase());
+  }
+
+  async _startDatabase() {
+    const started = Date.now();
+    const info = await inspectDockerContainers();
+    const pg = info.containers['wms-copilot-pg'];
+    if (pg?.state !== 'running') {
+      const res = await execAsync(DOCKER_EXE, ['compose', '-f', COMPOSE_FILE, 'up', '-d', 'postgres'], { cwd: ROOT, timeout: 60000 });
+      if (!res.ok) throw new Error(`数据库启动失败：${res.stderr || res.error}`);
     }
-    const res = await execAsync(DOCKER_EXE, ['compose', '-f', COMPOSE_FILE, 'up', '-d'], { cwd: ROOT, timeout: 60000 });
-    if (!res.ok) throw new Error(`Docker 启动失败，请确认 Docker Desktop 已打开：${res.stderr || res.error}`);
-    await waitUntilPort(5435, true, 15000);
-    this.addEvent('基础底座（PG 5435 + Langfuse 3100）已运行');
+    const deadline = Date.now() + 30000;
+    do {
+      if (await checkPortOpen(5435) && (pg?.status?.includes('(healthy)') ||
+          (await execAsync(DOCKER_EXE, ['exec', 'wms-copilot-pg', 'pg_isready', '-h', '127.0.0.1'], { timeout: 3500 })).ok)) {
+        this.addEvent(`数据库已就绪，用时 ${elapsed(started)}`);
+        return info;
+      }
+      await new Promise(resolve => setTimeout(resolve, 400));
+    } while (Date.now() < deadline);
+    throw new Error('数据库未就绪，请检查 PostgreSQL 日志');
+  }
+
+  async _startTracing(info) {
+    if (info.containers['wms-copilot-langfuse']?.state !== 'running') {
+      const res = await execAsync(DOCKER_EXE, ['compose', '-f', COMPOSE_FILE, 'up', '-d', '--no-deps', 'langfuse'], { cwd: ROOT, timeout: 30000 });
+      if (!res.ok) throw new Error('Langfuse 容器启动失败');
+    }
+    if (!await waitUntilPort(3100, true, 10000)) throw new Error('Langfuse 端口尚未就绪');
   }
 
   async _stopInfra() {
@@ -948,19 +1006,32 @@ class Manager {
     this.addEvent('基础底座容器已停止');
   }
 
-  async _startProcess(serviceId, { silentOpMsg = false } = {}) {
+  async _startProcess(serviceId, options = {}) {
+    const started = Date.now();
+    this.starting.set(serviceId, started);
+    this.startErrors.delete(serviceId);
+    try {
+      await this._launchAndCheck(serviceId, options, started);
+    } catch (err) {
+      this.startErrors.set(serviceId, redact(err.message));
+      throw err;
+    } finally {
+      this.starting.delete(serviceId);
+    }
+  }
+
+  async _launchAndCheck(serviceId, { silentOpMsg, owners }, started) {
     const def = SERVICE_DEFS.find((s) => s.id === serviceId);
     const port = def.ports[0];
     if (!silentOpMsg) {
       this.operation.message = `正在启动 ${def.name}…`;
     }
 
-    const owners = await inspectPortOwners([port]);
+    owners ??= await inspectPortOwners([port]);
     const list = owners[port] || [];
     const mine = list.find((o) => isOwnedByProject(def, o));
     if (mine) {
-      this.addEvent(`${def.name} 已在运行（PID ${mine.pid}），自动跳过重复启动`);
-      return;
+      return this._waitReady(def, started);
     }
     if (list.length > 0) {
       throw new Error(`端口 :${port} 正被外部程序（${list[0].name} PID ${list[0].pid}）占用，请先释放后再启动 ${def.name}`);
@@ -999,16 +1070,36 @@ class Manager {
       cmd: [def.cmd, ...def.args].join(' '),
     });
 
-    const maxWaitMs = serviceId === 'agent' ? 25000 : serviceId === 'web' ? 20000 : 15000;
-    const ready = await waitUntilPort(port, true, maxWaitMs);
-    if (ready) {
-      this.addEvent(`${def.name} 启动成功（端口 :${port}，PID ${child.pid}）`);
-    } else {
-      this.addEvent(`${def.name} 启动命令已下发（PID ${child.pid}），端口仍在预热，可点“最近日志”查看进度`);
-    }
+    this.addEvent(`${def.name} 已启动进程，等待就绪检查`);
+    await this._waitReady(def, started, child);
+  }
+
+  async _waitReady(def, started, child) {
+    const deadline = Date.now() + 90000;
+    let reason = '端口未监听';
+    let listening = false;
+    do {
+      if (child && (child.exitCode !== null || child.signalCode)) {
+        throw new Error(`${def.name} 进程提前退出，请查看日志`);
+      }
+      if (await checkPortOpen(def.ports[0])) {
+        if (!listening && child) this.addEvent(`${def.name} 端口已监听，用时 ${elapsed(started)}`);
+        listening = true;
+        const result = await probeService(def.id).catch(() => ({ reason: '健康检查无响应' }));
+        if (result.ready) {
+          if (def.id === 'agent') this.operation.tracing = result.tracing;
+          this.addEvent(`${def.name} ${child ? '已就绪' : '已运行，复用现有服务'}，用时 ${elapsed(started)}`);
+          return;
+        }
+        reason = result.reason || '页面资源尚未就绪';
+      }
+      await new Promise(resolve => setTimeout(resolve, 500));
+    } while (Date.now() < deadline);
+    throw new Error(`${def.name} 等待超时（${elapsed(started)}）：${reason}，请查看日志`);
   }
 
   async _stopProcess(serviceId, { silentOpMsg = false } = {}) {
+    this.startErrors.delete(serviceId);
     const def = SERVICE_DEFS.find((s) => s.id === serviceId);
     const port = def.ports[0];
     if (!silentOpMsg) {
@@ -1097,7 +1188,7 @@ async function tryDelegateToControlServer(verb, target, options = {}) {
   const instanceTimeoutMs = options.instanceTimeoutMs ?? 2000;
   const pollIntervalMs = options.pollIntervalMs ?? 200;
   const stateTimeoutMs = options.stateTimeoutMs ?? 12000;
-  const maxWaitMs = options.maxWaitMs ?? 90000;
+  const maxWaitMs = options.maxWaitMs ?? 210000;
 
   let port;
   let token;

@@ -20,7 +20,6 @@ import {
   patchGroup,
   patchThread,
   submitCaseFeedback,
-  type ThreadPendingAction,
   type ThreadStatePayload,
 } from "@/lib/api";
 import { mergeToolSummary } from "@/lib/snapshot";
@@ -44,6 +43,16 @@ import {
 } from "@/lib/types";
 import { useDataMode } from "@/components/providers/data-mode";
 import { useAuth } from "@/components/providers/auth-provider";
+
+/** 审批挂起动作本地补齐 action_id（api.ThreadPendingAction 索引签名已兼容，此处显式声明便于还原）。 */
+interface ThreadPendingAction {
+  action_type?: string;
+  payload?: Record<string, unknown>;
+  rule_basis?: string;
+  thread_id?: string;
+  action_id?: string;
+  [key: string]: unknown;
+}
 
 /** Real 模式按「用户:会话」缓存每轮助手消息快照，刷新后可回填历史轮次。 */
 const TURN_SNAPSHOTS_STORAGE_KEY = "wms-copilot-turn-snapshots-v1";
@@ -381,12 +390,18 @@ function approvalFromThreadState(threadId: string, state: ThreadStatePayload): A
   if (!source) return undefined;
   const payload = normalizeTicketPayload(source.payload);
   if (!payload) return undefined;
+  const sourceActionId =
+    typeof source.action_id === "string" && source.action_id ? source.action_id : undefined;
+  const interruptActionId = state.interrupts?.[0]?.action_id;
+  const fallbackActionId =
+    typeof interruptActionId === "string" && interruptActionId ? interruptActionId : undefined;
   return {
     threadId: typeof source.thread_id === "string" && source.thread_id ? source.thread_id : threadId,
     actionType: "create_compensation_ticket",
     payload,
     ruleBasis: String(source.rule_basis ?? payload.rule_citation ?? ""),
     submitting: false,
+    actionId: sourceActionId ?? fallbackActionId,
   };
 }
 
@@ -913,6 +928,11 @@ export function useWorkbench() {
     (sessionId: string, messageId: string, decision: ApprovalDecision, payload: TicketPayload) => {
       const session = sessions.find((item) => item.id === sessionId);
       if (!session) return;
+      const targetMsg = session.messages.find(
+        (message): message is AssistantMessage =>
+          message.id === messageId && message.role === "assistant",
+      );
+      const actionId = targetMsg?.approval?.actionId;
       setSessions((current) =>
         current.map((item) =>
           item.id === sessionId ? markApprovalPending(item, messageId, decision) : item,
@@ -924,6 +944,7 @@ export function useWorkbench() {
         decision,
         payload,
         existingTickets: session.snapshot.tickets,
+        ...(actionId ? { actionId } : {}),
       });
     },
     [consume, sessions],

@@ -106,7 +106,7 @@ class DatasourcePool:
 
 
 _pools: OrderedDict[tuple[asyncio.AbstractEventLoop, int, int], DatasourcePool] = OrderedDict()
-_turns: OrderedDict[tuple[int, str], tuple[float, int]] = OrderedDict()
+_turns: OrderedDict[tuple[int, str] | tuple[int, str, str], tuple[float, int]] = OrderedDict()
 _cache: OrderedDict[tuple, tuple[float, dict]] = OrderedDict()
 _column_cache: OrderedDict[tuple, tuple[float, frozenset[str]]] = OrderedDict()
 _state_lock = threading.Lock()
@@ -296,11 +296,13 @@ def _query(conn, engine: str, query: CheckedQuery, dry_run: bool, max_rows: int)
     return result
 
 
-def _charge_turn(workspace_id: int, thread_id: str | None) -> None:
+def _charge_turn(workspace_id: int, thread_id: str | None, turn_id: str | None = None) -> None:
     if not thread_id:
         return
     now = monotonic()
-    key = (workspace_id, thread_id)
+    key: tuple[int, str] | tuple[int, str, str] = (
+        (workspace_id, thread_id, turn_id) if turn_id else (workspace_id, thread_id)
+    )
     with _state_lock:
         while _turns and next(iter(_turns.values()))[0] <= now:
             _turns.popitem(last=False)
@@ -392,6 +394,7 @@ async def safe_readonly_query(
     workspace_id: int, datasource_id: int, sql: str, thread_id: str | None = None,
     dry_run: bool = False, actor_user_id: int | None = None, actor_username: str = "system",
     source: str = "mcp", scope_context: dict[str, Any] | None = None,
+    turn_id: str | None = None,
 ) -> dict:
     started = monotonic()
     # 仅允许白名单来源写入审计；dry_run 且未显式指定来源时沿用历史行为记为 admin_dry_run。
@@ -420,7 +423,7 @@ async def safe_readonly_query(
             result = {**entry[1], "cached": True}
         else:
             # 缓存未命中才扣单轮额度；命中不扣次
-            _charge_turn(workspace_id, thread_id)
+            _charge_turn(workspace_id, thread_id, turn_id)
 
             def execute(conn):
                 if scoped:

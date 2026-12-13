@@ -300,6 +300,7 @@ def verify_resume_authorization(
     pending_action: dict[str, Any] | None,
     submitted_payload: dict[str, Any] | None,
     operator: VerifiedOperator,
+    submitted_action_id: str | None = None,
 ) -> tuple[bool, str, str]:
     """核验人工审批恢复请求的合法性（防篡改租户/单号、防越权审批）。"""
     if not pending_action or not isinstance(pending_action.get("payload"), dict):
@@ -308,6 +309,13 @@ def verify_resume_authorization(
             "NO_PENDING_APPROVAL",
             "当前会话没有处于挂起等待审批的工单提案，请勿重复提交审批。",
         )
+
+    if (
+        pending_action.get("action_id")
+        and submitted_action_id is not None
+        and str(submitted_action_id).strip() != str(pending_action["action_id"]).strip()
+    ):
+        return False, "ACTION_ID_MISMATCH", "审批提案已变更或失效，请刷新后重新确认。"
 
     auth_payload = pending_action["payload"]
     auth_tenant = str(auth_payload.get("tenant_code") or "").strip().upper()

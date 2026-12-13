@@ -366,11 +366,13 @@ def create_mcp_server(
         actor_user_id: int | None = None, actor_username: str = "system",
         source: str = "mcp",
         scope_context: dict[str, Any] | None = None,
+        turn_id: str | None = None,
     ) -> dict[str, Any]:
         authorize_datasource_call(ctx)
         return await _safe_readonly_query(
             workspace_id, datasource_id, sql, thread_id, dry_run, actor_user_id, actor_username, source,
             scope_context=scope_context,
+            turn_id=turn_id,
         )
 
     @mcp.tool(description="检查数据源的连通性、可见表数量和账号只读权限")

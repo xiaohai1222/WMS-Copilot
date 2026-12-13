@@ -93,6 +93,7 @@ async function* streamReal(
             ...request.payload,
             approved_by: "ops_reviewer",
           },
+          ...(request.actionId ? { action_id: request.actionId } : {}),
         };
 
   let response: Response;

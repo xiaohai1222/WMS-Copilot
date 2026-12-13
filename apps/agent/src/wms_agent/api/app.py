@@ -188,16 +188,20 @@ def _extract_dialog_messages(raw_messages: Any) -> list[dict[str, str]]:
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    started = perf_counter()
     # 0. 生产环境安全配置门控（production 模式强制校验强随机 JWT_SECRET）
     validate_security_configuration()
 
     # 1. 自动执行版本化幂等数据库迁移、默认种子数据补齐与持久化热配置加载
     try:
         migration_summary = await anyio.to_thread.run_sync(run_pending_migrations)
+        migrated = perf_counter()
         await load_runtime_settings_from_db()
         log_event(
             logger,
             "gateway.migrations_ready",
+            migration_ms=round((migrated - started) * 1000),
+            settings_ms=round((perf_counter() - migrated) * 1000),
             applied=migration_summary.get("applied_migrations", []),
             skipped=migration_summary.get("skipped_migrations", []),
             seeded_users=migration_summary.get("seeded_users", []),
@@ -222,12 +226,26 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         log_format=settings.log_format,
     )
     # 2. 预热 Checkpointer 建表与编译图（阻塞就绪门控）；Langfuse、BM25 内存索引与只读 MCP 工具 Schema 转为后台异步预热
+    graph_start = perf_counter()
     get_compiled_graph()
+    log_event(logger, "gateway.graph_ready",
+              graph_ms=round((perf_counter() - graph_start) * 1000),
+              lifespan_ms=round((perf_counter() - started) * 1000))
+
+    _app.state.tracing = "warming"
+
+    async def _warmup_tracing() -> None:
+        try:
+            result = await anyio.to_thread.run_sync(langfuse_tracker.check_health)
+            _app.state.tracing = "ok" if result.get("auth_ok") else "unavailable"
+        except Exception:
+            _app.state.tracing = "unavailable"
+            raise
 
     async def _warmup_background() -> None:
         try:
             results = await asyncio.gather(
-                anyio.to_thread.run_sync(langfuse_tracker.check_health),
+                _warmup_tracing(),
                 retriever._ensure_bm25_index(),
                 mcp_client.list_read_only_tool_schemas(),
                 return_exceptions=True,
@@ -333,11 +351,25 @@ def create_app() -> FastAPI:
     # ============================================================
     # 1. 健康探活（检查 PostgreSQL + MCP Server 连通性）
     # ============================================================
+    @app.get("/api/ready")
+    async def ready() -> JSONResponse:
+        """只检查业务依赖，避免启动轮询反复触发 Langfuse 认证。"""
+        db_ok, mcp = await asyncio.gather(db.check_health(), mcp_client.check_health())
+        ok = db_ok and bool(mcp.get("ok"))
+        return JSONResponse({
+            "service": "wms-copilot-agent",
+            "status": "ok" if ok else "degraded",
+            "database": bool(db_ok),
+            "mcp": bool(mcp.get("ok")),
+            "tracing": getattr(app.state, "tracing", "warming"),
+        }, status_code=200 if ok else 503)
+
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
         db_ok = await db.check_health()
         mcp_status = await mcp_client.check_health()
         langfuse_status = await anyio.to_thread.run_sync(langfuse_tracker.check_health)
+        app.state.tracing = "ok" if langfuse_status.get("auth_ok") else "unavailable"
         overall_ok = db_ok and bool(mcp_status.get("ok"))
         return {
             "status": "ok" if overall_ok else "degraded",
@@ -490,6 +522,7 @@ def create_app() -> FastAPI:
     ) -> StreamingResponse:
         thread_id = (req.thread_id or "").strip() or f"thread-{uuid.uuid4().hex[:12]}"
         trace_id = f"trace-{uuid.uuid4().hex[:12]}"
+        turn_id = f"turn-{uuid.uuid4().hex[:12]}"
         retrieval_mode = req.resolved_retrieval_mode()
         workspace_id = req.workspace_id
         if workspace_id is None or operator.user_id is None:
@@ -563,6 +596,7 @@ def create_app() -> FastAPI:
                 "tool_traces": Overwrite([]),
                 "citations": [],
                 "thread_id": thread_id,
+                "turn_id": turn_id,
                 "user_query": req.message,
                 "retrieval_mode": retrieval_mode,
                 "operator_id": operator.operator_id,
@@ -748,6 +782,7 @@ def create_app() -> FastAPI:
         ok, err_code, err_msg = verify_resume_authorization(
             pending_action=pending_action if has_interrupt else None,
             submitted_payload=submitted,
+            submitted_action_id=req.action_id,
             operator=operator,
         )
         if not ok:
@@ -767,6 +802,7 @@ def create_app() -> FastAPI:
 
         assert pending_action is not None
         auth_ticket_type = str(pending_action["payload"].get("ticket_type", "TICKET"))
+        auth_action_id = str(pending_action.get("action_id") or auth_ticket_type)
         sanitized_payload = dict(submitted or {})
         # 将 Decimal 转为字符串便于 LangGraph Checkpointer msgpack 序列化
         if "amount" in sanitized_payload and sanitized_payload["amount"] is not None:
@@ -778,7 +814,7 @@ def create_app() -> FastAPI:
                 "payload": sanitized_payload,
                 # P1-#1：强制注入网关可信操作人，彻底阻断请求体伪造 approved_by
                 "approved_by": operator.operator_id,
-                "idempotency_key": f"hitl:{req.thread_id}:{auth_ticket_type}",
+                "idempotency_key": f"hitl:{req.thread_id}:{auth_action_id}",
             }
         )
 

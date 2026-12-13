@@ -521,6 +521,7 @@ async def diagnose_agent_node(
                         actor_user_id=state.get("user_id"),
                         actor_username=state.get("operator_id"),
                         thread_id=state.get("thread_id"),
+                        turn_id=state.get("turn_id"),
                         source="mcp",
                         scope_context=scope_context,
                     )
@@ -1076,6 +1077,9 @@ async def action_proposal_node(state: AgentState) -> dict[str, Any]:
                         proposal = None
                         break
 
+    if proposal is not None:
+        proposal["action_id"] = f"act_{uuid.uuid4().hex[:12]}"
+
     label = (
         f"已生成待审批工单提案（{proposal['payload']['ticket_type']}，金额 {proposal['payload']['amount']:.2f} 元）"
         if proposal is not None
@@ -1128,6 +1132,7 @@ async def human_approval_node(state: AgentState) -> dict[str, Any]:
     resume_value = interrupt(
         {
             "thread_id": state["thread_id"],
+            "action_id": pending.get("action_id"),
             "action_type": pending["action_type"],
             "payload": pending["payload"],
             "rule_basis": pending["rule_basis"],
@@ -1180,10 +1185,8 @@ async def execute_action_node(state: AgentState) -> dict[str, Any]:
     trusted_operator = str(
         approval.get("approved_by") or state.get("operator_id") or settings.trusted_default_operator
     )
-    idempotency_key = str(
-        approval.get("idempotency_key")
-        or f"hitl:{state['thread_id']}:{base_payload.get('ticket_type', 'TICKET')}"
-    )
+    auth_key = pending.get("action_id") or base_payload.get("ticket_type", "TICKET")
+    idempotency_key = str(approval.get("idempotency_key") or f"hitl:{state['thread_id']}:{auth_key}")
 
     tool_args: dict[str, Any] = {
         "order_no": base_payload.get("order_no"),

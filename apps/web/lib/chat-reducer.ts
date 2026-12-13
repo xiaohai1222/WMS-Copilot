@@ -113,6 +113,7 @@ function reduceAssistant(message: AssistantMessage, event: SseEvent): AssistantM
               payload: event.data.payload,
               ruleBasis: event.data.rule_basis,
               submitting: false,
+              actionId: event.data.action_id,
             },
       };
     case "done":

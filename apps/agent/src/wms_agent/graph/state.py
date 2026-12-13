@@ -45,6 +45,7 @@ class AgentState(TypedDict, total=False):
 
     # 请求与运行上下文
     thread_id: str
+    turn_id: str
     user_query: str
     retrieval_mode: str  # hybrid_rerank | vector_only | hybrid
 

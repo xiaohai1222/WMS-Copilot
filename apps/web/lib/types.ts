@@ -69,6 +69,7 @@ export interface InterruptApprovalData {
   action_type: "create_compensation_ticket";
   payload: TicketPayload;
   rule_basis: string;
+  action_id?: string;
 }
 
 export interface DoneData {
@@ -234,6 +235,7 @@ export interface ApprovalState {
   pendingDecision?: ApprovalDecision;
   decision?: ApprovalDecision;
   error?: string;
+  actionId?: string;
 }
 
 export interface OrderMeta {
@@ -423,6 +425,7 @@ export interface ResumeStreamRequest {
   decision: ApprovalDecision;
   payload: TicketPayload;
   existingTickets: TicketView[];
+  actionId?: string;
 }
 
 export type StreamRequest = ChatStreamRequest | ResumeStreamRequest;

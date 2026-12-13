@@ -97,6 +97,7 @@ class ChatResumeRequest(BaseModel):
 
     thread_id: str = Field(min_length=1, max_length=128)
     decision: Literal["approve", "reject", "edit"]
+    action_id: str | None = Field(default=None, min_length=1, max_length=64)
     payload: ResumeTicketPayload | None = None
 
 
