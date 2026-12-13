@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
 from decimal import Decimal
@@ -22,6 +23,7 @@ from wms_agent.db import db
 from wms_agent.graph.state import AgentState
 from wms_agent.graph.guards import (
     _BUSINESS_ENTITY_RE,
+    _CODE_DIAGNOSE_HINTS,
     _DELEGATE_ACTION_RE,
     _DEMO_ENTITY_RE,
     _EXPLICIT_ACTION_PATTERNS,
@@ -45,6 +47,7 @@ from wms_agent.graph.guards import (
     _resolve_bound_tenants,
     detect_route_intent,
     detect_wants_ticket_action,
+    is_followup_live_query,
 )
 from wms_agent.graph.prompts import (
     _DEVELOPER_SYNTHESIS_RULE,
@@ -177,11 +180,53 @@ def _build_llm(
     return ChatOpenAI(**kwargs)
 
 
+_LIVE_ORDER_NO_RE = re.compile(
+    r"[A-Za-z0-9_-]*[A-Za-z][A-Za-z0-9_-]*\d[A-Za-z0-9_-]{3,}|"
+    r"[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*[A-Za-z][A-Za-z0-9_-]{3,}"
+)
+_LIVE_TENANT_RE = re.compile(
+    r"(?:服务商|租户|supplierId|supplier_id)\s*[:：=]?\s*\d+"
+)
+_LIVE_STATUS_KEYWORDS = (
+    "现在",
+    "当前",
+    "最新",
+    "查一下",
+    "重新查",
+    "再查",
+    "还是不对",
+    "为什么没",
+    "为什么失败",
+    "处理进度",
+    "卡在",
+    "这单",
+)
+
+
+def _should_bypass_l1_for_live_query(query: str) -> bool:
+    """实时订单/状态追问应绕过 L1 案例短路，走活数据排查。"""
+    if not query:
+        return False
+    if _LIVE_ORDER_NO_RE.search(query):
+        return True
+    if _LIVE_TENANT_RE.search(query):
+        return True
+    if any(kw in query for kw in _LIVE_STATUS_KEYWORDS):
+        return True
+    if _CODE_DIAGNOSE_HINTS.search(query):
+        return True
+    if detect_wants_ticket_action(query):
+        return True
+    return False
+
+
 async def case_short_circuit_node(state: AgentState) -> dict[str, Any]:
     started_at = time.monotonic()
     query = state.get("user_query", "").strip()
     workspace_id = state.get("workspace_id")
     if state.get("bypass_l1") or workspace_id is None or not query:
+        return {"l1_hit_case": None}
+    if _should_bypass_l1_for_live_query(query):
         return {"l1_hit_case": None}
 
     case = await search_l1_case(query, workspace_id, settings.l1_short_circuit_threshold)
@@ -288,9 +333,12 @@ async def router_node(
             if prev_query:
                 query = f"{prev_query}（补充：{supplement}）"
 
+    if is_followup_live_query(query):
+        prev_query = _prev_human_query(state.get("messages"), current_query=query)
+        if prev_query and detect_route_intent(prev_query) == "ops_diagnose":
+            query = f"{prev_query}（追问：{query}）"
+
     route_intent = detect_route_intent(query)
-    if route_intent == "rule_only" and await _workspace_has_real_sources(state.get("workspace_id")):
-        route_intent = "ops_diagnose"
     wants_action = detect_wants_ticket_action(query)
     role = str((config.get("metadata") or {}).get("user_role") or state.get("user_role") or "operator")
     missing_tenant_prompt = _check_missing_tenant_prompt(
@@ -1331,6 +1379,26 @@ async def synthesize_node(
     else:
         system_prompt = _SYNTHESIS_COMMON_BASE + _OPERATOR_SYNTHESIS_RULE
     citations = state.get("citations") or []
+    if (
+        state.get("route_intent") == "rule_only"
+        and not citations
+        and await _workspace_has_real_sources(state.get("workspace_id"))
+    ):
+        msg = (
+            "当前工作区尚未接入业务规则文档，无法依据内部规则直接提供标准或金额，"
+            "请联系管理员在知识库中上传对应规则文档后再查询。"
+        )
+        _emit("token", {"content": msg})
+        _emit(
+            "node_status",
+            {"node": "synthesize_node", "status": "done", "label": "答复生成完毕"},
+        )
+        return {
+            "final_answer": msg,
+            "messages": [AIMessage(content=msg)],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0},
+        }
+
     citation_blocks = [
         f"[{c['index']}] 《{c['doc_title']}》- {c['section']}\n{c['snippet']}"
         for c in citations

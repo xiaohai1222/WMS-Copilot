@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -26,6 +28,12 @@ CASES = [
 
 DB_KEYS = ("query", "sql", "datasource", "schema", "table", "order")
 CODE_KEYS = ("code", "symbol", "repo", "trace", "search", "file", "read_")
+PROVIDER_REQUEST = re.compile(
+    r"(?<!无)(?<!不)(?<!不需)(?<!无需)(?<!不必)(?<!不需要)"
+    r"(?:提供|补充|填写|输入|告知|给出|请问|需要|缺少|确认)[^。！？\n]{0,30}服务商\s*(?:ID|编号)"
+    r"|服务商\s*(?:ID|编号)\s*(?:是\s*)?(?:多少|什么|[？?])",
+    re.IGNORECASE,
+)
 
 
 def classify_tool(name: str) -> str:
@@ -35,6 +43,40 @@ def classify_tool(name: str) -> str:
     if any(k in low for k in DB_KEYS):
         return "db"
     return "other"
+
+
+def evaluate_auto_check(
+    case_id: str,
+    *,
+    answer: str,
+    error: str,
+    tool_calls_total: int,
+    db_calls: int,
+    code_calls: int,
+    stream_missing_label: int,
+    hist_count: int,
+    hist_missing: int,
+) -> bool:
+    """按样本类型判定 A0 auto_check，不依赖真实业务模型。"""
+    if error or not answer.strip():
+        return False
+    if case_id == "A0_RULE":
+        return not bool(PROVIDER_REQUEST.search(answer))
+    if case_id == "A0_DEV_CODE":
+        return (
+            tool_calls_total > 0
+            and code_calls > 0
+            and hist_count > 0
+            and stream_missing_label == 0
+            and hist_missing == 0
+        )
+    return (
+        tool_calls_total > 0
+        and db_calls > 0
+        and hist_count > 0
+        and stream_missing_label == 0
+        and hist_missing == 0
+    )
 
 
 def merge_wall_s(intervals: list[tuple[float, float]]) -> float:
@@ -86,7 +128,8 @@ async def run_one(
     client: httpx.AsyncClient, sem: asyncio.Semaphore, case_id: str, username: str, question: str
 ) -> dict[str, Any]:
     async with sem:
-        started = time.perf_counter()
+        started = None
+        duration_s = 0.0
         events: list[tuple[str, dict[str, Any]]] = []
         all_iv: list[tuple[float, float]] = []
         db_iv: list[tuple[float, float]] = []
@@ -99,7 +142,8 @@ async def run_one(
         try:
             token = await login(client, username)
             headers = {"Authorization": f"Bearer {token}"}
-            body = {"message": question, "bypass_l1": False}
+            body = {"message": question, "bypass_l1": False, "workspace_id": 1}
+            started = time.perf_counter()
             async with client.stream(
                 "POST", f"{BASE}/api/chat/stream", json=body, headers=headers, timeout=180.0
             ) as resp:
@@ -130,14 +174,17 @@ async def run_one(
                             thread_id = str(data.get("thread_id") or "")
                         elif ev_name == "error" and not error:
                             error = str(data.get("message") or data)
+            duration_s = round(time.perf_counter() - started, 1)
+            started = None
             if thread_id:
                 st = await client.get(f"{BASE}/api/threads/{thread_id}/state", headers=headers, timeout=20.0)
                 if st.status_code == 200:
                     thread_state = st.json()
         except Exception as exc:  # noqa: BLE001
+            if started is not None:
+                duration_s = round(time.perf_counter() - started, 1)
             error = f"{type(exc).__name__}: {exc}"
 
-        duration_s = round(time.perf_counter() - started, 1)
         tool_ends = [d for e, d in events if e == "tool_end"]
         db_calls = sum(1 for d in tool_ends if classify_tool(str(d.get("tool") or "")) == "db")
         code_calls = sum(1 for d in tool_ends if classify_tool(str(d.get("tool") or "")) == "code")
@@ -149,6 +196,17 @@ async def run_one(
         non_tool_overhead_s = round(max(0.0, duration_s - tool_wall_s), 1)
 
         hist_count, hist_missing, sql_breakdown = inspect_history_traces(thread_state)
+        auto_check = evaluate_auto_check(
+            case_id,
+            answer=answer,
+            error=error,
+            tool_calls_total=len(tool_ends),
+            db_calls=db_calls,
+            code_calls=code_calls,
+            stream_missing_label=stream_missing_label,
+            hist_count=hist_count,
+            hist_missing=hist_missing,
+        )
         done_events = [d for e, d in events if e == "done"]
         usage: Any = "未在SSE暴露"
         for d in done_events:
@@ -160,6 +218,8 @@ async def run_one(
             "case_id": case_id,
             "username": username,
             "thread_id": thread_id,
+            "answer_preview": answer[:300],
+            "auto_check": auto_check,
             "duration_s": duration_s,
             "tool_wall_s": tool_wall_s,
             "db_wall_s": db_wall_s,
@@ -179,9 +239,11 @@ async def run_one(
 
 
 async def main() -> None:
+    only = {cid.strip() for cid in os.getenv("A0_ONLY", "").split(",") if cid.strip()}
+    cases = [case for case in CASES if not only or case[0] in only]
     sem = asyncio.Semaphore(3)
     async with httpx.AsyncClient() as client:
-        results = await asyncio.gather(*(run_one(client, sem, cid, user, q) for cid, user, q in CASES))
+        results = await asyncio.gather(*(run_one(client, sem, cid, user, q) for cid, user, q in cases))
     OUT_PATH.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(results, ensure_ascii=False, indent=2))
 

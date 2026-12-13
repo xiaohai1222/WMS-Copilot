@@ -152,7 +152,12 @@ def test_query_timeline(query_trace: dict[str, Any]) -> None:
 
 @pytest.mark.parametrize("event", ["tool_start", "tool_end"])
 def test_support_tool_details(event: str, query_trace: dict[str, Any]) -> None:
-    assert _chat_event_data(event, query_trace, "support") == {**query_trace, "hidden_details": False}
+    expected_label = "正在查询订单与操作记录" if event == "tool_start" else "已查询订单与操作记录"
+    assert _chat_event_data(event, query_trace, "support") == {
+        **query_trace,
+        "hidden_details": False,
+        "display_label": expected_label,
+    }
 
 
 @pytest.mark.asyncio
@@ -578,4 +583,162 @@ def test_detect_wants_ticket_action_positive_and_negative_cases() -> None:
             assert detect_wants_ticket_action(item["question"]) is False, (
                 f"评测题 {item['id']} 不应误触发写意图: {item['question']}"
             )
+
+
+def test_a11_code_route_and_tenant_bypass() -> None:
+    """A1.1-1: 研发读码提问路由为 ops_diagnose 且研发角色不被缺租户拦截；纯规则仍为 rule_only。"""
+    from wms_agent.graph.guards import _check_missing_tenant_prompt, detect_route_intent
+
+    code_queries = [
+        "请结合源码分析库存扣减流程",
+        "订单创建到估算费用的整体业务流程是什么？请结合源码定位关键入口方法",
+    ]
+    for q in code_queries:
+        assert detect_route_intent(q) == "ops_diagnose", f"读码提问应路由为 ops_diagnose: {q}"
+        assert (
+            _check_missing_tenant_prompt(
+                query=q,
+                role="developer",
+                data_scope=None,
+                allowed_tenants=None,
+                route_intent="ops_diagnose",
+            )
+            is None
+        )
+
+    assert detect_route_intent("物流超期赔付标准是多少？") == "rule_only"
+
+    from wms_agent.graph.nodes import _should_bypass_l1_for_live_query
+
+    assert _should_bypass_l1_for_live_query("请结合源码分析库存扣减流程") is True
+    assert _should_bypass_l1_for_live_query("订单创建到估算费用的整体业务流程是什么？请结合源码定位关键入口方法") is True
+    assert _should_bypass_l1_for_live_query("物流超期赔付标准是多少？") is False
+
+
+@pytest.mark.asyncio
+async def test_a11_followup_live_query_inherits_context() -> None:
+    """A1.1-2: 实时追问路由为 ops_diagnose，且 router_node 在上轮订单排障历史下正确继承上下文。"""
+    from langchain_core.messages import AIMessage, HumanMessage
+    from wms_agent.graph.guards import detect_route_intent
+    from wms_agent.graph.nodes import router_node
+
+    for q in ("这单呢", "再查一次"):
+        assert detect_route_intent(q) == "ops_diagnose"
+
+    state: dict[str, Any] = {
+        "user_query": "再查一次",
+        "messages": [
+            HumanMessage(content="服务商 1008 的订单 2012119D2PPTUE 为什么失败？"),
+            AIMessage(content="已核查该单记录。"),
+            HumanMessage(content="再查一次"),
+        ],
+        "user_role": "operator",
+        "data_scope": {"tenant_ids": ["1008"]},
+        "allowed_tenants": ["1008"],
+    }
+    res = await router_node(state, config={"metadata": {"user_role": "operator"}})
+    assert res["route_intent"] == "ops_diagnose"
+    assert "2012119D2PPTUE" in res["user_query"]
+    assert res["missing_tenant_prompt"] is None
+
+
+def test_a11_operator_sql_sanitized_in_timeline_and_event() -> None:
+    """A1.1-3: 运营日志自由文本含 SQL/表名时彻底脱敏，不透出 SQL 原文。"""
+    from wms_agent.api.app import _timeline_row
+
+    row = {
+        "operTime": "2026-12-13 10:00:00",
+        "title": "执行 SELECT * FROM tb_order_1008 WHERE order_no='2012119D2PPTUE'",
+        "content": "SELECT order_no, status FROM tb_order_1008 WHERE supplier_id=1008 LIMIT 10",
+    }
+    sanitized = _timeline_row(row)
+    assert "SELECT" not in (sanitized["title"] or "")
+    assert "tb_order_1008" not in (sanitized["title"] or "")
+    assert "SELECT" not in (sanitized["content"] or "")
+    assert "tb_order_1008" not in (sanitized["content"] or "")
+
+    ev = {
+        "call_id": "c-sql-1",
+        "tool": "trigger_track_resync",
+        "summary": {
+            "ok": False,
+            "message": "查询 tb_order_1008 失败: SELECT * FROM tb_order_1008",
+        },
+    }
+    op_ev = _chat_event_data("tool_end", ev, "operator")
+    msg = op_ev["summary"]["message"]
+    assert "SELECT" not in msg
+    assert "tb_order_1008" not in msg
+
+    mixed = _timeline_row({"title": "OrderService.saveOrder()", "content": "执行SELECT id FROM demo_table"})
+    assert "OrderService" not in (mixed["title"] or "")
+    assert "saveOrder" not in (mixed["title"] or "")
+    assert "SELECT" not in (mixed["content"] or "")
+    assert "demo_table" not in (mixed["content"] or "")
+
+
+def test_a11_trace_cross_repo_flow_label() -> None:
+    """A1.1-4: trace_cross_repo_flow 具备中文业务标签。"""
+    start_ev = _chat_event_data("tool_start", {"call_id": "c1", "tool": "trace_cross_repo_flow"}, "operator")
+    end_ev = _chat_event_data(
+        "tool_end",
+        {"call_id": "c1", "tool": "trace_cross_repo_flow", "summary": {"ok": True}},
+        "operator",
+    )
+    assert start_ev["display_label"] == "正在追踪跨仓调用链"
+    assert end_ev["display_label"] == "已追踪跨仓调用链"
+
+
+def test_a11_evaluate_auto_check_strict_gate() -> None:
+    """A1.1-5: evaluate_auto_check 在零工具调用、空历史或报错时返回 False，满足条件时返回 True。"""
+    import sys
+
+    eval_dir = str(REPO_ROOT / "evals" / "a0_baseline")
+    if eval_dir not in sys.path:
+        sys.path.insert(0, eval_dir)
+    from run_a0_baseline import evaluate_auto_check
+
+    assert (
+        evaluate_auto_check(
+            "A0_DEV_ORDER",
+            answer="已定位原因",
+            error="",
+            tool_calls_total=0,
+            db_calls=0,
+            code_calls=0,
+            stream_missing_label=0,
+            hist_count=0,
+            hist_missing=0,
+        )
+        is False
+    )
+    assert (
+        evaluate_auto_check(
+            "A0_DEV_CODE",
+            answer="入口方法为 createOrder",
+            error="",
+            tool_calls_total=2,
+            db_calls=0,
+            code_calls=2,
+            stream_missing_label=0,
+            hist_count=2,
+            hist_missing=0,
+        )
+        is True
+    )
+    assert (
+        evaluate_auto_check(
+            "A0_OPS_ORDER",
+            answer="订单已完成",
+            error="TimeoutError",
+            tool_calls_total=2,
+            db_calls=2,
+            code_calls=0,
+            stream_missing_label=0,
+            hist_count=2,
+            hist_missing=0,
+        )
+        is False
+    )
+
 

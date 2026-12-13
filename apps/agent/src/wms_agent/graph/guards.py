@@ -94,6 +94,17 @@ _OPS_KEYWORD_HINTS = (
     "订单统计",
 )
 
+_CODE_DIAGNOSE_HINTS = re.compile(
+    r"源码|代码|入口方法|调用链|方法名|类名|函数|接口实现|定位实现|哪个类|哪个方法|跨仓|"
+    r"Controller|Service|Mapper|MyBatis",
+    re.IGNORECASE,
+)
+
+_FOLLOWUP_LIVE_HINTS = (
+    "这单", "再查", "重新查", "再看下", "还是不对", "处理进度", "卡在",
+)
+
+
 def detect_wants_ticket_action(query: str) -> bool:
     """判定用户是否明确要求建单/调账/赔付/修复提案（含只读否定词与纯疑问句门控）。"""
     text = query.strip()
@@ -131,11 +142,22 @@ _PUBLIC_TOPIC_RE = re.compile(
     re.IGNORECASE,
 )
 
+def is_followup_live_query(query: str) -> bool:
+    """识别未指定具体业务实体或单号的实时追问。"""
+    return (
+        any(kw in query for kw in _FOLLOWUP_LIVE_HINTS)
+        and not _BUSINESS_ENTITY_RE.search(query)
+        and not _REAL_ORDER_NO_RE.search(query)
+    )
+
+
 def detect_route_intent(query: str) -> str:
     """判定走纯规则检索（rule_only）还是先走只读 MCP 排障（ops_diagnose）。"""
     if _BUSINESS_ENTITY_RE.search(query) or _REAL_ORDER_NO_RE.search(query):
         return "ops_diagnose"
-    if any(kw in query for kw in _OPS_KEYWORD_HINTS):
+    if _CODE_DIAGNOSE_HINTS.search(query) or any(
+        kw in query for kw in _OPS_KEYWORD_HINTS + _FOLLOWUP_LIVE_HINTS
+    ):
         return "ops_diagnose"
     return "rule_only"
 
@@ -172,7 +194,7 @@ def _check_missing_tenant_prompt(
         return None
     if (
         role in ("support", "developer", "admin")
-        and _PUBLIC_TOPIC_RE.search(query)
+        and (_PUBLIC_TOPIC_RE.search(query) or _CODE_DIAGNOSE_HINTS.search(query))
         and not _BUSINESS_ENTITY_RE.search(query)
         and not _REAL_ORDER_NO_RE.search(query)
     ):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -77,7 +78,52 @@ _OPERATOR_TOOL_LABELS: dict[str, str] = {
     "list_related_tickets": "查询关联工单",
     "create_compensation_ticket": "提交处理工单",
     "trigger_track_resync": "同步物流轨迹",
+    "list_datasources": "列出可用数据源",
+    "search_code_symbol": "检索代码符号",
+    "read_code_slice": "读取代码片段",
+    "locate_symbol_definition": "定位符号定义",
+    "extract_sql_tables": "解析 SQL 表映射",
+    "trace_code_clues": "追踪跨仓代码线索",
+    "trace_cross_repo_flow": "追踪跨仓调用链",
+    "list_workspace_repos": "列出关联代码仓",
 }
+
+_OPERATOR_SQL_RE = re.compile(
+    r"```(?:sql|mysql|postgresql|tsql)(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_])SELECT(?![A-Za-z0-9_])[\s\S]*?(?<![A-Za-z0-9_])FROM(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_])UPDATE(?![A-Za-z0-9_])[\s\S]*?(?<![A-Za-z0-9_])SET(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_])INSERT\s+INTO(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_])DELETE\s+FROM(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_])EXPLAIN(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_])SHOW\s+(?:TABLES|COLUMNS)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_OPERATOR_CODE_CALL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*\([^()\n]{0,80}\)"
+)
+_OPERATOR_INTERNAL_ID_RE = re.compile(
+    r"(?<![a-zA-Z0-9_$])"
+    r"(?:tb_[a-z0-9_]+|orders_archive|charge_count|raw_bin_detail|wms-[a-z-]+)"
+    r"(?![a-zA-Z0-9_$])",
+    re.IGNORECASE,
+)
+_OPERATOR_CODE_PATH_RE = re.compile(
+    r"(?<![a-zA-Z0-9_$])"
+    r"(?:[A-Za-z]:)?[/\\]?[A-Za-z0-9_.-]+(?:[/\\][A-Za-z0-9_.-]+)*\.(?:java|py|xml)\b",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_operator_text(text: str | None) -> str | None:
+    """运营视图文本脱敏：隐藏 SQL / 内部表名 / 仓代号 / 代码路径。"""
+    if text is None or text == "":
+        return text
+    if _OPERATOR_SQL_RE.search(text):
+        return "系统处理记录（技术细节已隐藏）"
+    cleaned = _OPERATOR_INTERNAL_ID_RE.sub("业务数据", text)
+    cleaned = _OPERATOR_CODE_PATH_RE.sub("业务数据", cleaned)
+    cleaned = _OPERATOR_CODE_CALL_RE.sub("业务处理", cleaned)
+    return cleaned
 
 
 def _timeline_row(row: dict[str, Any]) -> dict[str, str | None]:
@@ -87,31 +133,60 @@ def _timeline_row(row: dict[str, Any]) -> dict[str, str | None]:
                 return str(row[key])
         return None
 
-    content = first("content", "remark", "message")
+    title = _sanitize_operator_text(first("title", "action", "status"))
+    content = _sanitize_operator_text(first("content", "remark", "message"))
     return {
         "time": first("operTime", "createTime", "create_time", "updateTime", "update_time", "time"),
-        "title": first("title", "action", "status"),
+        "title": title[:200] if title else title,
         "content": content[:200] if content else content,
     }
+
+
+def _tool_display_label(event: str, tool_name: str, summary: dict[str, Any], role: str) -> str:
+    """全角色统一业务中文标签；仅 admin/developer 可附加数据源名。"""
+    action = _OPERATOR_TOOL_LABELS.get(tool_name, "核查业务信息")
+    if event == "tool_start":
+        label = f"正在{action}"
+    elif summary.get("ok") is False or summary.get("decision") == "blocked":
+        label = f"{action}（已拦截/失败）"
+    elif (
+        tool_name == "safe_readonly_query"
+        and len(summary.get("rows") or []) == 0
+        and summary.get("returned_rows", 0) == 0
+    ):
+        label = f"{action}（无记录）"
+    else:
+        label = f"已{action}"
+
+    if role in ("admin", "developer"):
+        datasource_name = summary.get("datasource_name")
+        if isinstance(datasource_name, str) and datasource_name:
+            label = f"{label} · {datasource_name}"
+    return label
 
 
 def _chat_event_data(event: str, data: dict[str, Any], role: str) -> dict[str, Any]:
     if event not in ("tool_start", "tool_end"):
         return data
-    if role in ("admin", "developer", "support"):
-        return {**data, "hidden_details": False}
+
     tool_name = str(data.get("tool") or "")
-    action = _OPERATOR_TOOL_LABELS.get(tool_name, "核查业务信息")
+    source = data.get("summary") if isinstance(data.get("summary"), dict) else {}
+    display_label = _tool_display_label(event, tool_name, source, role)
+
+    # admin / developer / support：保留原字段，统一补 display_label
+    if role in ("admin", "developer", "support"):
+        return {**data, "display_label": display_label, "hidden_details": False}
+
+    # operator：严格脱敏，不暴露库名 / SQL / 代码路径
     visible = {
         "call_id": data["call_id"],
         "tool": data["tool"],
-        "display_label": f"正在{action}" if event == "tool_start" else f"已{action}",
+        "display_label": display_label,
         "hidden_details": True,
         "args": {},
     }
     if event == "tool_end":
         visible["duration_ms"] = data.get("duration_ms", 0)
-        source = data.get("summary") or {}
         summary: dict[str, Any] = {"ok": source.get("ok") is True}
         if tool_name == "safe_readonly_query":
             rows = source.get("rows") or []
@@ -127,7 +202,7 @@ def _chat_event_data(event: str, data: dict[str, Any], role: str) -> dict[str, A
             }
         elif tool_name in ("create_compensation_ticket", "trigger_track_resync") and not summary["ok"]:
             if isinstance(source.get("message"), str):
-                summary["message"] = source["message"]
+                summary["message"] = _sanitize_operator_text(source["message"])
         visible["summary"] = summary
     return visible
 
