@@ -49,6 +49,7 @@ from wms_agent.graph.guards import (
     detect_route_intent,
     detect_wants_ticket_action,
     is_followup_live_query,
+    should_bypass_l1_short_circuit,
 )
 from wms_agent.graph.prompts import (
     _DEVELOPER_SYNTHESIS_RULE,
@@ -225,7 +226,7 @@ async def case_short_circuit_node(state: AgentState) -> dict[str, Any]:
     started_at = time.monotonic()
     query = state.get("user_query", "").strip()
     workspace_id = state.get("workspace_id")
-    if state.get("bypass_l1") or workspace_id is None or not query:
+    if state.get("bypass_l1") or state.get("missing_tenant_prompt") or workspace_id is None or not query or should_bypass_l1_short_circuit(query):
         return {"l1_hit_case": None}
     if _should_bypass_l1_for_live_query(query):
         return {"l1_hit_case": None}
@@ -360,6 +361,7 @@ async def router_node(
             "route_intent": route_intent,
             "wants_ticket_action": wants_action,
             "needs_rag": False,
+            "rule_kb_short_circuit": False,
             "missing_tenant_prompt": missing_tenant_prompt,
             "final_answer": missing_tenant_prompt,
             "messages": [AIMessage(content=missing_tenant_prompt)],
@@ -385,6 +387,7 @@ async def router_node(
         "route_intent": route_intent,
         "wants_ticket_action": wants_action,
         "needs_rag": True,
+        "rule_kb_short_circuit": False,
         "missing_tenant_prompt": None,
         "order_context": {},
         "pending_action": None,
@@ -705,6 +708,7 @@ async def diagnose_agent_node(
                 {
                     "call_id": call_id,
                     "tool": tool_name,
+                    "args": tool_args,
                     "duration_ms": duration_ms,
                     "summary": summary,
                 },
@@ -853,7 +857,23 @@ async def rag_node(
             "node_status",
             {"node": "rag_node", "status": "done", "label": "本工作区尚未接入规则文档"},
         )
-        return {"citations": []}
+        if state.get("route_intent") == "rule_only":
+            msg = (
+                "当前工作区尚未接入业务规则文档，暂无法依据规则库直接回答该问题。"
+                "如需排查具体订单或系统异常，请补充单号与服务商 ID；"
+                "如需接入本工作区专属规则文档，请联系管理员在管理台配置。"
+            )
+            _emit("token", {"content": msg})
+            return {
+                "citations": [],
+                "rule_kb_short_circuit": True,
+                "final_answer": msg,
+                "messages": [AIMessage(content=msg)],
+                "pending_action": None,
+                "approval_decision": None,
+                "execution_result": None,
+            }
+        return {"citations": [], "rule_kb_short_circuit": False}
     mode: RetrievalMode = (
         mode_raw if mode_raw in ("vector_only", "hybrid", "hybrid_rerank") else "hybrid_rerank"
     )
@@ -927,7 +947,7 @@ async def rag_node(
         },
     )
 
-    return {"citations": citations}
+    return {"citations": citations, "rule_kb_short_circuit": False}
 
 
 # ============================================================

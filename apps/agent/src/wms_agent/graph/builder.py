@@ -28,6 +28,12 @@ def _route_after_router(state: AgentState) -> str:
     return "diagnose_agent_node"
 
 
+def _route_after_rag(state: AgentState) -> str:
+    if state.get("rule_kb_short_circuit"):
+        return END
+    return "action_proposal_node"
+
+
 def _route_after_proposal(state: AgentState) -> str:
     if state.get("pending_action"):
         return "human_approval_node"
@@ -71,7 +77,11 @@ def build_wms_graph(*, checkpointer: Any | None = None) -> Any:
         },
     )
     builder.add_edge("diagnose_agent_node", "rag_node")
-    builder.add_edge("rag_node", "action_proposal_node")
+    builder.add_conditional_edges(
+        "rag_node",
+        _route_after_rag,
+        {END: END, "action_proposal_node": "action_proposal_node"},
+    )
     builder.add_conditional_edges(
         "action_proposal_node",
         _route_after_proposal,

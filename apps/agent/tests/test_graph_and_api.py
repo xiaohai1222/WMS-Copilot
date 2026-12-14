@@ -150,13 +150,15 @@ def test_query_timeline(query_trace: dict[str, Any]) -> None:
     }
 
 
-@pytest.mark.parametrize("event", ["tool_start", "tool_end"])
-def test_support_tool_details(event: str, query_trace: dict[str, Any]) -> None:
-    expected_label = "正在查询订单与操作记录" if event == "tool_start" else "已查询订单与操作记录"
+@pytest.mark.parametrize(
+    ("event", "expected_label"),
+    [("tool_start", "正在查询订单与操作记录"), ("tool_end", "已查询订单与操作记录")],
+)
+def test_support_tool_details(event: str, expected_label: str, query_trace: dict[str, Any]) -> None:
     assert _chat_event_data(event, query_trace, "support") == {
         **query_trace,
-        "hidden_details": False,
         "display_label": expected_label,
+        "hidden_details": False,
     }
 
 

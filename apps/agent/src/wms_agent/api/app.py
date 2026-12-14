@@ -42,6 +42,7 @@ from wms_agent.config import settings
 from wms_agent.db import db
 from wms_agent.graph.builder import get_compiled_graph
 from wms_agent.graph.checkpointer import checkpointer_manager
+from wms_agent.graph.guards import _hide_operator_technical_details
 from wms_agent.graph.nodes import close_llm_http_client
 from wms_agent.mcp_client import mcp_client
 from wms_agent.migrations import run_pending_migrations
@@ -67,7 +68,7 @@ def _format_sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-_OPERATOR_TOOL_LABELS: dict[str, str] = {
+_TOOL_DISPLAY_LABELS: dict[str, str] = {
     "inspect_datasource_schema": "核对业务数据结构",
     "safe_readonly_query": "查询订单与操作记录",
     "get_order_detail": "查询订单详情",
@@ -80,13 +81,14 @@ _OPERATOR_TOOL_LABELS: dict[str, str] = {
     "trigger_track_resync": "同步物流轨迹",
     "list_datasources": "列出可用数据源",
     "search_code_symbol": "检索代码符号",
-    "read_code_slice": "读取代码片段",
-    "locate_symbol_definition": "定位符号定义",
+    "locate_symbol_definition": "定位方法与定义",
     "extract_sql_tables": "解析 SQL 表映射",
     "trace_code_clues": "追踪跨仓代码线索",
     "trace_cross_repo_flow": "追踪跨仓调用链",
     "list_workspace_repos": "列出关联代码仓",
+    "read_code_slice": "阅读源码片段",
 }
+_OPERATOR_TOOL_LABELS = _TOOL_DISPLAY_LABELS
 
 _OPERATOR_SQL_RE = re.compile(
     r"```(?:sql|mysql|postgresql|tsql)(?![A-Za-z0-9_])"
@@ -126,15 +128,44 @@ def _sanitize_operator_text(text: str | None) -> str | None:
     return cleaned
 
 
-def _timeline_row(row: dict[str, Any]) -> dict[str, str | None]:
+def _build_tool_display_label(event: str, tool_name: str, data: dict[str, Any]) -> str:
+    """根据事件类型与工具返回摘要构建面向前端展示的状态标签。"""
+    action = _TOOL_DISPLAY_LABELS.get(tool_name, "核查业务信息")
+    if event == "tool_start":
+        return f"正在{action}"
+    summary = data.get("summary")
+    if not isinstance(summary, dict):
+        summary = {}
+    if summary.get("ok") is False or str(summary.get("decision") or "").lower() == "blocked":
+        return f"{action}失败"
+    row_count = summary.get("row_count")
+    is_empty = (
+        summary.get("found") is False
+        or (not isinstance(row_count, bool) and row_count == 0)
+        or (isinstance(summary.get("rows"), list) and len(summary["rows"]) == 0)
+        or (isinstance(summary.get("matches"), list) and len(summary["matches"]) == 0)
+        or (isinstance(summary.get("definitions"), list) and len(summary["definitions"]) == 0)
+    )
+    if is_empty:
+        return f"已{action}（无匹配记录）"
+    return f"已{action}"
+
+
+def _timeline_row(
+    row: dict[str, Any],
+    trace_state: dict[str, Any] | None = None,
+) -> dict[str, str | None]:
     def first(*keys: str) -> str | None:
         for key in keys:
             if row.get(key) is not None:
                 return str(row[key])
         return None
 
-    title = _sanitize_operator_text(first("title", "action", "status"))
-    content = _sanitize_operator_text(first("content", "remark", "message"))
+    raw_title = first("title", "action", "status")
+    raw_content = first("content", "remark", "message")
+    state = trace_state or {}
+    title = _sanitize_operator_text(_hide_operator_technical_details(raw_title, state)) if raw_title else raw_title
+    content = _sanitize_operator_text(_hide_operator_technical_details(raw_content, state)) if raw_content else raw_content
     return {
         "time": first("operTime", "createTime", "create_time", "updateTime", "update_time", "time"),
         "title": title[:200] if title else title,
@@ -168,43 +199,80 @@ def _tool_display_label(event: str, tool_name: str, summary: dict[str, Any], rol
 def _chat_event_data(event: str, data: dict[str, Any], role: str) -> dict[str, Any]:
     if event not in ("tool_start", "tool_end"):
         return data
-
     tool_name = str(data.get("tool") or "")
     source = data.get("summary") if isinstance(data.get("summary"), dict) else {}
-    display_label = _tool_display_label(event, tool_name, source, role)
-
-    # admin / developer / support：保留原字段，统一补 display_label
+    label = _build_tool_display_label(event, tool_name, data)
+    if role in ("admin", "developer"):
+        datasource_name = source.get("datasource_name")
+        if isinstance(datasource_name, str) and datasource_name:
+            label = f"{label} · {datasource_name}"
     if role in ("admin", "developer", "support"):
-        return {**data, "display_label": display_label, "hidden_details": False}
+        return {**data, "display_label": label, "hidden_details": False}
 
     # operator：严格脱敏，不暴露库名 / SQL / 代码路径
-    visible = {
+    visible: dict[str, Any] = {
         "call_id": data["call_id"],
         "tool": data["tool"],
-        "display_label": display_label,
+        "display_label": label,
         "hidden_details": True,
         "args": {},
     }
     if event == "tool_end":
         visible["duration_ms"] = data.get("duration_ms", 0)
         summary: dict[str, Any] = {"ok": source.get("ok") is True}
+        if isinstance(source.get("found"), bool):
+            summary["found"] = source["found"]
+        if source.get("decision") in ("blocked", "allowed"):
+            summary["decision"] = source["decision"]
+        trace_state = {"tool_traces": [data]}
         if tool_name == "safe_readonly_query":
             rows = source.get("rows") or []
             count = source.get("row_count")
             summary["row_count"] = count if isinstance(count, int) else len(rows)
-            summary["rows"] = [_timeline_row(row) for row in rows[:20] if isinstance(row, dict)]
+            summary["rows"] = [_timeline_row(row, trace_state) for row in rows[:20] if isinstance(row, dict)]
         elif tool_name == "create_compensation_ticket" and summary["ok"] and isinstance(source.get("ticket"), dict):
             # 运营审批建单成功后需在前端展示工单卡片：仅保留业务可读字段
-            summary["ticket"] = {
+            ticket = {
                 key: source["ticket"][key]
                 for key in ("ticket_no", "order_no", "tenant_code", "ticket_type", "amount_cny", "amount", "reason", "status")
                 if key in source["ticket"]
             }
+            if isinstance(ticket.get("reason"), str):
+                ticket["reason"] = _hide_operator_technical_details(ticket["reason"], trace_state)
+            summary["ticket"] = ticket
         elif tool_name in ("create_compensation_ticket", "trigger_track_resync") and not summary["ok"]:
-            if isinstance(source.get("message"), str):
-                summary["message"] = _sanitize_operator_text(source["message"])
+            summary["message"] = "操作未能完成，请联系管理员核对"
         visible["summary"] = summary
     return visible
+
+
+def _sanitize_execution_result_for_role(
+    execution_result: Any,
+    role: str,
+    tool_traces: list[Any] | None = None,
+) -> Any:
+    """按角色脱敏审批/执行结果，避免向运营角色透出原始技术异常或内部字段。"""
+    if role in ("admin", "developer", "support") or not isinstance(execution_result, dict):
+        return execution_result
+    ok = execution_result.get("ok") is True
+    if not ok:
+        return {"ok": False, "message": "操作未能完成，请联系管理员核对"}
+    trace_state = {"tool_traces": tool_traces or []}
+    sanitized: dict[str, Any] = {"ok": True}
+    raw_ticket = execution_result.get("ticket")
+    if isinstance(raw_ticket, dict):
+        ticket = {
+            key: raw_ticket[key]
+            for key in ("ticket_no", "order_no", "tenant_code", "ticket_type", "amount_cny", "amount", "reason", "status")
+            if key in raw_ticket
+        }
+        if isinstance(ticket.get("reason"), str):
+            ticket["reason"] = _hide_operator_technical_details(ticket["reason"], trace_state)
+        sanitized["ticket"] = ticket
+    message = execution_result.get("message")
+    if isinstance(message, str):
+        sanitized["message"] = _hide_operator_technical_details(message, trace_state)
+    return sanitized
 
 
 def _extract_interrupt_payload(updates_chunk: dict[str, Any]) -> dict[str, Any] | None:
@@ -573,7 +641,11 @@ def create_app() -> FastAPI:
             "route_intent": values.get("route_intent"),
             "wants_ticket_action": values.get("wants_ticket_action"),
             "pending_action": values.get("pending_action"),
-            "execution_result": values.get("execution_result"),
+            "execution_result": _sanitize_execution_result_for_role(
+                values.get("execution_result"),
+                role,
+                values.get("tool_traces"),
+            ),
             "citations_count": len(values.get("citations") or []),
             "citations": [
                 {key: citation.get(key) for key in citation_keys}

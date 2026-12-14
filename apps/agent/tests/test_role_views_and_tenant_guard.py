@@ -2,14 +2,15 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import get_args
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
-from wms_agent.api.app import _chat_event_data
+from wms_agent.api.app import _chat_event_data, _sanitize_execution_result_for_role
 from wms_agent.api.schemas import UserRole
-from wms_agent.graph.builder import _route_after_router
+from wms_agent.graph.builder import _route_after_rag, _route_after_router
+from wms_agent.graph.guards import should_bypass_l1_short_circuit
 from wms_agent.graph.nodes import (
     _DEVELOPER_SYNTHESIS_RULE,
     _OPERATOR_RETRY_ANSWER,
@@ -20,6 +21,7 @@ from wms_agent.graph.nodes import (
     _TECHNICAL_SYNTHESIS_RULE,
     _check_missing_tenant_prompt,
     _flush_operator_line_buffer,
+    case_short_circuit_node,
     detect_route_intent,
     rag_node,
     router_node,
@@ -48,12 +50,100 @@ def test_migration_007_and_demo_users() -> None:
 
 def test_user_role_literal_and_sse_masking() -> None:
     assert set(get_args(UserRole)) == {"operator", "support", "developer", "admin"}
-    raw = {"call_id": "c1", "tool": "search_code_symbol", "args": {"symbol": "OrderService"}}
+    raw_start = {"call_id": "c1", "tool": "search_code_symbol", "args": {"symbol": "OrderService"}}
+    raw_end = {
+        "call_id": "c1",
+        "tool": "search_code_symbol",
+        "duration_ms": 12,
+        "summary": {"ok": True, "matches": [{"symbol": "OrderService"}]},
+    }
     for role in ("admin", "developer", "support"):
-        assert _chat_event_data("tool_start", raw, role) == {**raw, "hidden_details": False}
-    masked = _chat_event_data("tool_start", raw, "operator")
-    assert masked["hidden_details"] is True
-    assert masked["args"] == {}
+        assert _chat_event_data("tool_start", raw_start, role) == {
+            **raw_start,
+            "display_label": "正在检索代码符号",
+            "hidden_details": False,
+        }
+        assert _chat_event_data("tool_end", raw_end, role) == {
+            **raw_end,
+            "display_label": "已检索代码符号",
+            "hidden_details": False,
+        }
+
+    failed_end = _chat_event_data(
+        "tool_end",
+        {"call_id": "c2", "tool": "search_code_symbol", "summary": {"ok": False}},
+        "developer",
+    )
+    assert failed_end["display_label"] == "检索代码符号失败"
+    empty_matches_end = _chat_event_data(
+        "tool_end",
+        {"call_id": "c3", "tool": "search_code_symbol", "summary": {"ok": True, "matches": []}},
+        "developer",
+    )
+    assert empty_matches_end["display_label"] == "已检索代码符号（无匹配记录）"
+    empty_rows_end = _chat_event_data(
+        "tool_end",
+        {"call_id": "c4", "tool": "safe_readonly_query", "summary": {"ok": True, "rows": []}},
+        "developer",
+    )
+    assert empty_rows_end["display_label"] == "已查询订单与操作记录（无匹配记录）"
+
+    masked_start = _chat_event_data("tool_start", raw_start, "operator")
+    assert masked_start["hidden_details"] is True
+    assert masked_start["args"] == {}
+    assert masked_start["display_label"] == "正在检索代码符号"
+
+    masked_timeline = _chat_event_data(
+        "tool_end",
+        {
+            "call_id": "c5",
+            "tool": "safe_readonly_query",
+            "args": {"sql": "SELECT * FROM orders_archive"},
+            "duration_ms": 18,
+            "summary": {
+                "ok": True,
+                "row_count": 2,
+                "rows": [
+                    {
+                        "time": "2026-12-14 09:00:00",
+                        "title": "orders_archive 同步",
+                        "content": "SELECT id FROM orders_archive",
+                    },
+                    {
+                        "time": "2026-12-14 09:01:00",
+                        "title": "异常节点",
+                        "content": "wms-api 调用 orders_archive 超时",
+                    },
+                ],
+            },
+        },
+        "operator",
+    )
+    assert masked_timeline["hidden_details"] is True
+    assert masked_timeline["args"] == {}
+    assert masked_timeline["display_label"] == "已查询订单与操作记录"
+    timeline_text = str(masked_timeline["summary"]["rows"])
+    for forbidden in ("SELECT", "orders_archive", "wms-api"):
+        assert forbidden not in timeline_text
+
+    masked_write_fail = _chat_event_data(
+        "tool_end",
+        {
+            "call_id": "c6",
+            "tool": "create_compensation_ticket",
+            "args": {"order_no": "SO202612110001"},
+            "duration_ms": 25,
+            "summary": {"ok": False, "error": "MySQL IntegrityError on tb_ticket"},
+        },
+        "operator",
+    )
+    assert masked_write_fail["hidden_details"] is True
+    assert masked_write_fail["args"] == {}
+    assert masked_write_fail["display_label"] == "提交处理工单失败"
+    assert masked_write_fail["summary"]["ok"] is False
+    assert masked_write_fail["summary"]["message"] == "操作未能完成，请联系管理员核对"
+    assert "MySQL" not in masked_write_fail["summary"]["message"]
+    assert "tb_ticket" not in masked_write_fail["summary"]["message"]
 
 
 def test_detect_route_intent_with_real_order_no() -> None:
@@ -66,6 +156,12 @@ def test_missing_tenant_prompt_rules() -> None:
     assert _check_missing_tenant_prompt("查下 CB202611200001", "operator", None, [], "ops_diagnose") is None
     assert _check_missing_tenant_prompt("查下 服务商 1008 订单 SO202612110001", "support", None, [], "ops_diagnose") is None
     assert _check_missing_tenant_prompt("排查公用配置和SOP流程", "developer", None, [], "ops_diagnose") is None
+    assert (
+        _check_missing_tenant_prompt(
+            "查一下订单表结构和对应 Service 源码", "developer", None, [], "ops_diagnose"
+        )
+        is None
+    )
     assert _check_missing_tenant_prompt("查下 订单 SO202612110001", "operator", {"tenant_ids": ["1008"]}, [], "ops_diagnose") is None
 
     multi_prompt = _check_missing_tenant_prompt(
@@ -505,11 +601,34 @@ async def test_real_workspace_skips_demo_rules(monkeypatch) -> None:
     monkeypatch.setattr(nodes, "_emit", emit)
     state = {"workspace_id": 7, "user_query": "运费计费规则是什么", "user_role": "developer"}
     route = await nodes.router_node(state)
-    assert route["route_intent"] == "ops_diagnose"
+    assert route["route_intent"] == "rule_only"
     assert not route.get("missing_tenant_prompt")
-    assert (await nodes.rag_node(state))["citations"] == []
+
+    rule_rag = await nodes.rag_node({**state, **route})
+    assert rule_rag["citations"] == []
+    assert rule_rag["rule_kb_short_circuit"] is True
+    assert rule_rag["final_answer"]
+    assert _route_after_rag(rule_rag) == "__end__"
     search.assert_not_awaited()
-    assert emit.call_args.args[1]["label"] == "本工作区尚未接入规则文档"
+    assert any(
+        call.args[0] == "node_status" and call.args[1]["label"] == "本工作区尚未接入规则文档"
+        for call in emit.call_args_list
+    )
+
+    diag_rag = await nodes.rag_node({**state, "route_intent": "ops_diagnose"})
+    assert diag_rag["citations"] == []
+    assert diag_rag["rule_kb_short_circuit"] is False
+    assert "final_answer" not in diag_rag
+    assert _route_after_rag(diag_rag) != "__end__"
+    search.assert_not_awaited()
+
+
+def test_should_bypass_l1_short_circuit() -> None:
+    assert should_bypass_l1_short_circuit("查下 订单 SO202612110001") is True
+    assert should_bypass_l1_short_circuit("现在卡在哪") is True
+    assert should_bypass_l1_short_circuit("帮我发起工单") is True
+    assert should_bypass_l1_short_circuit("服务商 1008 运费规则") is True
+    assert should_bypass_l1_short_circuit("赔付标准是什么") is False
 
 
 def test_node_status_labels_use_business_language() -> None:
@@ -527,3 +646,122 @@ def test_node_status_labels_use_business_language() -> None:
     assert labels
     for label in labels:
         assert not any(term in label for term in ("mcp", "rag", "hybrid", "rerank", "langgraph"))
+
+
+@pytest.mark.asyncio
+async def test_case_short_circuit_bypasses_l1_on_missing_tenant_prompt_and_short_id(
+    monkeypatch,
+) -> None:
+    from wms_agent.graph import nodes
+
+    search = AsyncMock(return_value={"id": 1, "title": "不应命中"})
+    monkeypatch.setattr(nodes, "search_l1_case", search)
+    res = await case_short_circuit_node(
+        {
+            "user_query": "1008",
+            "workspace_id": 1,
+            "missing_tenant_prompt": "请补充要排查的服务商/租户 ID",
+        }
+    )
+    assert res == {"l1_hit_case": None}
+    search.assert_not_awaited()
+
+
+def test_detect_route_intent_realtime_diagnose_and_rule_only() -> None:
+    assert detect_route_intent("查一下出库失败原因") == "ops_diagnose"
+    assert detect_route_intent("拣货失败怎么查") == "ops_diagnose"
+    assert detect_route_intent("库存异常") == "ops_diagnose"
+    assert detect_route_intent("赔付标准是什么") == "rule_only"
+
+
+def test_chat_event_data_scrubs_dynamic_sql_table_and_keeps_found_decision() -> None:
+    masked_dynamic = _chat_event_data(
+        "tool_end",
+        {
+            "call_id": "c7",
+            "tool": "safe_readonly_query",
+            "args": {"sql": "SELECT * FROM outbound_order_1008 LIMIT 10"},
+            "duration_ms": 15,
+            "summary": {
+                "ok": True,
+                "row_count": 1,
+                "rows": [
+                    {
+                        "time": "2026-12-14 09:10:00",
+                        "title": "outbound_order_1008 记录",
+                        "content": "表 outbound_order_1008 存在异常状态",
+                    }
+                ],
+            },
+        },
+        "operator",
+    )
+    rows = masked_dynamic["summary"]["rows"]
+    assert len(rows) == 1
+    assert "outbound_order_1008" not in rows[0]["title"]
+    assert "outbound_order_1008" not in rows[0]["content"]
+    assert "业务数据" in rows[0]["title"]
+    assert "业务数据" in rows[0]["content"]
+
+    masked_schema_dynamic = _chat_event_data(
+        "tool_end",
+        {
+            "call_id": "c7_schema",
+            "tool": "safe_readonly_query",
+            "args": {"sql": "SELECT * FROM wms_prod.outbound_order_1008 LIMIT 10"},
+            "duration_ms": 15,
+            "summary": {
+                "ok": True,
+                "row_count": 1,
+                "rows": [
+                    {
+                        "time": "2026-12-14 09:11:00",
+                        "title": "wms_prod.outbound_order_1008 记录",
+                        "content": "表 wms_prod.outbound_order_1008 存在异常状态",
+                    }
+                ],
+            },
+        },
+        "operator",
+    )
+    timeline_text = str(masked_schema_dynamic["summary"]["rows"])
+    assert "wms_prod" not in timeline_text
+    assert "outbound_order_1008" not in timeline_text
+
+    not_found_allowed = _chat_event_data(
+        "tool_end",
+        {
+            "call_id": "c8",
+            "tool": "get_order_detail",
+            "args": {"order_no": "SO202612110001"},
+            "summary": {"ok": True, "found": False, "decision": "allowed", "raw": "hidden"},
+        },
+        "operator",
+    )
+    assert not_found_allowed["summary"] == {"ok": True, "found": False, "decision": "allowed"}
+
+    blocked_found = _chat_event_data(
+        "tool_end",
+        {
+            "call_id": "c9",
+            "tool": "get_order_detail",
+            "args": {"order_no": "SO202612110001"},
+            "summary": {"ok": True, "found": True, "decision": "blocked", "detail": "internal"},
+        },
+        "operator",
+    )
+    assert blocked_found["summary"] == {"ok": True, "found": True, "decision": "blocked"}
+
+
+def test_sanitize_execution_result_for_role() -> None:
+    raw_fail = {
+        "ok": False,
+        "error": "MySQL IntegrityError on tb_ticket",
+        "message": "SQL 执行报错：Duplicate entry",
+    }
+    op_res = _sanitize_execution_result_for_role(raw_fail, "operator")
+    assert op_res == {"ok": False, "message": "操作未能完成，请联系管理员核对"}
+    assert "error" not in op_res
+
+    dev_res = _sanitize_execution_result_for_role(raw_fail, "developer")
+    assert dev_res == raw_fail

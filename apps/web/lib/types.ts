@@ -359,6 +359,8 @@ export interface ThreadToolTrace {
   args?: Record<string, unknown>;
   duration_ms?: number;
   summary?: Record<string, unknown>;
+  display_label?: string;
+  hidden_details?: boolean;
 }
 
 export interface AdminSettings {
