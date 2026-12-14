@@ -44,3 +44,7 @@ dev-control/runtime/
 # 本机私有工作区/真实工程路径与本地测试库配置（严禁提交至 Git）
 config/local_workspaces.json
 config/local_workspaces.*.json
+
+# 评测过程日志与本地临时基线快照
+evals/reports/e2e_*/
+evals/a0_baseline/baseline_latest.json
