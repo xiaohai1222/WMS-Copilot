@@ -131,13 +131,41 @@ _PUBLIC_TOPIC_RE = re.compile(
     re.IGNORECASE,
 )
 
+_REALTIME_STATUS_RE = re.compile(
+    r"当前状态|现在.*状态|目前.*状态|最新.*轨迹|卡在哪|卡住|到哪一步|实时|刚刚|"
+    r"为什么没出库|为什么报错|提示.*失败"
+    r"|(?:出库|入库|下单|审核|扣费|同步|推送|计费|发货|回传|拣货|波次|上架|下架|复核|打包|称重|库存|运单|面单|清关|揽收|签收|轨迹|截单|拦截|盘点|调拨|退货|移库|理货|退件|退仓|拆单|合单|补货|补发|换货).{0,6}(?:失败|报错|异常|原因|卡住|超卖|差异|丢失)"
+    r"|查一下.{0,8}(?:失败|报错|异常|原因)"
+)
+
+_TECH_LOOKUP_RE = re.compile(
+    r"源码|代码仓|调用链|方法名|表结构|SQL|Mapper|Controller|Service",
+    re.IGNORECASE,
+)
+
+
 def detect_route_intent(query: str) -> str:
     """判定走纯规则检索（rule_only）还是先走只读 MCP 排障（ops_diagnose）。"""
-    if _BUSINESS_ENTITY_RE.search(query) or _REAL_ORDER_NO_RE.search(query):
-        return "ops_diagnose"
-    if any(kw in query for kw in _OPS_KEYWORD_HINTS):
+    if (
+        _BUSINESS_ENTITY_RE.search(query)
+        or _REAL_ORDER_NO_RE.search(query)
+        or any(kw in query for kw in _OPS_KEYWORD_HINTS)
+        or _REALTIME_STATUS_RE.search(query)
+        or detect_wants_ticket_action(query)
+        or _TECH_LOOKUP_RE.search(query)
+    ):
         return "ops_diagnose"
     return "rule_only"
+
+
+def should_bypass_l1_short_circuit(query: str) -> bool:
+    """判断排障、显式工单或指定租户的请求是否应跳过 L1 短路。"""
+    return (
+        detect_route_intent(query) == "ops_diagnose"
+        or detect_wants_ticket_action(query)
+        or bool(_EXPLICIT_TENANT_RE.search(query))
+    )
+
 
 def _resolve_bound_tenants(
     data_scope: dict[str, Any] | None,
@@ -172,7 +200,7 @@ def _check_missing_tenant_prompt(
         return None
     if (
         role in ("support", "developer", "admin")
-        and _PUBLIC_TOPIC_RE.search(query)
+        and (_PUBLIC_TOPIC_RE.search(query) or _TECH_LOOKUP_RE.search(query))
         and not _BUSINESS_ENTITY_RE.search(query)
         and not _REAL_ORDER_NO_RE.search(query)
     ):
@@ -338,9 +366,17 @@ def _hide_operator_technical_details(answer: str, state: AgentState) -> str:
                 )
         sql = (trace.get("args") or {}).get("sql")
         if isinstance(sql, str):
-            identifiers.update(re.findall(
-                r'\b(?:FROM|JOIN)\s+["`]?([A-Za-z_][A-Za-z0-9_$]*)', sql, re.IGNORECASE
-            ))
+            for m in re.finditer(
+                r'\b(?:FROM|JOIN)\s+["`]?([A-Za-z_][A-Za-z0-9_$]*)["`]?(?:\s*\.\s*["`]?([A-Za-z_][A-Za-z0-9_$]*)["`]?)?',
+                sql,
+                re.IGNORECASE,
+            ):
+                first, second = m.group(1), m.group(2)
+                if first:
+                    identifiers.add(first)
+                if second:
+                    identifiers.add(second)
+                    identifiers.add(f"{first}.{second}")
     pattern = "|".join(re.escape(name) for name in sorted(identifiers, key=len, reverse=True))
     return re.sub(rf"(?<![a-zA-Z0-9_$])(?:{pattern})(?![a-zA-Z0-9_$])", "业务数据", cleaned, flags=re.IGNORECASE)
 

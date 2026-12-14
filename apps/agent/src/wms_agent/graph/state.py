@@ -63,6 +63,7 @@ class AgentState(TypedDict, total=False):
     route_intent: str          # rule_only | ops_diagnose
     wants_ticket_action: bool  # 仅用户明确要求建单/发起调账/申请赔付/提交修复/工单提案时为 True
     needs_rag: bool
+    rule_kb_short_circuit: bool  # 本轮是否因工作区未接入规则文档而短路
     missing_tenant_prompt: str | None
 
     # 排查上下文与知识库引用

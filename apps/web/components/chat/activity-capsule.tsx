@@ -2,15 +2,22 @@
 
 import { ChevronRight } from "lucide-react";
 import { ExecutionTimeline } from "@/components/chat/execution-timeline";
-import { ToolCallCard } from "@/components/chat/tool-call-card";
+import {
+  FALLBACK_TOOL_LABELS,
+  resolveToolOutcome,
+  ToolCallCard,
+} from "@/components/chat/tool-call-card";
 import { resolveToolDisplayMeta } from "@/components/providers/workbench-state";
 import type { AssistantMessage, UserRole } from "@/lib/types";
 
-function normalizeCompactLabel(displayLabel?: string): string {
-  if (!displayLabel) return "";
-  return displayLabel
+function normalizeCompactLabel(displayLabel?: string, toolName?: string): string {
+  const raw = displayLabel || (toolName ? FALLBACK_TOOL_LABELS[toolName] : undefined);
+  if (!raw) return "";
+  return raw
     .trim()
     .replace(/^(?:正在|已)/, "")
+    .replace(/（无匹配记录）$/, "")
+    .replace(/失败$/, "")
     .replace(/[…]+$/, "")
     .trim();
 }
@@ -32,6 +39,9 @@ export function ActivityCapsule({
     message.tools.some((tool) => tool.status === "running") ||
     message.timeline.some((step) => step.status === "running");
   const duration = message.tools.reduce((sum, tool) => sum + (tool.durationMs ?? 0), 0);
+  const outcomes = message.tools.map((tool) => resolveToolOutcome(tool));
+  const failedCount = outcomes.filter((outcome) => outcome.kind === "failed").length;
+  const emptyCount = outcomes.filter((outcome) => outcome.kind === "empty").length;
 
   const operatorView = userRole === "operator";
   const allHidden =
@@ -42,7 +52,7 @@ export function ActivityCapsule({
     const seen = new Set<string>();
     const compactActions: string[] = [];
     for (const tool of message.tools) {
-      const action = normalizeCompactLabel(resolveToolDisplayMeta(tool).displayLabel);
+      const action = normalizeCompactLabel(resolveToolDisplayMeta(tool).displayLabel, tool.tool);
       if (!action || seen.has(action)) continue;
       seen.add(action);
       compactActions.push(action);
@@ -53,19 +63,29 @@ export function ActivityCapsule({
       .reverse()
       .map((tool) =>
         tool.status === "running"
-          ? normalizeCompactLabel(resolveToolDisplayMeta(tool).displayLabel)
+          ? normalizeCompactLabel(resolveToolDisplayMeta(tool).displayLabel, tool.tool)
           : "",
       )
       .find(Boolean);
     const currentAction = runningAction || compactActions[0];
+    const actionsText = compactActions.join("、");
 
-    const compactLabel = running
-      ? currentAction
-        ? `正在${currentAction}…`
-        : "正在核查业务信息…"
-      : compactActions.length > 0
-        ? `已核对：${compactActions.join("、")}`
-        : "已完成业务核查";
+    let compactLabel: string;
+    if (running) {
+      compactLabel = currentAction ? `正在${currentAction}…` : "正在核查业务信息…";
+    } else if (toolCount > 0 && failedCount === toolCount) {
+      compactLabel = actionsText ? `核查未成功：${actionsText}` : "业务核查未成功";
+    } else if (failedCount > 0) {
+      compactLabel = actionsText
+        ? `已核对：${actionsText}（含失败记录）`
+        : "已完成业务核查（含失败记录）";
+    } else if (emptyCount > 0) {
+      compactLabel = actionsText
+        ? `已核对：${actionsText}（含未命中记录）`
+        : "已完成业务核查（含未命中记录）";
+    } else {
+      compactLabel = actionsText ? `已核对：${actionsText}` : "已完成业务核查";
+    }
 
     return (
       <div className="mb-3 truncate text-[12.5px] leading-5 text-muted" title={compactLabel}>
@@ -74,9 +94,17 @@ export function ActivityCapsule({
     );
   }
 
-  const label = running
-    ? `正在进行 ${count} 项系统排查`
-    : `已完成 ${count} 项系统排查${duration > 0 ? ` · ${duration}ms` : ""}`;
+  const durationSuffix = duration > 0 ? ` · ${duration}ms` : "";
+  let label: string;
+  if (running) {
+    label = `正在进行 ${count} 项系统排查`;
+  } else if (toolCount > 0 && failedCount === toolCount) {
+    label = `排查失败（${toolCount} 项均未成功）${durationSuffix}`;
+  } else if (failedCount > 0) {
+    label = `部分完成（${count} 项排查，含 ${failedCount} 项失败）${durationSuffix}`;
+  } else {
+    label = `已完成 ${count} 项系统排查${durationSuffix}`;
+  }
 
   const visibleTools = message.tools.filter((tool) => !resolveToolDisplayMeta(tool).hiddenDetails);
   const hiddenTools = message.tools.filter((tool) => resolveToolDisplayMeta(tool).hiddenDetails);
@@ -93,7 +121,7 @@ export function ActivityCapsule({
           const { displayLabel } = resolveToolDisplayMeta(tool);
           return (
             <p key={tool.callId} className="text-[12.5px] leading-5 text-muted">
-              {displayLabel || "已完成一项业务数据核查"}
+              {displayLabel || FALLBACK_TOOL_LABELS[tool.tool] || "已完成一项业务数据核查"}
             </p>
           );
         })}

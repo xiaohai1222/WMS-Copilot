@@ -453,6 +453,8 @@ function normalizeToolTraces(raw: unknown): ThreadToolTrace[] {
       args,
       duration_ms: Number.isFinite(durationMs) ? durationMs : undefined,
       summary,
+      display_label: typeof row.display_label === "string" ? row.display_label : undefined,
+      hidden_details: typeof row.hidden_details === "boolean" ? row.hidden_details : undefined,
     });
   }
   return traces;
@@ -466,6 +468,8 @@ function toolTracesToViews(traces: ThreadToolTrace[]): ToolCallView[] {
     status: "done" as const,
     durationMs: trace.duration_ms,
     summary: trace.summary,
+    display_label: trace.display_label,
+    hidden_details: trace.hidden_details,
   }));
 }
 
