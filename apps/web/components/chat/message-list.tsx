@@ -3,6 +3,7 @@
 import { BookmarkPlus } from "lucide-react";
 import { ActivityCapsule } from "@/components/chat/activity-capsule";
 import { CaseHitBanner } from "@/components/chat/case-hit-banner";
+import { DevHandoffCard } from "@/components/chat/dev-handoff-card";
 import { HitlApprovalCard } from "@/components/chat/hitl-approval-card";
 import { MarkdownMessage } from "@/components/chat/markdown-message";
 import { Button } from "@/components/ui/button";
@@ -154,6 +155,9 @@ export function MessageList({
               ) : null}
               {message.streaming && message.content ? (
                 <span className="mt-2 inline-block h-4 w-1.5 animate-pulse bg-ink" />
+              ) : null}
+              {message.devHandoff ? (
+                <DevHandoffCard handoff={message.devHandoff} userRole={userRole} />
               ) : null}
               {message.approval ? (
                 <HitlApprovalCard

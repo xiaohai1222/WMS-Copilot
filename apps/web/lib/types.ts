@@ -86,6 +86,34 @@ export interface ErrorData {
   message: string;
 }
 
+/** 研发交接：SQL 证据条目（与后端 build_dev_handoff 对齐） */
+export interface DevHandoffSqlEvidence {
+  datasource?: string;
+  sql: string;
+  row_count?: number;
+  note?: string;
+}
+
+/** 研发交接：代码定位条目 */
+export interface DevHandoffCodeLocation {
+  repo?: string;
+  path: string;
+  symbol?: string;
+  line?: number;
+  snippet?: string;
+}
+
+/** 研发交接卡片完整载荷（SSE / 历史消息共用） */
+export interface DevHandoffData {
+  handoff_mode: "root_cause_confirmed" | "call_chain_guide";
+  summary: string;
+  sql_evidences: DevHandoffSqlEvidence[];
+  code_locations: DevHandoffCodeLocation[];
+  call_chain: string[];
+  next_checks: string[];
+  markdown: string;
+}
+
 export type CaseNoteType = "operator_tip" | "dev_fix" | "root_cause";
 
 export type CaseStatus = "draft" | "pending_review" | "published" | "rejected" | "archived";
@@ -202,6 +230,7 @@ export type SseEvent =
   | { event: "interrupt_approval"; data: InterruptApprovalData }
   | { event: "case_hit"; data: CaseHitData }
   | { event: "case_suggestion"; data: CaseSuggestionData }
+  | { event: "dev_handoff"; data: DevHandoffData }
   | { event: "done"; data: DoneData }
   | { event: "error"; data: ErrorData };
 
@@ -288,6 +317,10 @@ export interface AssistantMessage {
   caseHit?: CaseHitData;
   caseSuggestion?: CaseSuggestionData;
   caseConfirmed?: boolean;
+  /** 研发交接卡片（前端驼峰） */
+  devHandoff?: DevHandoffData | null;
+  /** 研发交接卡片（后端蛇形字段兼容） */
+  dev_handoff?: DevHandoffData | null;
   /** 本轮对话对应的运维快照（按助手消息维度缓存） */
   snapshot?: OpsSnapshot;
 }
@@ -350,6 +383,10 @@ export interface SessionGroupOut {
 export interface ThreadStateMessage {
   role: "user" | "assistant";
   content: string;
+  /** 历史消息中的研发交接（前端驼峰） */
+  devHandoff?: DevHandoffData | null;
+  /** 历史消息中的研发交接（后端蛇形字段兼容） */
+  dev_handoff?: DevHandoffData | null;
 }
 
 /** 历史会话还原：最后一轮工具轨迹（可选，兼容旧后端） */

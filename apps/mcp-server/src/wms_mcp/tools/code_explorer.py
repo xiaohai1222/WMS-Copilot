@@ -18,6 +18,7 @@ from typing import Any, Iterator
 import anyio
 
 from wms_mcp.db import db
+from wms_mcp.tools.code_graph import query_symbol_from_graph
 
 DEFAULT_IGNORE_DIRS = frozenset(
     {
@@ -942,6 +943,63 @@ def _locate_definitions_sync(
     return definitions, len(candidates), engine
 
 
+def _definitions_from_graph_hits(
+    repos: list[dict[str, Any]],
+    graph_hits: list[dict[str, Any]],
+    max_definitions: int,
+    body_lines: int,
+) -> tuple[list[dict[str, Any]], int]:
+    """将图谱符号命中物化为与旧版 definitions 字段兼容的代码切片。"""
+    repo_by_id = {int(repo["id"]): repo for repo in repos}
+    valid: list[dict[str, Any]] = []
+    for hit in graph_hits:
+        raw_repo_id = hit.get("repo_id")
+        try:
+            hit_repo_id = int(raw_repo_id)
+        except (TypeError, ValueError):
+            continue
+        repo = repo_by_id.get(hit_repo_id)
+        if repo is None:
+            continue
+        rel_path = str(hit.get("rel_path") or "").strip()
+        if not rel_path:
+            continue
+        try:
+            definition_line = int(hit.get("start_line") or 0)
+        except (TypeError, ValueError):
+            continue
+        root = Path(str(repo["root_path"]))
+        ignore_patterns = _parse_ignore_patterns(repo.get("ignore_patterns"))
+        path = _sandbox_search_file(root, rel_path, ignore_patterns)
+        if path is None:
+            continue
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        if not 1 <= definition_line <= len(lines):
+            continue
+        start = max(1, definition_line - 5)
+        total, end, truncated, content = _format_code_slice(
+            lines, start, definition_line + body_lines - 1, 4500, body_lines + 5, definition_line,
+        )
+        valid.append({
+            "definition_line": definition_line,
+            "start_line": start,
+            "end_line": end,
+            "total_lines": total,
+            "has_more": end < total,
+            "next_start_line": end + 1 if end < total else None,
+            "truncated": truncated,
+            "content": content,
+            "kind": hit.get("kind") or "symbol",
+            "repo_id": repo["id"],
+            "repo_name": repo["name"],
+            "rel_path": rel_path,
+        })
+    return valid[:max_definitions], len(valid)
+
+
 async def locate_symbol_definition(
     workspace_id: int,
     symbol_name: str,
@@ -964,9 +1022,44 @@ async def locate_symbol_definition(
             "message": "代码仓库不存在、未启用或不属于当前工作区",
         }
 
+    clamped_max = max(1, min(5, max_definitions))
+    clamped_body = max(20, min(150, body_lines))
+
+    try:
+        graph_result = await query_symbol_from_graph(
+            workspace_id=workspace_id,
+            symbol_name=cleaned_symbol,
+            repo_id=repo_id,
+            max_definitions=clamped_max,
+        )
+    except Exception:
+        graph_result = None
+
+    if graph_result is not None:
+        graph_status = graph_result.get("graph_status")
+        if (
+            graph_result.get("ok") is not False
+            and graph_status not in ("not_built", "corrupted")
+        ):
+            definitions, total_found = await anyio.to_thread.run_sync(
+                _definitions_from_graph_hits,
+                repos,
+                list(graph_result.get("definitions") or []),
+                clamped_max,
+                clamped_body,
+            )
+            if definitions:
+                return {
+                    "ok": True,
+                    "symbol_name": cleaned_symbol,
+                    "definitions": definitions,
+                    "total_found": total_found,
+                    "engine": "code_graph",
+                }
+
     definitions, total_found, engine = await anyio.to_thread.run_sync(
         _locate_definitions_sync, repos, target_name, class_hint.strip().casefold(),
-        max(1, min(5, max_definitions)), max(20, min(150, body_lines)),
+        clamped_max, clamped_body,
     )
     return {
         "ok": True,

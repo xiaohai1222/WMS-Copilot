@@ -79,4 +79,5 @@ class AgentState(TypedDict, total=False):
 
     # 输出与 Token 计量
     final_answer: str
+    dev_handoff: dict[str, Any] | None  # 随 checkpoint 恢复本轮研发交接
     usage: Annotated[dict[str, int], _merge_usage]

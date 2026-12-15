@@ -87,6 +87,8 @@ _TOOL_DISPLAY_LABELS: dict[str, str] = {
     "trace_cross_repo_flow": "追踪跨仓调用链",
     "list_workspace_repos": "列出关联代码仓",
     "read_code_slice": "阅读源码片段",
+    "trace_table_code_lineage": "追踪库表代码血缘",
+    "query_call_graph": "查询方法调用图",
 }
 _OPERATOR_TOOL_LABELS = _TOOL_DISPLAY_LABELS
 
@@ -136,15 +138,24 @@ def _build_tool_display_label(event: str, tool_name: str, data: dict[str, Any]) 
     summary = data.get("summary")
     if not isinstance(summary, dict):
         summary = {}
+    graph_status = summary.get("graph_status")
+    if graph_status == "not_built":
+        return f"已{action}（尚未建图）"
+    if graph_status == "corrupted":
+        return f"已{action}（图谱异常）"
     if summary.get("ok") is False or str(summary.get("decision") or "").lower() == "blocked":
         return f"{action}失败"
     row_count = summary.get("row_count")
+    total_matches = summary.get("total_matches")
     is_empty = (
         summary.get("found") is False
         or (not isinstance(row_count, bool) and row_count == 0)
+        or (not isinstance(total_matches, bool) and total_matches == 0)
         or (isinstance(summary.get("rows"), list) and len(summary["rows"]) == 0)
         or (isinstance(summary.get("matches"), list) and len(summary["matches"]) == 0)
         or (isinstance(summary.get("definitions"), list) and len(summary["definitions"]) == 0)
+        or (isinstance(summary.get("paths"), list) and len(summary["paths"]) == 0)
+        or (isinstance(summary.get("nodes"), list) and len(summary["nodes"]) == 0)
     )
     if is_empty:
         return f"已{action}（无匹配记录）"
@@ -194,6 +205,9 @@ def _tool_display_label(event: str, tool_name: str, summary: dict[str, Any], rol
         if isinstance(datasource_name, str) and datasource_name:
             label = f"{label} · {datasource_name}"
     return label
+
+
+_DEV_HANDOFF_ROLES = ("support", "developer", "admin")
 
 
 def _chat_event_data(event: str, data: dict[str, Any], role: str) -> dict[str, Any]:
@@ -646,6 +660,7 @@ def create_app() -> FastAPI:
                 role,
                 values.get("tool_traces"),
             ),
+            "dev_handoff": values.get("dev_handoff") if role in _DEV_HANDOFF_ROLES else None,
             "citations_count": len(values.get("citations") or []),
             "citations": [
                 {key: citation.get(key) for key in citation_keys}
@@ -768,6 +783,8 @@ def create_app() -> FastAPI:
                     ):
                         if mode_name == "custom" and isinstance(payload, dict):
                             ev = payload.get("event")
+                            if ev == "dev_handoff" and operator.role not in _DEV_HANDOFF_ROLES:
+                                continue
                             dt = payload.get("data")
                             if isinstance(ev, str) and isinstance(dt, dict):
                                 yield _format_sse(ev, _chat_event_data(ev, dt, operator.role))
@@ -1014,6 +1031,8 @@ def create_app() -> FastAPI:
                     ):
                         if mode_name == "custom" and isinstance(payload, dict):
                             ev = payload.get("event")
+                            if ev == "dev_handoff" and operator.role not in _DEV_HANDOFF_ROLES:
+                                continue
                             dt = payload.get("data")
                             if isinstance(ev, str) and isinstance(dt, dict):
                                 yield _format_sse(ev, _chat_event_data(ev, dt, operator.role))

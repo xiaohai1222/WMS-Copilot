@@ -22,6 +22,11 @@ from wms_mcp.tools.code_explorer import (
     search_code_symbol as _search_code_symbol,
     trace_cross_repo_flow as _trace_cross_repo_flow,
 )
+from wms_mcp.tools.code_graph import (
+    build_repo_code_graph as _build_repo_code_graph,
+    query_call_graph as _query_call_graph,
+    trace_table_code_lineage as _trace_table_code_lineage,
+)
 from wms_mcp.tools.inventory import get_inventory_ledger as _get_inventory_ledger
 from wms_mcp.tools.logistics import (
     get_logistics_tracking as _get_logistics_tracking,
@@ -473,6 +478,61 @@ def create_mcp_server(
     ) -> dict[str, Any]:
         authorize_datasource_call(ctx)
         return await _trace_cross_repo_flow(workspace_id, symbol, max_repos, max_hits_per_repo)
+
+    @mcp.tool(name="build_repo_code_graph", description="扫描工作区代码仓库源码并构建版本化 SQLite 代码图谱")
+    async def build_repo_code_graph(
+        workspace_id: int,
+        repo_id: int,
+        ctx: Context,
+    ) -> dict[str, Any]:
+        authorize_datasource_call(ctx)
+        if workspace_id < 1:
+            return {"ok": False, "error_code": "INVALID_WORKSPACE_ID", "message": "工作区 ID 必须为正整数"}
+        return await _build_repo_code_graph(workspace_id=workspace_id, repo_id=repo_id)
+
+    @mcp.tool(name="trace_table_code_lineage", description="沿表引用与调用边反向追踪指定数据表的读写代码血缘")
+    async def trace_table_code_lineage(
+        workspace_id: int,
+        table_name: str,
+        ctx: Context,
+        rw_mode: str = "all",
+        repo_id: int | None = None,
+        max_depth: int = 3,
+        max_paths: int = 15,
+    ) -> dict[str, Any]:
+        authorize_datasource_call(ctx)
+        if workspace_id < 1:
+            return {"ok": False, "error_code": "INVALID_WORKSPACE_ID", "message": "工作区 ID 必须为正整数"}
+        return await _trace_table_code_lineage(
+            workspace_id=workspace_id,
+            table_name=table_name,
+            rw_mode=rw_mode,
+            repo_id=repo_id,
+            max_depth=max_depth,
+            max_paths=max_paths,
+        )
+
+    @mcp.tool(name="query_call_graph", description="查询代码图谱中指定符号的上下游调用链")
+    async def query_call_graph(
+        workspace_id: int,
+        symbol_name: str,
+        ctx: Context,
+        direction: str = "both",
+        repo_id: int | None = None,
+        max_depth: int = 2,
+        max_nodes: int = 30,
+    ) -> dict[str, Any]:
+        authorize_datasource_call(ctx)
+        if workspace_id < 1:
+            return {"ok": False, "error_code": "INVALID_WORKSPACE_ID", "message": "工作区 ID 必须为正整数"}
+        return await _query_call_graph(
+            workspace_id=workspace_id,
+            symbol_name=symbol_name,
+            direction=direction,
+            repo_id=repo_id,
+            max_depth=max_depth,
+            max_nodes=max_nodes,
+        )
 
     return mcp
 

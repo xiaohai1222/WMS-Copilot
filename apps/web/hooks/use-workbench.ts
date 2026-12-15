@@ -30,6 +30,7 @@ import {
   type AssistantMessage,
   type ChatMessage,
   type CitationItem,
+  type DevHandoffData,
   type OpsSnapshot,
   type Scenario,
   type Session,
@@ -425,6 +426,13 @@ function normalizeCitations(raw: unknown): CitationItem[] {
   return items;
 }
 
+/** 仅接受非空对象作为研发交接载荷（空对象 / null / 数组一律丢弃）。 */
+function normalizeDevHandoff(raw: unknown): DevHandoffData | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  if (Object.keys(raw as Record<string, unknown>).length === 0) return undefined;
+  return raw as DevHandoffData;
+}
+
 function normalizeToolTraces(raw: unknown): ThreadToolTrace[] {
   if (!Array.isArray(raw)) return [];
   const traces: ThreadToolTrace[] = [];
@@ -522,8 +530,11 @@ function applyThreadStateToSession(
   const tools = toolTracesToViews(toolTraces);
   const snapshot =
     toolTraces.length > 0 ? snapshotFromToolTraces(toolTraces) : emptySnapshot();
+  // 后端蛇形字段优先，兼容 camelCase；仅非空对象才挂载
+  const devHandoff =
+    normalizeDevHandoff(state.dev_handoff) ?? normalizeDevHandoff(state.devHandoff);
 
-  if (citations.length > 0 || tools.length > 0) {
+  if (citations.length > 0 || tools.length > 0 || devHandoff) {
     let attached = false;
     for (let index = messages.length - 1; index >= 0; index -= 1) {
       const message = messages[index];
@@ -532,12 +543,13 @@ function applyThreadStateToSession(
           ...message,
           citations: citations.length > 0 ? citations : message.citations,
           tools: tools.length > 0 ? tools : message.tools,
+          ...(devHandoff ? { devHandoff } : {}),
         };
         attached = true;
         break;
       }
     }
-    if (!attached && (citations.length > 0 || tools.length > 0)) {
+    if (!attached && (citations.length > 0 || tools.length > 0 || devHandoff)) {
       messages.push({
         id: makeId("msg"),
         role: "assistant",
@@ -548,6 +560,7 @@ function applyThreadStateToSession(
         citations,
         streaming: false,
         snapshot: emptySnapshot(),
+        ...(devHandoff ? { devHandoff } : {}),
       });
     }
   }
@@ -610,7 +623,7 @@ function pickActiveId(list: Session[], preferred: string | null): string | null 
   );
 }
 
-/** 挂载 case_hit / case_suggestion；其余事件走通用 reducer。 */
+/** 挂载 case_hit / case_suggestion / dev_handoff；其余事件走通用 reducer。 */
 function applyStreamEvent(session: Session, messageId: string, event: SseEvent): Session {
   if (event.event === "case_hit" || event.event === "case_suggestion") {
     return {
@@ -622,6 +635,18 @@ function applyStreamEvent(session: Session, messageId: string, event: SseEvent):
           return { ...message, caseHit: event.data };
         }
         return { ...message, caseSuggestion: event.data };
+      }),
+    };
+  }
+  if (event.event === "dev_handoff") {
+    const handoff = normalizeDevHandoff(event.data);
+    if (!handoff) return session;
+    return {
+      ...session,
+      updatedAt: Date.now(),
+      messages: session.messages.map((message) => {
+        if (message.id !== messageId || message.role !== "assistant") return message;
+        return { ...message, devHandoff: handoff };
       }),
     };
   }

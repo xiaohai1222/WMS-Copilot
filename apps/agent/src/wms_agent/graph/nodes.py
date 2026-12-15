@@ -525,10 +525,14 @@ async def diagnose_agent_node(
         )
         system_prompt += (
             "\n接口触发链、纯后台定时抽历史表链、多任务接力链均可能独立成立，不能预设入口是 web/api。"
-            "先查业务库或日志库确认事实与实际分支。排查跨仓库、后台定时任务或队列流转时，"
+            "先查业务库或日志库确认事实与实际分支。"
+            "查哪些业务代码读写某张表时，优先调用 trace_table_code_lineage，动态分表时留意 ${ordertables} 等占位符。"
+            "查方法的上游调用方或下游被调方法时，优先调用 query_call_graph。"
+            "若上述图谱工具返回 not_built、corrupted 或空结果，自动改用 trace_cross_repo_flow 追踪表读写或用 search_code_symbol 搜索方法。"
+            "排查其他跨仓库、后台定时任务或队列流转问题时，"
             "优先调用 trace_cross_repo_flow，按目标表名、字段或错误码逆向定位跨仓读写方，"
             "再用 read_code_slice 精读，以表名、MQ Topic、URL 为线索逐层追踪。"
-            "看到业务方法调用（如 orderService.validateOrder、checkStock）需要继续追踪时，"
+            "需要查看业务方法（如 orderService.validateOrder、checkStock）的定义时，"
             "优先调用 locate_symbol_definition，传入 ClassName.methodName、方法名、类名或 MyBatis SQL id，"
             "一步直达定义并获取含注解的方法体，避免先用 search_code_symbol 再用 read_code_slice。"
             "切片返回 has_more=true 时按 next_start_line 连续翻页，留意多数据源切换注解（如 @DS）、AOP 切面、事务与拦截器。"
@@ -538,7 +542,7 @@ async def diagnose_agent_node(
             "先用日志 title 原文（如「保存订单信息成功」）调用 search_code_symbol，命中后用 read_code_slice 读上下文，"
             "再用 locate_symbol_definition 跟进被调方法（如 calculateFrozenBill）。没有 title 或未命中时，"
             "必须优先从真实表名、核心字段名、英文类名/方法名、接口路径、错误码/状态值切入，"
-            "使用 `trace_cross_repo_flow`、`locate_symbol_definition` 或英文符号 `search_code_symbol` 沿调用链追踪；"
+            "按上述工具优先级沿调用链追踪；"
             "连续 2 次搜索返回空结果时必须立即切换搜索维度（表名 → 方法名 → 目录/文件名），严禁原地重复搜同类中文耗尽步数。"
         )
         read_schemas = [*read_schemas, *CODE_CHAT_TOOL_SCHEMAS]
@@ -1580,6 +1584,7 @@ async def synthesize_node(
             "final_answer": msg,
             "messages": [AIMessage(content=msg)],
             "usage": {"prompt_tokens": 0, "completion_tokens": 0},
+            "dev_handoff": None,
         }
 
     citation_blocks = [
@@ -1725,6 +1730,18 @@ async def synthesize_node(
             if suggestion is not None:
                 _emit("case_suggestion", suggestion)
 
+    dev_handoff: dict[str, Any] | None = None
+    if not operator_view:
+        from wms_agent.graph.handoff import build_dev_handoff
+
+        dev_handoff = build_dev_handoff(
+            order_context=state.get("order_context"),
+            tool_traces=state.get("tool_traces"),
+            final_answer=final_answer,
+        )
+        if dev_handoff:
+            _emit("dev_handoff", dev_handoff)
+
     _emit(
         "node_status",
         {
@@ -1738,4 +1755,5 @@ async def synthesize_node(
         "final_answer": final_answer,
         "messages": [AIMessage(content=final_answer)],
         "usage": usage,
+        "dev_handoff": dev_handoff,
     }

@@ -659,6 +659,27 @@ async def reindex_repo(workspace_id: int, repo_id: int) -> WorkspaceRepoReindexO
     return WorkspaceRepoReindexOut(ok=ok, repo=_repo_out(updated), message=message)
 
 
+@resources_router.post(_REPO_PATH + "/build-graph")
+async def build_repo_graph(workspace_id: int, repo_id: int) -> dict[str, Any]:
+    await _get_repo(workspace_id, repo_id)
+    result, duration_ms = await _call_code_tool(
+        "build_repo_code_graph",
+        {"workspace_id": workspace_id, "repo_id": repo_id},
+    )
+    ok = result.get("ok") is True
+    message = str(result.get("message") or ("代码图谱构建完成。" if ok else "代码图谱构建失败。"))
+    return {
+        "ok": ok,
+        "workspace_id": workspace_id,
+        "repo_id": repo_id,
+        "duration_ms": duration_ms,
+        "message": message,
+        "graph_status": result.get("graph_status"),
+        "preserved_previous": bool(result.get("preserved_previous", False)),
+        "stats": result.get("stats") or {},
+    }
+
+
 class DatasourceCatalogUpdateIn(BaseModel):
     business_meaning: str | None = None
     is_core_table: bool | None = None

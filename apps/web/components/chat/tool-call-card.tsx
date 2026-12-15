@@ -12,6 +12,8 @@ const CODE_DETAIL_TOOLS = new Set([
   "locate_symbol_definition",
   "trace_cross_repo_flow",
   "read_code_slice",
+  "trace_table_code_lineage",
+  "query_call_graph",
 ]);
 
 /** 历史消息缺失后端 display_label 时的前端中文业务兜底映射 */
@@ -30,6 +32,8 @@ export const FALLBACK_TOOL_LABELS: Record<string, string> = {
   locate_symbol_definition: "定位方法与定义",
   trace_cross_repo_flow: "追踪跨仓调用链",
   read_code_slice: "阅读源码片段",
+  trace_table_code_lineage: "追踪库表代码血缘",
+  query_call_graph: "查询方法调用图",
 };
 
 export type ToolOutcomeKind = "running" | "failed" | "empty" | "ok";
@@ -46,6 +50,10 @@ export function resolveToolOutcome(tool: ToolCallView): ToolOutcome {
     return { kind: "running", label: "调用中", tone: "warn" };
   }
   const summary = asRecord(tool.summary);
+  const graphStatus = asString(summary?.graph_status)?.toLowerCase();
+  if (graphStatus === "not_built" || graphStatus === "corrupted") {
+    return { kind: "empty", label: "无结果", tone: "neutral" };
+  }
   const decision = asString(summary?.decision)?.toLowerCase();
   if (summary?.ok === false || decision === "blocked") {
     return { kind: "failed", label: "失败", tone: "danger" };
@@ -55,6 +63,8 @@ export function resolveToolOutcome(tool: ToolCallView): ToolOutcome {
     (Array.isArray(summary?.rows) && summary.rows.length === 0) ||
     (Array.isArray(summary?.matches) && summary.matches.length === 0) ||
     (Array.isArray(summary?.definitions) && summary.definitions.length === 0) ||
+    (Array.isArray(summary?.paths) && summary.paths.length === 0) ||
+    (Array.isArray(summary?.nodes) && summary.nodes.length === 0) ||
     summary?.found === false;
   if (isEmpty) {
     return { kind: "empty", label: "无结果", tone: "neutral" };

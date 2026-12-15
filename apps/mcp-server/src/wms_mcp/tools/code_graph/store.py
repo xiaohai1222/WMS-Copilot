@@ -10,7 +10,8 @@ import sqlite3
 import time
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor
-from pathlib import Path
+from contextlib import closing
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from wms_mcp.config import settings
@@ -189,21 +190,36 @@ def _read_current_sqlite(base_dir: Path, workspace_id: int, repo_id: int) -> Pat
     return target if target.exists() else None
 
 
-def _list_repo_sqlite_files(
-    base_dir: Path,
+def _relative_path(value: str) -> str:
+    path = PureWindowsPath(value or "")
+    if path.anchor or ".." in path.parts:
+        return path.name if path.name != ".." else ""
+    return value or ""
+
+
+async def _list_repo_sqlite_files(
+    graph_dir: str | Path | None,
     workspace_id: int,
     repo_id: int | None,
 ) -> list[tuple[int, Path]]:
+    base_dir = _resolve_graph_dir(graph_dir)
     if repo_id is not None:
-        db_path = _read_current_sqlite(base_dir, workspace_id, repo_id)
-        return [(repo_id, db_path)] if db_path is not None else []
+        repo_ids = [repo_id]
+    elif graph_dir is None:
+        rows = await db.fetch_all(
+            "SELECT id FROM workspace_repos WHERE workspace_id = %s AND is_active = TRUE ORDER BY id",
+            (workspace_id,),
+        )
+        repo_ids = [int(row["id"]) for row in rows]
+    else:
+        repo_ids = []
+        for pointer in sorted(base_dir.glob(f"ws_{workspace_id}_repo_*.current")):
+            suffix = pointer.stem.rsplit("_repo_", 1)[-1]
+            if suffix.isdecimal():
+                repo_ids.append(int(suffix))
+
     results: list[tuple[int, Path]] = []
-    for pointer in sorted(base_dir.glob(f"ws_{workspace_id}_repo_*.current")):
-        stem = pointer.stem
-        try:
-            rid = int(stem.rsplit("_repo_", 1)[1])
-        except (IndexError, ValueError):
-            continue
+    for rid in repo_ids:
         db_path = _read_current_sqlite(base_dir, workspace_id, rid)
         if db_path is not None:
             results.append((rid, db_path))
@@ -278,7 +294,7 @@ async def build_repo_code_graph(
         for res in parsed_results:
             if not res.get("ok"):
                 parse_errors.append(
-                    {"rel_path": str(res.get("rel_path", "")), "error": str(res.get("error", "unknown"))}
+                    {"rel_path": _relative_path(res.get("rel_path", "")), "error": "源码解析失败"}
                 )
                 continue
             parsed_files += 1
@@ -387,7 +403,10 @@ async def build_repo_code_graph(
             finally:
                 conn.close()
 
-        quick_check = await asyncio.to_thread(_write_sqlite)
+        try:
+            quick_check = await asyncio.to_thread(_write_sqlite)
+        except sqlite3.DatabaseError:
+            quick_check = "corrupted"
         if quick_check.lower() != "ok" or (total_files > 0 and parsed_ratio < 0.70):
             try:
                 sqlite_path.unlink(missing_ok=True)
@@ -396,6 +415,7 @@ async def build_repo_code_graph(
             return {
                 "ok": False,
                 "preserved_previous": True,
+                **({"graph_status": "corrupted"} if quick_check.lower() != "ok" else {}),
                 "parsed_ratio": round(parsed_ratio, 4),
                 "parse_errors": parse_errors,
             }
@@ -410,7 +430,7 @@ async def build_repo_code_graph(
             "ok": True,
             "workspace_id": workspace_id,
             "repo_id": repo_id,
-            "graph_path": str(sqlite_path),
+            "graph_path": sqlite_path.name,
             "total_files": total_files,
             "parsed_files": parsed_files,
             "parsed_ratio": round(parsed_ratio, 4),
@@ -438,26 +458,25 @@ async def query_symbol_from_graph(
                 "message": "代码仓库不存在、未启用或不属于当前工作区",
             }
 
-    base_dir = _resolve_graph_dir(graph_dir)
-    db_files = _list_repo_sqlite_files(base_dir, workspace_id, repo_id)
+    db_files = await _list_repo_sqlite_files(graph_dir, workspace_id, repo_id)
     if not db_files:
         return {"ok": True, "graph_status": "not_built", "definitions": []}
 
     limit = max(1, min(int(max_definitions), 50))
     definitions: list[dict[str, Any]] = []
     for rid, db_path in db_files:
-        conn = sqlite3.connect(str(db_path))
-        conn.row_factory = sqlite3.Row
         try:
-            rows = conn.execute(
-                "SELECT fq_name, class_name, symbol_name, kind, rel_path, start_line, end_line, annotations, signature "
-                "FROM symbols WHERE symbol_name = ? OR fq_name = ? OR fq_name LIKE ? LIMIT ?",
-                (symbol_name, symbol_name, f"%.{symbol_name}", limit),
-            ).fetchall()
-            for r in rows:
-                definitions.append({"repo_id": rid, **dict(r)})
-        finally:
-            conn.close()
+            with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    "SELECT fq_name, class_name, symbol_name, kind, rel_path, start_line, end_line, annotations, signature "
+                    "FROM symbols WHERE symbol_name = ? OR fq_name = ? OR fq_name LIKE ? LIMIT ?",
+                    (symbol_name, symbol_name, f"%.{symbol_name}", limit),
+                ).fetchall()
+                for r in rows:
+                    definitions.append({"repo_id": rid, **dict(r), "rel_path": _relative_path(r["rel_path"])})
+        except sqlite3.DatabaseError:
+            return {"ok": False, "graph_status": "corrupted", "definitions": []}
         if len(definitions) >= limit:
             break
 
@@ -488,8 +507,7 @@ async def trace_table_code_lineage(
                 "message": "代码仓库不存在、未启用或不属于当前工作区",
             }
 
-    base_dir = _resolve_graph_dir(graph_dir)
-    db_files = _list_repo_sqlite_files(base_dir, workspace_id, repo_id)
+    db_files = await _list_repo_sqlite_files(graph_dir, workspace_id, repo_id)
     if not db_files:
         return {"ok": True, "graph_status": "not_built", "table_refs": [], "paths": []}
 
@@ -500,50 +518,50 @@ async def trace_table_code_lineage(
     paths: list[list[str]] = []
 
     for rid, db_path in db_files:
-        conn = sqlite3.connect(str(db_path))
-        conn.row_factory = sqlite3.Row
         try:
-            if rw_mode in ("read", "write"):
-                rows = conn.execute(
-                    "SELECT table_name, logical_table, rw_mode, mapper_fq, sql_id, rel_path, line_no, is_dynamic "
-                    "FROM table_refs WHERE (logical_table = ? OR table_name = ?) AND rw_mode = ?",
-                    (logical, table_name, rw_mode),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT table_name, logical_table, rw_mode, mapper_fq, sql_id, rel_path, line_no, is_dynamic "
-                    "FROM table_refs WHERE logical_table = ? OR table_name = ?",
-                    (logical, table_name),
-                ).fetchall()
-
-            for r in rows:
-                ref_dict = {"repo_id": rid, **dict(r)}
-                all_refs.append(ref_dict)
-                mapper_fq = r["mapper_fq"]
-                queue: deque[tuple[str, list[str]]] = deque([(mapper_fq, [mapper_fq])])
-                visited: set[str] = {mapper_fq}
-                while queue and len(paths) < path_limit:
-                    curr_fq, curr_path = queue.popleft()
-                    if len(curr_path) - 1 >= depth_limit:
-                        paths.append(curr_path)
-                        continue
-                    short_name = curr_fq.rsplit(".", 1)[-1]
-                    callers = conn.execute(
-                        "SELECT DISTINCT caller_fq FROM call_edges "
-                        "WHERE callee_fq_hint = ? OR callee_name = ?",
-                        (curr_fq, short_name),
+            with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+                conn.row_factory = sqlite3.Row
+                if rw_mode in ("read", "write"):
+                    rows = conn.execute(
+                        "SELECT table_name, logical_table, rw_mode, mapper_fq, sql_id, rel_path, line_no, is_dynamic "
+                        "FROM table_refs WHERE (logical_table = ? OR table_name = ?) AND rw_mode = ?",
+                        (logical, table_name, rw_mode),
                     ).fetchall()
-                    if not callers:
-                        paths.append(curr_path)
-                        continue
-                    for c_row in callers:
-                        caller_fq = c_row["caller_fq"]
-                        if caller_fq in visited:
+                else:
+                    rows = conn.execute(
+                        "SELECT table_name, logical_table, rw_mode, mapper_fq, sql_id, rel_path, line_no, is_dynamic "
+                        "FROM table_refs WHERE logical_table = ? OR table_name = ?",
+                        (logical, table_name),
+                    ).fetchall()
+
+                for r in rows:
+                    ref_dict = {"repo_id": rid, **dict(r), "rel_path": _relative_path(r["rel_path"])}
+                    all_refs.append(ref_dict)
+                    mapper_fq = r["mapper_fq"]
+                    queue: deque[tuple[str, list[str]]] = deque([(mapper_fq, [mapper_fq])])
+                    visited: set[str] = {mapper_fq}
+                    while queue and len(paths) < path_limit:
+                        curr_fq, curr_path = queue.popleft()
+                        if len(curr_path) - 1 >= depth_limit:
+                            paths.append(curr_path)
                             continue
-                        visited.add(caller_fq)
-                        queue.append((caller_fq, [caller_fq, *curr_path]))
-        finally:
-            conn.close()
+                        short_name = curr_fq.rsplit(".", 1)[-1]
+                        callers = conn.execute(
+                            "SELECT DISTINCT caller_fq FROM call_edges "
+                            "WHERE callee_fq_hint = ? OR callee_name = ?",
+                            (curr_fq, short_name),
+                        ).fetchall()
+                        if not callers:
+                            paths.append(curr_path)
+                            continue
+                        for c_row in callers:
+                            caller_fq = c_row["caller_fq"]
+                            if caller_fq in visited:
+                                continue
+                            visited.add(caller_fq)
+                            queue.append((caller_fq, [caller_fq, *curr_path]))
+        except sqlite3.DatabaseError:
+            return {"ok": False, "graph_status": "corrupted", "table_refs": [], "paths": []}
 
     return {
         "ok": True,
@@ -574,8 +592,7 @@ async def query_call_graph(
                 "message": "代码仓库不存在、未启用或不属于当前工作区",
             }
 
-    base_dir = _resolve_graph_dir(graph_dir)
-    db_files = _list_repo_sqlite_files(base_dir, workspace_id, repo_id)
+    db_files = await _list_repo_sqlite_files(graph_dir, workspace_id, repo_id)
     if not db_files:
         return {"ok": True, "graph_status": "not_built", "nodes": [], "edges": []}
 
@@ -586,58 +603,58 @@ async def query_call_graph(
     seen_nodes: set[str] = set()
 
     for rid, db_path in db_files:
-        conn = sqlite3.connect(str(db_path))
-        conn.row_factory = sqlite3.Row
         try:
-            seed_rows = conn.execute(
-                "SELECT DISTINCT fq_name FROM symbols WHERE symbol_name = ? OR fq_name = ? OR fq_name LIKE ? LIMIT 5",
-                (symbol_name, symbol_name, f"%.{symbol_name}"),
-            ).fetchall()
-            seeds = [r["fq_name"] for r in seed_rows] or [symbol_name]
+            with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+                conn.row_factory = sqlite3.Row
+                seed_rows = conn.execute(
+                    "SELECT DISTINCT fq_name FROM symbols WHERE symbol_name = ? OR fq_name = ? OR fq_name LIKE ? LIMIT 5",
+                    (symbol_name, symbol_name, f"%.{symbol_name}"),
+                ).fetchall()
+                seeds = [r["fq_name"] for r in seed_rows] or [symbol_name]
 
-            for seed in seeds:
-                if len(seen_nodes) >= node_limit:
-                    break
-                queue: deque[tuple[str, int]] = deque([(seed, 0)])
-                if seed not in seen_nodes:
-                    seen_nodes.add(seed)
-                    nodes.append(seed)
+                for seed in seeds:
+                    if len(seen_nodes) >= node_limit:
+                        break
+                    queue: deque[tuple[str, int]] = deque([(seed, 0)])
+                    if seed not in seen_nodes:
+                        seen_nodes.add(seed)
+                        nodes.append(seed)
 
-                while queue and len(seen_nodes) < node_limit:
-                    curr, depth = queue.popleft()
-                    if depth >= depth_limit:
-                        continue
-                    short_curr = curr.rsplit(".", 1)[-1]
+                    while queue and len(seen_nodes) < node_limit:
+                        curr, depth = queue.popleft()
+                        if depth >= depth_limit:
+                            continue
+                        short_curr = curr.rsplit(".", 1)[-1]
 
-                    if direction in ("out", "both"):
-                        out_rows = conn.execute(
-                            "SELECT caller_fq, callee_name, callee_fq_hint, edge_kind, confidence "
-                            "FROM call_edges WHERE caller_fq = ?",
-                            (curr,),
-                        ).fetchall()
-                        for r in out_rows:
-                            target = r["callee_fq_hint"] or r["callee_name"]
-                            edges.append({"repo_id": rid, "from": curr, "to": target, "confidence": r["confidence"]})
-                            if target not in seen_nodes and len(seen_nodes) < node_limit:
-                                seen_nodes.add(target)
-                                nodes.append(target)
-                                queue.append((target, depth + 1))
+                        if direction in ("out", "both"):
+                            out_rows = conn.execute(
+                                "SELECT caller_fq, callee_name, callee_fq_hint, edge_kind, confidence "
+                                "FROM call_edges WHERE caller_fq = ?",
+                                (curr,),
+                            ).fetchall()
+                            for r in out_rows:
+                                target = r["callee_fq_hint"] or r["callee_name"]
+                                edges.append({"repo_id": rid, "from": curr, "to": target, "confidence": r["confidence"]})
+                                if target not in seen_nodes and len(seen_nodes) < node_limit:
+                                    seen_nodes.add(target)
+                                    nodes.append(target)
+                                    queue.append((target, depth + 1))
 
-                    if direction in ("in", "both"):
-                        in_rows = conn.execute(
-                            "SELECT caller_fq, callee_name, callee_fq_hint, edge_kind, confidence "
-                            "FROM call_edges WHERE callee_fq_hint = ? OR callee_name = ?",
-                            (curr, short_curr),
-                        ).fetchall()
-                        for r in in_rows:
-                            caller = r["caller_fq"]
-                            edges.append({"repo_id": rid, "from": caller, "to": curr, "confidence": r["confidence"]})
-                            if caller not in seen_nodes and len(seen_nodes) < node_limit:
-                                seen_nodes.add(caller)
-                                nodes.append(caller)
-                                queue.append((caller, depth + 1))
-        finally:
-            conn.close()
+                        if direction in ("in", "both"):
+                            in_rows = conn.execute(
+                                "SELECT caller_fq, callee_name, callee_fq_hint, edge_kind, confidence "
+                                "FROM call_edges WHERE callee_fq_hint = ? OR callee_name = ?",
+                                (curr, short_curr),
+                            ).fetchall()
+                            for r in in_rows:
+                                caller = r["caller_fq"]
+                                edges.append({"repo_id": rid, "from": caller, "to": curr, "confidence": r["confidence"]})
+                                if caller not in seen_nodes and len(seen_nodes) < node_limit:
+                                    seen_nodes.add(caller)
+                                    nodes.append(caller)
+                                    queue.append((caller, depth + 1))
+        except sqlite3.DatabaseError:
+            return {"ok": False, "graph_status": "corrupted", "nodes": [], "edges": []}
 
     return {
         "ok": True,

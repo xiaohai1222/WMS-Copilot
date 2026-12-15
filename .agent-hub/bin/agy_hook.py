@@ -1160,7 +1160,7 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     if should_nudge:
         lines.append(_format_quota_summary(compact=True))
         lines.append(
-            "出方案必一次自查完边界并标路径行号；禁加无用测试(前端只跑tsc+eslint/后端只跑核心单测)；改代码必先报5列派单表(含预估耗时)与收官结算表；单路≤3文件且重文件独占1路，按水位智能混排(≤2文件直改，≥3文件走调度；后端codex/前端cursor，长Prompt用--prompt-file)。"
+            "出方案先按需精读核查且代码/架构方案自动过Codex红队，给用户只讲人话(精确行号/函数/命令只写进Worker派单)；小改直改优先，进入拆单后单路<=3文件、>300行核心文件独占1路且前后端不混路，按水位混排并发；改代码开工报5列派单表、完工报结算表(未知实测项填未知禁估算)；交付必走主控初审->Codex终审串行并核实实际运行结果(1~2行纯文案豁免，超时降级须显式标注)；禁加无用测试。"
         )
     if should_warn_ctx:
         compactions = _count_conversation_compactions(conv_id)
