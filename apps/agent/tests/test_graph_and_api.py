@@ -799,6 +799,77 @@ def _a2_test_datasources(*, include_archive: bool = True, include_log: bool = Tr
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case, expected, complete, role, role_status, calls",
+    [
+        ("main_only", "main_hit", True, "order_log", "unconfigured", 1),
+        ("empty_no_log", "verified_empty", True, "order_log", "unconfigured", 2),
+        ("log_denied", "permission_denied", False, "order_log", "permission_denied", 2),
+        ("both_failed", "permission_denied", False, "order_main", "connection_failed", 2),
+        ("log_connection", "main_hit", False, "order_log", "connection_failed", 2),
+        ("log_timeout", "main_hit", False, "order_log", "timeout", 2),
+        ("log_query", "main_hit", False, "order_log", "query_failed", 2),
+        ("main_connection", "connection_failed", False, "order_main", "connection_failed", 2),
+        ("fee_hit", "main_hit", True, "fee_freeze", "hit", 3),
+        ("fee_denied", "permission_denied", False, "fee_freeze", "permission_denied", 3),
+    ],
+)
+async def test_a2_role_statuses(
+    case: str, expected: str, complete: bool, role: str, role_status: str, calls: int,
+) -> None:
+    from wms_agent.graph.order_playbook import run_order_playbook
+
+    sources = _a2_test_datasources(
+        include_archive=case != "main_only", include_log=case not in ("main_only", "empty_no_log"),
+    )
+    if case.startswith("fee_") or case == "log_denied":
+        semantics = sources[1]["raw_sharding_rules"]["table_semantics"]
+        semantics["fee_freeze"] = {**semantics["order_main"], "base_table": "tb_fee_freeze"}
+
+    async def query_tool(_name: str, args: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        sql = args["sql"]
+        if "tb_task_order8" in sql:
+            if case in ("main_connection", "both_failed"):
+                raise ConnectionError()
+            if case != "empty_no_log":
+                return {"ok": True, "rows": [{"status": "余额冻结"}]}, 1
+        if "tb_ordertask_log8" in sql:
+            if case in ("log_denied", "both_failed"):
+                return {"ok": False, "error_code": "ACCESS_DENIED"}, 1
+            if case == "log_connection":
+                raise OSError()
+            if case == "log_timeout":
+                raise TimeoutError()
+            if case == "log_query":
+                raise ValueError()
+        if "tb_fee_freeze8" in sql:
+            if case == "fee_denied":
+                return {"ok": False, "guardrail_code": "PERMISSION_DENIED"}, 1
+            return {"ok": True, "rows": [{"status": "冻结"}]}, 1
+        return {"ok": True, "rows": []}, 1
+
+    tool = AsyncMock(side_effect=query_tool)
+    result, _, _ = await run_order_playbook(
+        query="服务商 1008 订单 2012119D2PPTUE 状态", datasources=sources,
+        scope_context={"tenant_ids": ["1008"]}, allowed_tenants=["1008"],
+        workspace_id=1, actor_user_id=10, actor_username="dev_li",
+        thread_id=None, turn_id=None, call_datasource_tool=tool,
+    )
+    assert result is not None
+    assert result["status"] == expected
+    assert result["scope_complete"] is complete
+    assert set(result["role_statuses"]) == {"order_main", "order_log", "order_archive", "fee_freeze"}
+    assert result["role_statuses"][role] == role_status
+    assert tool.await_count == calls
+    if role_status == "unconfigured":
+        assert "当前环境未配置操作日志，未核验日志" in result["safe_summary"]
+    if case == "empty_no_log":
+        assert "仅核验主表与归档" in result["safe_summary"]
+    if expected == "main_hit" and not complete:
+        assert "无法确认热冷冲突" in result["safe_summary"]
+
+
+@pytest.mark.asyncio
 async def test_a2_playbook_main_hit_and_archive_hit() -> None:
     """A2-1: 主表命中返回 main_hit（不查归档）；主表空且归档命中返回 archive_hit。"""
     from wms_agent.graph.order_playbook import run_order_playbook

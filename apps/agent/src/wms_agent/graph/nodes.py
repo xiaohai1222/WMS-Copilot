@@ -49,7 +49,12 @@ from wms_agent.graph.guards import (
     detect_route_intent,
     detect_wants_ticket_action,
     is_followup_live_query,
+    merge_conversation_slots,
     should_bypass_l1_short_circuit,
+)
+from wms_agent.rag.schema_catalog import (
+    format_schema_hints_for_prompt,
+    search_relevant_schema,
 )
 from wms_agent.graph.prompts import (
     _DEVELOPER_SYNTHESIS_RULE,
@@ -326,14 +331,21 @@ async def router_node(
         last = state["messages"][-1]
         query = str(getattr(last, "content", "")).strip()
 
-    # 多轮补租户：仅在上一轮已拦截缺租户时，把「服务商补充」合并回原问题，避免失忆。
+    # 多轮补租户与会话槽位继承：合并服务商/单号等上下文，避免“服务是 1008”掉入 rule_only。
+    role = str((config.get("metadata") or {}).get("user_role") or state.get("user_role") or "operator")
     bound_tenants = _resolve_bound_tenants(state.get("data_scope"), state.get("allowed_tenants"))
-    if state.get("missing_tenant_prompt") and query:
-        supplement = _extract_tenant_supplement(query, bound_tenants)
-        if supplement:
-            prev_query = _prev_human_query(state.get("messages"), current_query=query)
-            if prev_query:
-                query = f"{prev_query}（补充：{supplement}）"
+    prev_slots = dict(state.get("conversation_slots") or {})
+    if state.get("missing_tenant_prompt") and not prev_slots.get("pending_query"):
+        prev_q = _prev_human_query(state.get("messages"), current_query=query)
+        if prev_q:
+            prev_slots["pending_query"] = prev_q
+    next_slots, query = merge_conversation_slots(
+        prev_slots,
+        query,
+        bound_tenants,
+        role,
+        bool(state.get("missing_tenant_prompt")),
+    )
 
     if is_followup_live_query(query):
         prev_query = _prev_human_query(state.get("messages"), current_query=query)
@@ -342,7 +354,6 @@ async def router_node(
 
     route_intent = detect_route_intent(query)
     wants_action = detect_wants_ticket_action(query)
-    role = str((config.get("metadata") or {}).get("user_role") or state.get("user_role") or "operator")
     missing_tenant_prompt = _check_missing_tenant_prompt(
         query=query,
         role=role,
@@ -363,6 +374,7 @@ async def router_node(
             "needs_rag": False,
             "rule_kb_short_circuit": False,
             "missing_tenant_prompt": missing_tenant_prompt,
+            "conversation_slots": next_slots,
             "final_answer": missing_tenant_prompt,
             "messages": [AIMessage(content=missing_tenant_prompt)],
             "order_context": {},
@@ -389,6 +401,7 @@ async def router_node(
         "needs_rag": True,
         "rule_kb_short_circuit": False,
         "missing_tenant_prompt": None,
+        "conversation_slots": next_slots,
         "order_context": {},
         "pending_action": None,
         "approval_decision": None,
@@ -405,6 +418,8 @@ async def diagnose_agent_node(
     state: AgentState,
     config: RunnableConfig = {},
 ) -> dict[str, Any]:
+    started_at = time.monotonic()
+    soft_deadline = started_at + max(25.0, float(settings.request_timeout_seconds) - 25.0)
     _emit(
         "node_status",
         {"node": "diagnose_agent_node", "status": "running", "label": "正在查询业务数据…"},
@@ -634,11 +649,32 @@ async def diagnose_agent_node(
                     content=(
                         "【A2 确定性订单排查剧本前置结果】\n"
                         f"{json.dumps(playbook_result, ensure_ascii=False)}\n"
-                        "约束：当 status 为 permission_denied / timeout / shard_unknown 时，"
+                        "约束：当 status 为 permission_denied / timeout / shard_unknown / connection_failed / query_failed 时，"
                         "严禁下“订单不存在”结论；严禁绕过归档前置条件盲查归档表。"
+                        "请根据 role_statuses 区分处理：unconfigured 表示未配置该类数据源（无需重试查不存在的日志库），"
+                        "permission_denied 表示无权限（严禁绕权），empty 表示真实无记录。"
                     )
                 )
             )
+
+        # 前置 Schema Linking：未命中 A2 或 A2 未能完整覆盖时，按 2.0s 超时检索相关表结构并注入 system_prompt
+        if playbook_result is None or not playbook_result.get("scope_complete"):
+            try:
+                schema_items = await asyncio.wait_for(
+                    search_relevant_schema(
+                        workspace_id,
+                        query,
+                        list(datasources.keys()),
+                        top_k=8,
+                    ),
+                    timeout=2.0,
+                )
+            except Exception:
+                schema_items = []
+            if schema_items:
+                schema_hints = format_schema_hints_for_prompt(schema_items, max_chars=2800)
+                if schema_hints and convo and isinstance(convo[0], SystemMessage):
+                    convo[0] = SystemMessage(content=f"{system_prompt}\n\n{schema_hints}")
 
     # 按角色与是否挂载代码仓控制排查步数，避免运营/无仓场景空转。
     if role == "operator":
@@ -649,11 +685,19 @@ async def diagnose_agent_node(
         max_steps = 10
     else:
         max_steps = 4
+    sql_repair_count = 0
     for _step in range(max_steps):
+        remaining = soft_deadline - time.monotonic()
+        if remaining <= 1.0:
+            order_context["_diagnose_soft_timeout"] = {
+                "reached": True,
+                "collected_tools": len(tool_traces),
+            }
+            break
         try:
             ai_msg = await asyncio.wait_for(
                 llm.ainvoke(convo, config=config),
-                timeout=settings.llm_timeout_seconds,
+                timeout=min(settings.llm_timeout_seconds, remaining),
             )
         except Exception as exc:
             degraded_reason = f"{type(exc).__name__}: {exc}"
@@ -694,10 +738,49 @@ async def diagnose_agent_node(
                 {"call_id": call_id, "tool": tool_name, "args": tool_args},
             )
 
-        # 2. 并发执行本轮所有只读 MCP 工具调用，消除多工具串行 RTT 叠加
-        results = await asyncio.gather(
-            *(_exec_read_tool(tool_name, tool_args) for _, tool_name, tool_args in prepared_calls)
+        # 2. 并发执行本轮所有只读 MCP 工具调用，消除多工具串行 RTT 叠加（保留已完成结果，仅对未完成项补发超时）
+        tool_tasks = [
+            asyncio.create_task(_exec_read_tool(tool_name, tool_args))
+            for _, tool_name, tool_args in prepared_calls
+        ]
+        done_tasks, pending_tasks = await asyncio.wait(
+            tool_tasks,
+            timeout=max(1.0, soft_deadline - time.monotonic()),
         )
+        soft_timed_out = bool(pending_tasks)
+        for task in pending_tasks:
+            task.cancel()
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
+
+        results: list[tuple[dict[str, Any], int]] = []
+        for task in tool_tasks:
+            if task in done_tasks and not task.cancelled():
+                exc = task.exception()
+                if exc is None:
+                    results.append(task.result())
+                else:
+                    results.append(
+                        (
+                            {
+                                "ok": False,
+                                "error_code": "TOOL_EXECUTION_ERROR",
+                                "message": str(exc),
+                            },
+                            1,
+                        )
+                    )
+            else:
+                results.append(
+                    (
+                        {
+                            "ok": False,
+                            "error_code": "G5_QUERY_TIMEOUT",
+                            "message": "工具调用达到软超时上限，已安全收口。",
+                        },
+                        0,
+                    )
+                )
 
         # 3. 严格按原始 tool_calls 顺序回发 tool_end、记录轨迹并追加 ToolMessage
         for (call_id, tool_name, tool_args), (summary, duration_ms) in zip(
@@ -740,13 +823,57 @@ async def diagnose_agent_node(
                     {"tool": tool_name, "args": tool_args, "summary": summary}
                 )
 
+            tool_content = _compact_tool_message(summary)
+            if (
+                tool_name == "safe_readonly_query"
+                and isinstance(summary, dict)
+                and summary.get("ok") is False
+            ):
+                err_code = str(summary.get("error_code") or "").upper()
+                err_msg = str(summary.get("message") or "").lower()
+                is_denied = err_code in {
+                    "G7_SCOPE_DENIED",
+                    "TENANT_ACCESS_DENIED",
+                    "PERMISSION_DENIED",
+                }
+                is_repairable = not is_denied and (
+                    err_code == "G2_LIMIT_EXCEEDED"
+                    or any(k in err_code for k in ("UNKNOWN_COLUMN", "NO_SUCH_TABLE", "SHARD", "SCOPE"))
+                    or any(
+                        k in err_msg
+                        for k in (
+                            "unknown column",
+                            "doesn't exist",
+                            "no such table",
+                            "limit",
+                            "分表",
+                            "分片",
+                            "作用域",
+                        )
+                    )
+                )
+                if is_repairable and sql_repair_count < 1:
+                    sql_repair_count += 1
+                    tool_content += (
+                        "\n\n【SQL 限次自愈提示（仅限 1 次）】"
+                        "请根据真实表名/列名、数据源 max_rows 上限（建议 LIMIT 10~20）及分片/租户作用域条件修正后，"
+                        "重新调用 safe_readonly_query（重试仍走完整 8 道安全护栏并计入预算）。"
+                    )
+
             convo.append(
                 ToolMessage(
                     tool_call_id=call_id,
                     name=tool_name,
-                    content=_compact_tool_message(summary),
+                    content=tool_content,
                 )
             )
+
+        if soft_timed_out:
+            order_context["_diagnose_soft_timeout"] = {
+                "reached": True,
+                "collected_tools": len(tool_traces),
+            }
+            break
 
         # 4. 利用下一轮 LLM 收尾推理的等待窗口在后台预热 RAG 检索（不发任何 SSE 事件，不改变节点顺序）
         if should_prefetch_rag and _step < max_steps - 1:
@@ -1471,6 +1598,7 @@ async def synthesize_node(
                 "datasource_evidences",
                 "code_evidences",
                 "_diagnose_step_limit_reached",
+                "_diagnose_soft_timeout",
                 "playbook_result",
             )
         }

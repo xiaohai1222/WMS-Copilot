@@ -1421,29 +1421,36 @@ def test_mcp_tool_exposes_table_pattern_parameter():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("table_pattern", "expected_like"),
+    ("table_pattern", "expected_mode", "expected_like"),
     [
-        (None, None),
-        ("   ", None),
-        ("tb_task_order", "%tb_task_order%"),
-        ("tb_task_order%", "tb_task_order%"),
+        (None, "table_catalog", None),
+        ("   ", "table_catalog", None),
+        ("tb_task_order", "pattern_columns", "%tb_task_order%"),
+        ("tb_task_order%", "pattern_columns", "tb_task_order%"),
     ],
 )
 async def test_inspect_datasource_schema_table_pattern_and_tables_summary(
-    monkeypatch, table_pattern, expected_like
+    monkeypatch, table_pattern, expected_mode, expected_like
 ):
     source = make_datasource(engine="mysql")
     monkeypatch.setattr(safe_db, "_lookup", lambda *_a: asyncio.sleep(0, result=source))
-    recorded: dict[str, Any] = {}
+    recorded: list[tuple[str, Any]] = []
 
-    rows = [
-        {"table_schema": "wms_db", "table_name": f"tb_task_order{i}", "column_name": "id", "data_type": "bigint"}
+    table_rows = [
+        {"table_schema": "wms_db", "table_name": f"tb_task_order{i}", "table_comment": "任务单"}
         for i in range(60)
     ]
-    rows.append({"table_schema": "wms_db", "table_name": "tb_task_order0", "column_name": "order_no", "data_type": "varchar"})
-    rows.append({"table_schema": "wms_db", "table_name": "users", "column_name": "password", "data_type": "varchar"})
+    table_rows.append({"table_schema": "wms_db", "table_name": "users", "table_comment": "用户"})
+
+    col_rows = [
+        {"table_schema": "wms_db", "table_name": "tb_task_order0", "column_name": "id", "data_type": "bigint"},
+        {"table_schema": "wms_db", "table_name": "tb_task_order0", "column_name": "order_no", "data_type": "varchar"},
+    ]
 
     class SchemaCursor:
+        def __init__(self):
+            self._last_sql = ""
+
         def __enter__(self):
             return self
 
@@ -1451,11 +1458,13 @@ async def test_inspect_datasource_schema_table_pattern_and_tables_summary(
             return False
 
         def execute(self, sql, params=None):
-            recorded["sql"] = sql
-            recorded["params"] = params
+            self._last_sql = sql
+            recorded.append((sql, params))
 
         def fetchall(self):
-            return rows
+            if "information_schema.tables" in self._last_sql:
+                return table_rows
+            return col_rows
 
     class SchemaConn:
         def cursor(self):
@@ -1468,15 +1477,140 @@ async def test_inspect_datasource_schema_table_pattern_and_tables_summary(
 
     res = await safe_db.inspect_datasource_schema(1, 7, table_pattern=table_pattern)
     assert res["ok"] is True
-    assert "LIMIT 501" in recorded["sql"]
-    if expected_like is None:
-        assert "table_name LIKE %s" not in recorded["sql"]
-        assert not recorded["params"]
+    assert res["mode"] == expected_mode
+    if expected_mode == "table_catalog":
+        assert res["columns"] == []
+        assert res["table_count"] == 1
+        assert res["tables"] == ["tb_task_order"]
+        assert res["table_groups"][0]["shard_count"] == 60
+        assert res["table_groups"][0]["shard_pattern_candidate"] == "tb_task_order*"
+        assert res["catalog_truncated"] is False
     else:
-        assert "AND table_name LIKE %s" in recorded["sql"]
-        assert recorded["params"] == (expected_like,)
-    assert res["table_count"] == 60
-    assert len(res["tables"]) == 50
-    assert res["tables"][0] == "tb_task_order0"
-    assert "users" not in res["tables"]
-    assert res["truncated"] is False
+        assert any("AND table_name LIKE %s" in sql and params == (expected_like,) for sql, params in recorded)
+        assert res["sampled_tables"] == ["tb_task_order0"]
+        assert len(res["columns"]) == 2
+        assert res["columns_truncated"] is False
+
+
+@pytest.mark.asyncio
+async def test_inspect_datasource_schema_full_mode_and_exact_hit(monkeypatch):
+    source = make_datasource(engine="postgresql")
+    monkeypatch.setattr(safe_db, "_lookup", lambda *_a: asyncio.sleep(0, result=source))
+
+    table_rows = [
+        {"table_schema": "public", "table_name": "tb_logistics", "table_comment": ""},
+        {"table_schema": "public", "table_name": "tb_logistics2", "table_comment": ""},
+        {"table_schema": "public", "table_name": "tb_order0", "table_comment": ""},
+        {"table_schema": "public", "table_name": "tb_order1", "table_comment": ""},
+        {"table_schema": "public", "table_name": "tb_order2", "table_comment": ""},
+    ]
+    col_rows = [
+        {"table_schema": "public", "table_name": "tb_logistics2", "column_name": "id", "data_type": "bigint"},
+    ]
+
+    class SchemaCursor:
+        def __init__(self):
+            self._last_sql = ""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql, params=None):
+            self._last_sql = sql
+
+        def fetchall(self):
+            if "information_schema.tables" in self._last_sql:
+                return table_rows
+            return col_rows
+
+    class SchemaConn:
+        def cursor(self):
+            return SchemaCursor()
+
+    monkeypatch.setattr(safe_db, "_run", lambda _s, op: asyncio.sleep(0, result=op(SchemaConn())))
+
+    full_res = await safe_db.inspect_datasource_schema(1, 7)
+    assert full_res["ok"] is True
+    assert full_res["mode"] == "full"
+    # tb_logistics 与 tb_logistics2 仅 2 张，不折叠；tb_order0..2 有 3 张，折叠为 tb_order
+    logical_names = [g["logical_table"] for g in full_res["table_groups"]]
+    assert "tb_logistics" in logical_names
+    assert "tb_logistics2" in logical_names
+    assert "tb_order" in logical_names
+
+    exact_res = await safe_db.inspect_datasource_schema(1, 7, table_pattern="tb_logistics2")
+    assert exact_res["ok"] is True
+    assert exact_res["mode"] == "pattern_columns"
+    assert exact_res["sampled_tables"] == ["tb_logistics2"]
+
+
+@pytest.mark.asyncio
+async def test_export_datasource_catalog_pagination_and_mcp_tool(monkeypatch):
+    from wms_mcp.server import create_mcp_server
+
+    tool = create_mcp_server(host="127.0.0.1", port=0)._tool_manager.get_tool("export_datasource_catalog")
+    assert tool is not None
+
+    source = make_datasource(engine="mysql")
+    monkeypatch.setattr(safe_db, "_lookup", lambda *_a: asyncio.sleep(0, result=source))
+
+    table_rows = [
+        {"table_schema": "wms_db", "table_name": f"tb_item_{i:02d}", "table_comment": f"表{i}"}
+        for i in range(25)
+    ]
+    batch_sizes: list[int] = []
+
+    class CatalogCursor:
+        def __init__(self):
+            self._last_sql = ""
+            self._last_params: tuple[Any, ...] = ()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql, params=None):
+            self._last_sql = sql
+            self._last_params = tuple(params or ())
+            if "information_schema.columns" in sql:
+                batch_sizes.append(len(self._last_params) - 1)
+
+        def fetchall(self):
+            if "information_schema.tables" in self._last_sql:
+                return table_rows
+            return [
+                {
+                    "table_schema": self._last_params[0],
+                    "table_name": tname,
+                    "column_name": f"col_{c}",
+                    "data_type": "varchar",
+                }
+                for tname in self._last_params[1:]
+                for c in range(45)
+            ]
+
+    class CatalogConn:
+        def cursor(self):
+            return CatalogCursor()
+
+    monkeypatch.setattr(safe_db, "_run", lambda _s, op: asyncio.sleep(0, result=op(CatalogConn())))
+
+    page1 = await safe_db.export_datasource_catalog(1, 7, cursor=0, page_size=22)
+    assert page1["ok"] is True
+    assert page1["total_logical_tables"] == 25
+    assert page1["has_more"] is True
+    assert page1["next_cursor"] == 22
+    assert len(page1["items"]) == 22
+    assert len(page1["items"][0]["columns_summary"]) == 40
+    assert batch_sizes == [20, 2]
+
+    page2 = await safe_db.export_datasource_catalog(1, 7, cursor=22, page_size=22)
+    assert page2["ok"] is True
+    assert page2["has_more"] is False
+    assert page2["next_cursor"] is None
+    assert len(page2["items"]) == 3

@@ -287,6 +287,16 @@ def _prev_human_query(messages: list[Any] | None, current_query: str = "") -> st
     return humans[-1]
 
 
+_TENANT_MEASURE_GUARD_RE = re.compile(
+    r"\d+\s*(?:条|个|家|单|件|箱|次|元|块|天|小时|分钟|秒|%|折|倍)"
+)
+
+_TENANT_SUPPLEMENT_ANCHOR_RE = re.compile(
+    r"^\s*(?:服务商(?:是|为)?|服务(?:是|为)?|租户(?:是|为)?|supplier(?:_?id)?|tenant(?:_?id|_?code)?|是|用|查|看|选|务商|商)\s*[:：=（(]?\s*([A-Za-z0-9_-]{2,24})[）)]?\s*$",
+    re.IGNORECASE,
+)
+
+
 def _extract_tenant_supplement(
     query: str, bound_tenants: list[str] | None = None
 ) -> str | None:
@@ -300,8 +310,22 @@ def _extract_tenant_supplement(
         or _DEMO_ENTITY_RE.search(text)
     ):
         return None
+    # 量词防护前置到 bound_tenants 之前（避免“1008条规则”被误吞）
+    if _TENANT_MEASURE_GUARD_RE.search(text):
+        return None
+    # 禁用有歧义的裸 `id 1008`
+    if re.match(r"^\s*id\s*[:：=]?\s*[A-Za-z0-9_-]+\s*$", text, re.IGNORECASE):
+        return None
     if _EXPLICIT_TENANT_RE.search(text):
-        return text
+        m_exp = re.search(
+            r"(?:服务商|租户|supplier_?id|tenant_?id|tenant_?code)\s*[:：=（(]?\s*([A-Za-z0-9_-]+)|(TNT-[A-Za-z0-9_-]+)",
+            text,
+            re.IGNORECASE,
+        )
+        if m_exp:
+            tid = (m_exp.group(1) or m_exp.group(2) or "").strip()
+            if tid:
+                return f"服务商 {tid}"
     if bound_tenants:
         candidates = sorted(
             {str(t).strip() for t in bound_tenants if str(t or "").strip()},
@@ -315,13 +339,121 @@ def _extract_tenant_supplement(
                 re.IGNORECASE,
             ):
                 return f"服务商 {tenant}"
-    matched = re.match(
-        r"^\s*(?:是|用|查|看|选|务商|商|租户)?\s*[:：]?\s*([A-Za-z0-9_-]{2,16})\s*$",
-        text,
-    )
+    matched = _TENANT_SUPPLEMENT_ANCHOR_RE.match(text)
     if matched and any(ch.isdigit() for ch in matched.group(1)):
         return f"服务商 {matched.group(1)}"
     return None
+
+
+_SLOT_ORDER_RE = re.compile(
+    r"\b(CB\d{10,}|TT-\d{8}-\d+|ERP-\d{8}-\d+|API-\d{8}-\d+|OMS-\d{8}-\d+)\b",
+    re.IGNORECASE,
+)
+_SLOT_TRACKING_RE = re.compile(
+    r"\b(YT\d{10,}|YW\d+[A-Z]*|4PX\d{8,}|TK[A-Z0-9_]{6,})\b",
+    re.IGNORECASE,
+)
+_SLOT_SKU_RE = re.compile(
+    r"\b(SKU-WH-[A-Z0-9-]+|AMZ-[A-Z0-9-]+|SHP-[A-Z0-9-]+|EB-[A-Z0-9-]+)\b",
+    re.IGNORECASE,
+)
+_SHORT_REF_FOLLOWUP_RE = re.compile(
+    r"(?:^|[，,。；;！？?!\s])(?:那)?(它|这单|该单|这个单|这个订单|这批|该SKU|这笔)(?:的|呢|吗|呀|啊|在|状态|库存|物流|轨迹|费用|明细|情况)",
+    re.IGNORECASE,
+)
+
+
+def merge_conversation_slots(
+    prev_slots: dict[str, Any] | None,
+    query: str,
+    bound_tenants: list[str] | None,
+    role: str,
+    missing_tenant_prompt_active: bool,
+) -> tuple[dict[str, Any], str]:
+    """合并会话级槽位记忆并在补租户或短指代追问时拼回完整查询。"""
+    del role
+    slots: dict[str, Any] = dict(prev_slots or {})
+    text = (query or "").strip()
+    if not text:
+        return slots, text
+
+    # 1. 继承 tenant_id 时若存在 bound_tenants 白名单必须重验，越权绝不继承
+    if slots.get("tenant_id") and bound_tenants:
+        allowed_lower = {str(t).strip().lower() for t in bound_tenants if str(t or "").strip()}
+        if str(slots["tenant_id"]).strip().lower() not in allowed_lower:
+            slots.pop("tenant_id", None)
+
+    # 2. 提取本轮显式实体与租户
+    m_order = _SLOT_ORDER_RE.search(text)
+    m_track = _SLOT_TRACKING_RE.search(text)
+    m_sku = _SLOT_SKU_RE.search(text)
+    has_new_entity = bool(m_order or m_track or m_sku)
+    if m_order:
+        slots["order_no"] = m_order.group(1)
+    if m_track:
+        slots["tracking_no"] = m_track.group(1)
+    if m_sku:
+        slots["sku"] = m_sku.group(1)
+
+    sup_text = _extract_tenant_supplement(text, bound_tenants)
+    new_tenant: str | None = None
+    if sup_text and sup_text.startswith("服务商 "):
+        new_tenant = sup_text[len("服务商 "):].strip()
+    elif _EXPLICIT_TENANT_RE.search(text):
+        m_exp = re.search(
+            r"(?:服务商|租户|supplier_?id|tenant_?id|tenant_?code)\s*[:：=（(]?\s*([A-Za-z0-9_-]+)|(TNT-[A-Za-z0-9_-]+)",
+            text,
+            re.IGNORECASE,
+        )
+        if m_exp:
+            new_tenant = (m_exp.group(1) or m_exp.group(2) or "").strip() or None
+
+    if new_tenant:
+        if bound_tenants:
+            allowed_lower = {str(t).strip().lower() for t in bound_tenants if str(t or "").strip()}
+            if new_tenant.lower() in allowed_lower:
+                slots["tenant_id"] = new_tenant
+        else:
+            slots["tenant_id"] = new_tenant
+
+    # 3. 补租户或短指代追问判断
+    is_tenant_sup = bool(missing_tenant_prompt_active and sup_text)
+    is_short_ref = bool(
+        not has_new_entity
+        and (
+            _SHORT_REF_FOLLOWUP_RE.search(text)
+            or (is_followup_live_query(text) and len(text) <= 24)
+        )
+    )
+
+    if is_tenant_sup:
+        pending = str(slots.get("pending_query") or "").strip()
+        effective = f"{pending}（补充：{sup_text}）" if pending else sup_text
+        if not has_new_entity and slots.get("order_no") and str(slots["order_no"]) not in effective:
+            effective = f"{effective} {slots['order_no']}".strip()
+        slots["pending_query"] = effective
+        return slots, effective
+
+    if is_short_ref and (slots.get("order_no") or slots.get("sku") or slots.get("tracking_no") or slots.get("tenant_id")):
+        parts: list[str] = []
+        if slots.get("tenant_id") and str(slots["tenant_id"]) not in text:
+            parts.append(f"服务商 {slots['tenant_id']}")
+        for key in ("order_no", "tracking_no", "sku"):
+            val = slots.get(key)
+            if val and str(val) not in text:
+                parts.append(str(val))
+        parts.append(text)
+        effective = " ".join(parts).strip()
+        slots["pending_query"] = effective
+        return slots, effective
+
+    # 4. 切到公用/规则话题时清空 pending_query；否则新实体或 ops 查询更新 pending_query
+    if detect_route_intent(text) == "rule_only" and not is_tenant_sup and not is_short_ref:
+        slots.pop("pending_query", None)
+    elif has_new_entity or detect_route_intent(text) == "ops_diagnose":
+        slots["pending_query"] = text
+
+    return slots, text
 
 _TOOL_TRUNCATION_SUFFIX = "【结果已截断，请缩小查询或行号范围】"
 

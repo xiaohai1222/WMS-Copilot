@@ -15,7 +15,7 @@ from fastapi.routing import APIRoute
 from psycopg import sql
 from psycopg.errors import ForeignKeyViolation, UniqueViolation
 from psycopg.types.json import Jsonb
-from pydantic import BeforeValidator, PositiveInt
+from pydantic import BaseModel, BeforeValidator, PositiveInt
 
 from wms_agent.api.auth import AuthenticatedUser, require_admin_user
 from wms_agent.api.routes_v2 import resolve_workspace_id
@@ -38,6 +38,7 @@ from wms_agent.api.schemas import (
 )
 from wms_agent.db import db
 from wms_agent.mcp_client import mcp_client
+from wms_agent.rag.schema_catalog import sync_datasource_catalog
 
 
 class ResourceRoute(APIRoute):
@@ -656,3 +657,65 @@ async def reindex_repo(workspace_id: int, repo_id: int) -> WorkspaceRepoReindexO
     message = str(result.get("message") or ("索引完成。" if ok else "索引失败。"))
     updated = await _get_repo(workspace_id, repo_id)
     return WorkspaceRepoReindexOut(ok=ok, repo=_repo_out(updated), message=message)
+
+
+class DatasourceCatalogUpdateIn(BaseModel):
+    business_meaning: str | None = None
+    is_core_table: bool | None = None
+    join_hints_json: list[Any] | None = None
+    shard_rule_hint: str | None = None
+
+
+@resources_router.post(_DATASOURCE_PATH + "/sync-schema")
+async def sync_datasource_schema(workspace_id: int, datasource_id: int) -> dict[str, Any]:
+    await _get_datasource(workspace_id, datasource_id)
+    return await sync_datasource_catalog(workspace_id, datasource_id)
+
+
+@resources_router.patch(_DATASOURCE_PATH + "/catalog/{catalog_id}")
+async def update_datasource_catalog_entry(
+    workspace_id: int,
+    datasource_id: int,
+    catalog_id: int,
+    request: DatasourceCatalogUpdateIn,
+) -> dict[str, Any]:
+    await _get_datasource(workspace_id, datasource_id)
+    payload = request.model_dump(exclude_unset=True)
+    if not payload:
+        raise HTTPException(
+            422,
+            detail={"code": "EMPTY_UPDATE", "message": "至少提供一个可更新的目录字段。"},
+        )
+
+    assignments: list[sql.Composable] = []
+    params: dict[str, Any] = {
+        "workspace_id": workspace_id,
+        "datasource_id": datasource_id,
+        "catalog_id": catalog_id,
+    }
+    for field in ("business_meaning", "is_core_table", "shard_rule_hint"):
+        if field in payload:
+            assignments.append(
+                sql.SQL("{} = {}").format(sql.Identifier(field), sql.Placeholder(field))
+            )
+            params[field] = payload[field]
+    if "join_hints_json" in payload:
+        assignments.append(
+            sql.SQL("join_hints_json = {}").format(sql.Placeholder("join_hints_json"))
+        )
+        params["join_hints_json"] = Jsonb(payload["join_hints_json"] or [])
+
+    statement = sql.SQL(
+        "UPDATE datasource_table_catalog SET {}, updated_at = NOW() "
+        "WHERE id = %(catalog_id)s AND workspace_id = %(workspace_id)s "
+        "AND datasource_id = %(datasource_id)s "
+        "RETURNING id, workspace_id, datasource_id, table_schema, logical_table, "
+        "business_meaning, is_core_table, join_hints_json, shard_rule_hint, updated_at"
+    ).format(sql.SQL(", ").join(assignments))
+    row = await db.fetch_one(statement, params)
+    if row is None:
+        raise HTTPException(
+            404,
+            detail={"code": "CATALOG_ENTRY_NOT_FOUND", "message": "该数据源的表目录记录不存在。"},
+        )
+    return row

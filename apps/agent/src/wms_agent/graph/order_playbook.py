@@ -16,6 +16,8 @@ PLAYBOOK_STATUSES = (
     "hot_cold_conflict",
     "permission_denied",
     "timeout",
+    "connection_failed",
+    "query_failed",
     "shard_unknown",
     "verified_empty",
 )
@@ -27,6 +29,8 @@ _PERMISSION_DENIED_CODES = (
     "G7_SCOPE_DENIED",
     "TENANT_ACCESS_DENIED",
     "G7_MISSING_SCOPE_KEY",
+    "PERMISSION_DENIED",
+    "ACCESS_DENIED",
 )
 
 _EXPLICIT_TENANT_CAPTURE_RE = re.compile(
@@ -456,8 +460,22 @@ def _extract_error_code(summary: dict[str, Any]) -> str:
 def _is_permission_denied(summary: dict[str, Any]) -> bool:
     if summary.get("ok") is True:
         return False
-    code = _extract_error_code(summary)
-    return any(marker in code for marker in _PERMISSION_DENIED_CODES)
+    return any(
+        marker in str(summary.get(key) or "").upper()
+        for key in ("guardrail_code", "error_code")
+        for marker in _PERMISSION_DENIED_CODES
+    )
+
+
+def _classify_failure_status(summary: dict[str, Any]) -> str:
+    if _is_permission_denied(summary):
+        return "permission_denied"
+    code = " ".join(str(summary.get(k) or "") for k in ("guardrail_code", "error_code", "error_type")).upper()
+    if "TIMEOUT" in code or "G6_TURN_BUDGET_EXCEEDED" in code:
+        return "timeout"
+    if any(marker in code for marker in ("CONNECTION", "OSERROR", "UNAVAILABLE", "CONNECT_FAILED")):
+        return "connection_failed"
+    return "query_failed"
 
 
 def _get_rows(summary: dict[str, Any]) -> list[dict[str, Any]]:
@@ -537,6 +555,14 @@ def _text_contains_any(text: str, signals: tuple[str, ...]) -> bool:
     return any(sig in lowered for sig in signals)
 
 
+def _rows_contain_any(rows: list[dict[str, Any]], signals: tuple[str, ...]) -> bool:
+    return any(
+        _text_contains_any(str(value), signals)
+        for row in rows if isinstance(row, dict)
+        for value in row.values()
+    )
+
+
 async def run_order_playbook(
     *,
     query: str,
@@ -580,12 +606,17 @@ async def run_order_playbook(
     if archive_cfg is not None:
         archive_table, archive_shard_status = resolve_physical_table(archive_cfg, tenant_id)
 
-    if (
-        main_shard_status != "verified"
-        or not main_table
-        or (log_cfg is not None and (log_shard_status != "verified" or not log_table))
-        or (archive_cfg is not None and (archive_shard_status != "verified" or not archive_table))
+    role_statuses: dict[str, str] = {
+        role: "skipped_not_needed" if role in semantics else "unconfigured" for role in _VALID_ROLES
+    }
+    for role, table, shard in (
+        ("order_main", main_table, main_shard_status),
+        ("order_log", log_table, log_shard_status),
+        ("order_archive", archive_table, archive_shard_status),
     ):
+        if role in semantics and (shard != "verified" or not table):
+            role_statuses[role] = "shard_unknown"
+    if not main_table or "shard_unknown" in role_statuses.values():
         return (
             {
                 "status": "shard_unknown",
@@ -596,6 +627,7 @@ async def run_order_playbook(
                 "budget_used": 0,
                 "scope_complete": False,
                 "tables_checked": {},
+                "role_statuses": role_statuses,
             },
             [],
             [],
@@ -644,7 +676,12 @@ async def run_order_playbook(
                 result.setdefault("datasource_name", cfg["datasource_name"])
                 return result, int(duration_ms or 0)
             except Exception as exc:
-                code = "G5_QUERY_TIMEOUT" if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) else "G5_QUERY_FAILED"
+                if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+                    code = "G5_QUERY_TIMEOUT"
+                elif isinstance(exc, (ConnectionError, OSError)):
+                    code = "G5_CONNECTION_FAILED"
+                else:
+                    code = "G5_QUERY_FAILED"
                 return {
                     "ok": False,
                     "guardrail_code": code,
@@ -688,6 +725,10 @@ async def run_order_playbook(
                     "summary": summary,
                 }
             )
+            if summary.get("ok") is True:
+                role_statuses[role] = "hit" if _get_returned_rows(summary) > 0 else "empty"
+            else:
+                role_statuses[role] = _classify_failure_status(summary)
             by_role[role] = summary
         return by_role
 
@@ -700,42 +741,26 @@ async def run_order_playbook(
     main_res = phase1_res["order_main"]
     log_res = phase1_res.get("order_log")
 
-    # Phase 2: 主表权限拒绝 / 超时失败判定（均禁查归档、禁判 verified_empty）
-    if _is_permission_denied(main_res):
-        return (
-            {
-                "status": "permission_denied",
-                "order_no": order_no,
-                "tenant_id": tenant_id,
-                "safe_summary": f"当前账号无权查询订单 {order_no} 对应租户的数据，已按隔离策略拦截。",
-                "checked_archive": False,
-                "budget_used": budget_used,
-                "scope_complete": False,
-                "tables_checked": tables_checked,
-                "guardrail_code": _extract_error_code(main_res),
-                "evidence": evidences,
-            },
-            tool_traces,
-            evidences,
-        )
+    def _failure(summary: dict[str, Any], message: str) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+        return {
+            "status": _classify_failure_status(summary),
+            "order_no": order_no,
+            "tenant_id": tenant_id,
+            "safe_summary": message,
+            "checked_archive": "order_archive" in tables_checked,
+            "budget_used": budget_used,
+            "scope_complete": False,
+            "tables_checked": tables_checked,
+            "role_statuses": role_statuses,
+            "guardrail_code": _extract_error_code(summary),
+            "evidence": evidences,
+        }, tool_traces, evidences
 
+    for result in (main_res, log_res):
+        if result is not None and _is_permission_denied(result):
+            return _failure(result, f"当前账号无权查询订单 {order_no} 的相关数据，已停止排查。")
     if main_res.get("ok") is not True:
-        return (
-            {
-                "status": "timeout",
-                "order_no": order_no,
-                "tenant_id": tenant_id,
-                "safe_summary": f"查询订单 {order_no} 主业务数据时发生超时或服务异常，当前无法确认订单状态。",
-                "checked_archive": False,
-                "budget_used": budget_used,
-                "scope_complete": False,
-                "tables_checked": tables_checked,
-                "guardrail_code": _extract_error_code(main_res),
-                "evidence": evidences,
-            },
-            tool_traces,
-            evidences,
-        )
+        return _failure(main_res, f"订单 {order_no} 主业务数据查询失败，当前无法确认订单状态。")
 
     main_rows = _get_rows(main_res)
     main_count = _get_returned_rows(main_res)
@@ -752,7 +777,7 @@ async def run_order_playbook(
             )
         else:
             status = "main_hit"
-            safe_summary = f"已在主业务数据中查到订单 {order_no}（共 {main_count} 条记录），核心状态核验完成。"
+            safe_summary = f"已在主业务数据中查到订单 {order_no}（共 {main_count} 条记录）。"
         scope_complete = True
     else:
         # 主表为空：必须核查归档，严禁直接判 verified_empty
@@ -767,6 +792,7 @@ async def run_order_playbook(
                     "budget_used": budget_used,
                     "scope_complete": False,
                     "tables_checked": tables_checked,
+                    "role_statuses": role_statuses,
                     "evidence": evidences,
                 },
                 tool_traces,
@@ -774,21 +800,10 @@ async def run_order_playbook(
             )
 
         if budget_used >= max_budget:
-            return (
-                {
-                    "status": "timeout",
-                    "order_no": order_no,
-                    "tenant_id": tenant_id,
-                    "safe_summary": f"排查订单 {order_no} 时已达到单轮查询预算上限，未能完成历史归档核验。",
-                    "checked_archive": False,
-                    "budget_used": budget_used,
-                    "scope_complete": False,
-                    "tables_checked": tables_checked,
-                    "guardrail_code": "G6_TURN_BUDGET_EXCEEDED",
-                    "evidence": evidences,
-                },
-                tool_traces,
-                evidences,
+            role_statuses["order_archive"] = "skipped_budget"
+            return _failure(
+                {"guardrail_code": "G6_TURN_BUDGET_EXCEEDED"},
+                f"订单 {order_no} 已达到单轮查询预算上限，未能完成历史归档核验。",
             )
 
         archive_batch = await _invoke_batch([("order_archive", archive_cfg, archive_table)])
@@ -796,40 +811,9 @@ async def run_order_playbook(
         checked_archive = True
 
         if _is_permission_denied(archive_res):
-            return (
-                {
-                    "status": "permission_denied",
-                    "order_no": order_no,
-                    "tenant_id": tenant_id,
-                    "safe_summary": f"核验订单 {order_no} 历史归档数据时权限不足，已按租户隔离策略拦截。",
-                    "checked_archive": True,
-                    "budget_used": budget_used,
-                    "scope_complete": False,
-                    "tables_checked": tables_checked,
-                    "guardrail_code": _extract_error_code(archive_res),
-                    "evidence": evidences,
-                },
-                tool_traces,
-                evidences,
-            )
-
+            return _failure(archive_res, f"无权核验订单 {order_no} 的历史归档，已停止排查。")
         if archive_res.get("ok") is not True:
-            return (
-                {
-                    "status": "timeout",
-                    "order_no": order_no,
-                    "tenant_id": tenant_id,
-                    "safe_summary": f"查询订单 {order_no} 历史归档数据时发生超时或服务异常，当前无法确认是否存在归档记录。",
-                    "checked_archive": True,
-                    "budget_used": budget_used,
-                    "scope_complete": False,
-                    "tables_checked": tables_checked,
-                    "guardrail_code": _extract_error_code(archive_res),
-                    "evidence": evidences,
-                },
-                tool_traces,
-                evidences,
-            )
+            return _failure(archive_res, f"订单 {order_no} 历史归档查询失败，无法确认是否存在归档记录。")
 
         archive_count = _get_returned_rows(archive_res)
         if archive_count > 0:
@@ -844,41 +828,8 @@ async def run_order_playbook(
             scope_complete = True
         else:
             # 主表空且归档空：若日志有记录 -> hot_cold_conflict；若日志有异常/分片不明 -> 不得判 verified_empty
-            if log_res is not None:
-                if _is_permission_denied(log_res):
-                    return (
-                        {
-                            "status": "permission_denied",
-                            "order_no": order_no,
-                            "tenant_id": tenant_id,
-                            "safe_summary": f"核验订单 {order_no} 操作日志数据时权限不足，无法确认完整范围。",
-                            "checked_archive": True,
-                            "budget_used": budget_used,
-                            "scope_complete": False,
-                            "tables_checked": tables_checked,
-                            "guardrail_code": _extract_error_code(log_res),
-                            "evidence": evidences,
-                        },
-                        tool_traces,
-                        evidences,
-                    )
-                if log_res.get("ok") is not True:
-                    return (
-                        {
-                            "status": "timeout",
-                            "order_no": order_no,
-                            "tenant_id": tenant_id,
-                            "safe_summary": f"核验订单 {order_no} 操作日志时发生超时或服务异常，无法确认完整范围。",
-                            "checked_archive": True,
-                            "budget_used": budget_used,
-                            "scope_complete": False,
-                            "tables_checked": tables_checked,
-                            "guardrail_code": _extract_error_code(log_res),
-                            "evidence": evidences,
-                        },
-                        tool_traces,
-                        evidences,
-                    )
+            if log_res is not None and log_res.get("ok") is not True:
+                return _failure(log_res, f"订单 {order_no} 操作日志查询失败，无法确认完整范围。")
             if log_count > 0:
                 status = "hot_cold_conflict"
                 safe_summary = (
@@ -889,13 +840,20 @@ async def run_order_playbook(
                 safe_summary = f"已完成订单 {order_no} 的主业务数据、操作日志及历史归档核验，均未查到相关记录。"
             scope_complete = True
 
+    if log_res is None:
+        if status == "verified_empty":
+            safe_summary = f"订单 {order_no} 仅核验主表与归档，均未查到记录。"
+        safe_summary += "当前环境未配置操作日志，未核验日志。"
+    elif log_res.get("ok") is not True:
+        scope_complete = False
+        safe_summary += "操作日志查询异常，无法确认热冷冲突。"
+
     # Phase 3: 按需（<= 1 次 SQL）核查 fee_freeze
     freeze_res: dict[str, Any] | None = None
     freeze_cfg = semantics.get("fee_freeze")
     if (
         status in ("main_hit", "archive_hit", "hot_cold_conflict")
         and freeze_cfg is not None
-        and budget_used < max_budget
     ):
         freeze_table, freeze_shard_status = resolve_physical_table(freeze_cfg, tenant_id)
         has_fee_signal = (
@@ -903,15 +861,28 @@ async def run_order_playbook(
             or _rows_contain_any(main_rows, _FEE_FREEZE_SIGNALS)
             or _rows_contain_any(log_rows, _FEE_FREEZE_SIGNALS)
         )
-        if freeze_shard_status == "verified" and freeze_table and has_fee_signal:
+        if has_fee_signal and budget_used >= max_budget:
+            role_statuses["fee_freeze"] = "skipped_budget"
+            scope_complete = False
+            safe_summary += " 费用/冻结明细因预算上限未能完成核验。"
+        elif has_fee_signal and (freeze_shard_status != "verified" or not freeze_table):
+            role_statuses["fee_freeze"] = "shard_unknown"
+            scope_complete = False
+            safe_summary += " 费用/冻结明细因分片不明未能完成核验。"
+        elif has_fee_signal and freeze_table:
             freeze_batch = await _invoke_batch([("fee_freeze", freeze_cfg, freeze_table)])
             freeze_res = freeze_batch.get("fee_freeze")
+            if freeze_res is not None and _is_permission_denied(freeze_res):
+                return _failure(freeze_res, f"无权核验订单 {order_no} 的费用冻结记录，已停止排查。")
             if freeze_res and freeze_res.get("ok") is True:
                 freeze_count = _get_returned_rows(freeze_res)
                 if freeze_count > 0:
                     safe_summary += f" 已补充核验到 {freeze_count} 条费用/冻结关联记录。"
                 else:
                     safe_summary += " 已补充核验费用/冻结明细，暂未见相关冻结记录。"
+            else:
+                scope_complete = False
+                safe_summary += " 费用/冻结明细核验异常，未能完成核验。"
 
     playbook_result: dict[str, Any] = {
         "status": status,
@@ -921,6 +892,7 @@ async def run_order_playbook(
         "checked_archive": checked_archive,
         "budget_used": budget_used,
         "scope_complete": scope_complete,
+        "role_statuses": role_statuses,
         "tables_checked": tables_checked,
         "evidence": evidences,
     }

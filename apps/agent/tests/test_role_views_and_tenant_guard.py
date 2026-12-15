@@ -10,12 +10,17 @@ from langchain_core.messages import AIMessage, HumanMessage
 from wms_agent.api.app import _chat_event_data, _sanitize_execution_result_for_role
 from wms_agent.api.schemas import UserRole
 from wms_agent.graph.builder import _route_after_rag, _route_after_router
-from wms_agent.graph.guards import should_bypass_l1_short_circuit
+from wms_agent.graph.guards import (
+    _extract_tenant_supplement,
+    merge_conversation_slots,
+    should_bypass_l1_short_circuit,
+)
 from wms_agent.graph.nodes import (
     _DEVELOPER_SYNTHESIS_RULE,
     _OPERATOR_RETRY_ANSWER,
     _OPERATOR_SYNTHESIS_RULE,
     _SUPPORT_SYNTHESIS_RULE,
+    _SYNTHESIS_BUSINESS_AUDIENCE_RULE,
     _SYNTHESIS_COMMON_BASE,
     _SYNTHESIS_EVIDENCE_RULE,
     _TECHNICAL_SYNTHESIS_RULE,
@@ -207,6 +212,13 @@ def test_synthesis_rules_and_alias() -> None:
     assert "_diagnose_step_limit_reached" in _DEVELOPER_SYNTHESIS_RULE
     assert "本轮已查完可用步数，以下线索待人工补查" in _DEVELOPER_SYNTHESIS_RULE
     assert "本轮已查完可用步数，以下线索待人工补查" in _TECHNICAL_SYNTHESIS_RULE
+    assert (
+        "严禁臆断分表/分库规则（未在工具返回或配置中明确看到分片键或取模规则时，绝不可凭表名后缀猜测按小时/按天/按月分表）"
+        in _SYNTHESIS_COMMON_BASE
+    )
+    for rule in (_SYNTHESIS_BUSINESS_AUDIENCE_RULE, _SUPPORT_SYNTHESIS_RULE):
+        assert "暂无需转研发，请先按上述话术核实单号与服务商编号；若核实无误仍无记录再发起升级" in rule
+        assert "禁罗列空查表清单" in rule
 
 
 @pytest.mark.asyncio
@@ -765,3 +777,93 @@ def test_sanitize_execution_result_for_role() -> None:
 
     dev_res = _sanitize_execution_result_for_role(raw_fail, "developer")
     assert dev_res == raw_fail
+
+
+@pytest.mark.asyncio
+async def test_router_node_two_turn_tenant_supplement() -> None:
+    turn1 = await router_node(
+        {
+            "user_query": "FAKE_TEST_99999999 为什么卡住了",
+            "user_role": "operator",
+            "allowed_tenants": ["1008", "1009"],
+            "messages": [HumanMessage(content="FAKE_TEST_99999999 为什么卡住了")],
+        },
+        config={"metadata": {"user_role": "operator"}},
+    )
+    assert turn1["missing_tenant_prompt"]
+    assert turn1["needs_rag"] is False
+
+    turn2 = await router_node(
+        {
+            "user_query": "服务是 1008",
+            "user_role": "operator",
+            "allowed_tenants": ["1008", "1009"],
+            "missing_tenant_prompt": turn1["missing_tenant_prompt"],
+            "messages": [
+                HumanMessage(content="FAKE_TEST_99999999 为什么卡住了"),
+                AIMessage(content=turn1["missing_tenant_prompt"]),
+                HumanMessage(content="服务是 1008"),
+            ],
+        },
+        config={"metadata": {"user_role": "operator"}},
+    )
+    assert turn2["missing_tenant_prompt"] is None
+    assert "FAKE_TEST_99999999" in turn2["user_query"]
+    assert "1008" in turn2["user_query"]
+    assert turn2["route_intent"] == "ops_diagnose"
+    assert turn2["needs_rag"] is True
+
+
+def test_merge_conversation_slots_followup_and_whitelist() -> None:
+    slots1, eff1 = merge_conversation_slots(
+        prev_slots=None,
+        query="查一下服务商 1008 订单 CB202612110001",
+        bound_tenants=["1008", "1009"],
+        role="operator",
+        missing_tenant_prompt_active=False,
+    )
+    assert slots1["order_no"] == "CB202612110001"
+    assert slots1["tenant_id"] == "1008"
+    assert "CB202612110001" in eff1
+
+    slots2, eff2 = merge_conversation_slots(
+        prev_slots=slots1,
+        query="那它的库存呢",
+        bound_tenants=["1008", "1009"],
+        role="operator",
+        missing_tenant_prompt_active=False,
+    )
+    assert "CB202612110001" in eff2
+    assert "1008" in eff2
+
+    slots3, _ = merge_conversation_slots(
+        prev_slots=slots2,
+        query="赔付标准是什么",
+        bound_tenants=["1008", "1009"],
+        role="operator",
+        missing_tenant_prompt_active=False,
+    )
+    assert "pending_query" not in slots3
+
+    slots4, eff4 = merge_conversation_slots(
+        prev_slots={"tenant_id": "1009", "order_no": "CB202612110001"},
+        query="那它的库存呢",
+        bound_tenants=["1008"],
+        role="operator",
+        missing_tenant_prompt_active=False,
+    )
+    assert "tenant_id" not in slots4
+    assert "1009" not in eff4
+
+
+def test_tenant_supplement_ignores_quantifier_1008_rules() -> None:
+    assert _extract_tenant_supplement("1008条规则", ["1008", "1009"]) is None
+    slots, eff = merge_conversation_slots(
+        prev_slots={"pending_query": "FAKE_TEST_99999999", "order_no": "FAKE_TEST_99999999"},
+        query="1008条规则",
+        bound_tenants=["1008", "1009"],
+        role="operator",
+        missing_tenant_prompt_active=True,
+    )
+    assert eff == "1008条规则"
+    assert "tenant_id" not in slots

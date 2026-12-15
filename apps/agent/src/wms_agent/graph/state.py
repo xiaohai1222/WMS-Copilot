@@ -69,6 +69,7 @@ class AgentState(TypedDict, total=False):
     # 排查上下文与知识库引用
     tool_traces: Annotated[list[dict[str, Any]], _merge_tool_traces]
     order_context: dict[str, Any]
+    conversation_slots: dict[str, Any]  # 会话级槽位记忆：order_no, tenant_id, sku, tracking_no, pending_query
     citations: list[dict[str, Any]]
 
     # HITL 提案、审批决策与执行结果

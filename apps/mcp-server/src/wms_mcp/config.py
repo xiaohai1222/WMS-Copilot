@@ -53,6 +53,21 @@ class Settings(BaseSettings):
         alias="MCP_INTERNAL_AUTH_TOKEN",
         description="可选：服务间可信审批凭证（配置后写工具必须携带匹配的 approval_token）",
     )
+    code_graph_dir: str = Field(
+        default="",
+        alias="WMS_CODE_GRAPH_DIR",
+        description="代码知识图谱持久化目录（留空则默认仓库根目录下 data/code_graphs）",
+    )
+
+    def get_code_graph_dir(self) -> Path:
+        """返回代码知识图谱目录路径。"""
+        if self.code_graph_dir.strip():
+            return Path(self.code_graph_dir).resolve()
+        current = Path(__file__).resolve()
+        for parent in current.parents:
+            if (parent / ".env").is_file() or (parent / ".git").exists():
+                return parent / "data" / "code_graphs"
+        return Path.cwd() / "data" / "code_graphs"
 
     @field_validator("max_ticket_amount_cny", mode="after")
     @classmethod

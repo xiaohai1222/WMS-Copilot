@@ -137,6 +137,7 @@ async def run_one(
         answer = ""
         thread_id = ""
         error = ""
+        state_status = "skipped_no_thread_id"
         thread_state: dict[str, Any] | None = None
 
         try:
@@ -171,15 +172,26 @@ async def run_one(
                         elif ev_name == "token":
                             answer += str(data.get("content") or "")
                         elif ev_name == "done":
-                            thread_id = str(data.get("thread_id") or "")
-                        elif ev_name == "error" and not error:
-                            error = str(data.get("message") or data)
+                            thread_id = str(data.get("thread_id") or "") or thread_id
+                        elif ev_name == "error":
+                            if isinstance(data, dict) and not thread_id and data.get("thread_id"):
+                                thread_id = str(data["thread_id"])
+                            if not error:
+                                error = str(data.get("message") or data)
             duration_s = round(time.perf_counter() - started, 1)
             started = None
             if thread_id:
-                st = await client.get(f"{BASE}/api/threads/{thread_id}/state", headers=headers, timeout=20.0)
-                if st.status_code == 200:
-                    thread_state = st.json()
+                try:
+                    st = await client.get(f"{BASE}/api/threads/{thread_id}/state", headers=headers, timeout=20.0)
+                    if st.status_code == 200:
+                        state_status = "200"
+                        thread_state = st.json()
+                    else:
+                        state_status = f"http_{st.status_code}"
+                except Exception as exc:  # noqa: BLE001
+                    state_status = f"request_error:{type(exc).__name__}"
+            else:
+                state_status = "skipped_no_thread_id"
         except Exception as exc:  # noqa: BLE001
             if started is not None:
                 duration_s = round(time.perf_counter() - started, 1)
@@ -218,6 +230,7 @@ async def run_one(
             "case_id": case_id,
             "username": username,
             "thread_id": thread_id,
+            "state_status": state_status,
             "answer_preview": answer[:300],
             "auto_check": auto_check,
             "duration_s": duration_s,

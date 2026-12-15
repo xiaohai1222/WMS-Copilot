@@ -31,7 +31,11 @@ READ_ONLY_TOOLS: frozenset[str] = frozenset(
 # 仅允许经由 HITL 审批后由 execute_action_node 显式调用的高危写工具
 HIGH_RISK_WRITE_TOOLS: frozenset[str] = frozenset({"create_compensation_ticket"})
 DATASOURCE_READ_TOOLS = frozenset({"inspect_datasource_schema", "safe_readonly_query"})
-DATASOURCE_TOOLS = DATASOURCE_READ_TOOLS | {"test_datasource_readonly", "test_datasource_config_readonly"}
+DATASOURCE_TOOLS = DATASOURCE_READ_TOOLS | {
+    "test_datasource_readonly",
+    "test_datasource_config_readonly",
+    "export_datasource_catalog",
+}
 CODE_READ_TOOLS = frozenset(
     {"search_code_symbol", "read_code_slice", "trace_cross_repo_flow", "locate_symbol_definition"}
 )
@@ -41,14 +45,14 @@ DATASOURCE_CHAT_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "inspect_datasource_schema",
-            "description": "查看当前工作区已启用数据源的表和字段。",
+            "description": "两阶段查看当前工作区已启用数据源的表和字段：1) 先不传 table_pattern 获取全库逻辑表目录；2) 再传入 table_pattern 精准查看目标表的字段结构。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "datasource_id": {"type": "integer"},
                     "table_pattern": {
                         "type": "string",
-                        "description": "按表名关键词或通配符过滤，如 tb_ordertask_log 或 tb_task_order%，查海量分表库时必传",
+                        "description": "可选：按表名关键词或通配符过滤（如 tb_ordertask_log 或 tb_task_order%）。首次探索全库目录时留空不传，定位到目标表后再传以精准查字段",
                     },
                 },
                 "required": ["datasource_id"],

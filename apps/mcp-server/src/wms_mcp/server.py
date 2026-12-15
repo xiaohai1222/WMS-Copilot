@@ -31,6 +31,7 @@ from wms_mcp.tools.logs import get_operation_logs as _get_operation_logs
 from wms_mcp.tools.orders import get_order_detail as _get_order_detail
 from wms_mcp.tools.safe_db import (
     close_datasource_pools,
+    export_datasource_catalog as _export_datasource_catalog,
     inspect_datasource_schema as _inspect_datasource_schema,
     safe_readonly_query as _safe_readonly_query,
     test_datasource_config_readonly as _test_datasource_config_readonly,
@@ -357,6 +358,22 @@ def create_mcp_server(
             workspace_id,
             datasource_id,
             table_pattern=table_pattern,
+        )
+
+    @mcp.tool(name="export_datasource_catalog", description="分页导出已配置数据源的逻辑表目录与代表表列摘要")
+    async def export_datasource_catalog(
+        workspace_id: int,
+        datasource_id: int,
+        ctx: Context,
+        cursor: int = 0,
+        page_size: int = 200,
+    ) -> dict[str, Any]:
+        authorize_datasource_call(ctx)
+        return await _export_datasource_catalog(
+            workspace_id,
+            datasource_id,
+            cursor=cursor,
+            page_size=page_size,
         )
 
     @mcp.tool(description="在指定工作区的数据源上审核并执行限量只读查询，支持仅检查执行计划")

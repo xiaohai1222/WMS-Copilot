@@ -1,6 +1,7 @@
 "use client";
 
 import { Collapsible } from "@base-ui/react/collapsible";
+import { ChevronRight } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { resolveToolDisplayMeta } from "@/components/providers/workbench-state";
 import type { ToolCallView, UserRole } from "@/lib/types";
@@ -300,6 +301,249 @@ function CodeDetailBody({ tool }: { tool: ToolCallView }) {
   );
 }
 
+const TARGET_TEXT_LIMIT = 32;
+const CODE_KEYWORD_KEYS = ["symbol", "query", "keyword", "table_name", "topic", "symbol_name"] as const;
+
+function clipText(value: string, max = TARGET_TEXT_LIMIT): string {
+  const trimmed = value.trim();
+  const chars = Array.from(trimmed);
+  if (chars.length <= max) return trimmed;
+  return chars.slice(0, max).join("");
+}
+
+function fileBaseName(path: string): string {
+  const normalized = path.trim().replace(/\\/g, "/");
+  const base = normalized.split("/").pop()?.trim();
+  return base || normalized;
+}
+
+function collectTableNames(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const names: string[] = [];
+  for (const item of value) {
+    const name =
+      typeof item === "string"
+        ? item.trim()
+        : (asString(asRecord(item)?.table_name) ?? asString(asRecord(item)?.name));
+    if (!name || names.includes(name)) continue;
+    names.push(name);
+  }
+  return names;
+}
+
+function formatTableSet(names: string[], declaredCount?: number): string | undefined {
+  if (names.length === 0) return undefined;
+  const count =
+    declaredCount != null && declaredCount >= names.length ? declaredCount : names.length;
+  if (count <= 1) return names[0];
+  return `${names[0]} 等 ${count} 张表`;
+}
+
+/** FROM/JOIN 后的物理表名；跳过括号子查询，以及 EXTRACT/SUBSTRING 一类函数里的 FROM。 */
+function extractPhysicalTableNames(sql: string): string[] {
+  const names: string[] = [];
+  const re = /\b(?:FROM|JOIN)\s+/gi;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(sql)) !== null) {
+    const keywordAt = match.index;
+    if (/\b(?:EXTRACT|SUBSTRING|OVERLAY|TRIM|POSITION)\s*\([^)]*$/i.test(sql.slice(0, keywordAt))) {
+      continue;
+    }
+    let index = keywordAt + match[0].length;
+    while (index < sql.length && /\s/.test(sql[index] ?? "")) index += 1;
+    if (sql[index] === "(" || sql[index] == null) continue;
+    const ident =
+      /^(?:["'`]?[A-Za-z_][\w$]*["'`]?)(?:\s*\.\s*["'`]?[A-Za-z_][\w$]*["'`]?)?/.exec(
+        sql.slice(index),
+      );
+    if (!ident) continue;
+    const table = ident[0].replace(/["'`\s]/g, "").split(".").pop();
+    if (!table || names.includes(table)) continue;
+    names.push(table);
+  }
+  return names;
+}
+
+function schemaTargetSummary(tool: ToolCallView): string | undefined {
+  const summary = asRecord(tool.summary);
+  const args = asRecord(tool.args);
+  const pattern = asString(args?.table_pattern) ?? asString(summary?.table_pattern);
+  if (pattern) return pattern;
+  const names = collectTableNames(summary?.tables);
+  return formatTableSet(names, asNumber(summary?.table_count));
+}
+
+function queryTargetSummary(tool: ToolCallView): string | undefined {
+  const summary = asRecord(tool.summary);
+  let names = collectTableNames(summary?.tables);
+  const tableName = asString(summary?.table_name);
+  if (names.length === 0 && tableName) names = [tableName];
+  if (names.length === 0) {
+    const sql = pickSql(tool);
+    if (sql) names = extractPhysicalTableNames(sql);
+  }
+  const tableLabel = formatTableSet(names);
+  const blocked = summary?.ok === false || asString(summary?.decision)?.toLowerCase() === "blocked";
+  const guardCode = asString(summary?.guardrail_code) ?? asString(summary?.error_code);
+  const returned = asNumber(summary?.returned_rows) ?? asNumber(summary?.row_count);
+  const metric = blocked && guardCode ? guardCode : returned != null ? `${returned} 行` : guardCode;
+  return [tableLabel, metric].filter(Boolean).join(" · ") || undefined;
+}
+
+function codeKeyword(tool: ToolCallView): string | undefined {
+  const summary = asRecord(tool.summary);
+  const args = asRecord(tool.args);
+  for (const key of CODE_KEYWORD_KEYS) {
+    const value = asString(args?.[key]) ?? asString(summary?.[key]);
+    if (value) return clipText(value);
+  }
+  return undefined;
+}
+
+function codeHitCount(tool: ToolCallView): number | undefined {
+  const summary = asRecord(tool.summary);
+  if (!summary) return undefined;
+  const explicit =
+    asNumber(summary.total_hits) ??
+    asNumber(summary.total_found) ??
+    asNumber(summary.hit_count) ??
+    asNumber(summary.match_count);
+  if (explicit != null) return explicit;
+  if (Array.isArray(summary.matches)) return summary.matches.length;
+  if (Array.isArray(summary.definitions)) return summary.definitions.length;
+  const stages = asRecord(summary.flow_stages);
+  if (!stages) return undefined;
+  let count = 0;
+  let sawArray = false;
+  for (const stageHits of Object.values(stages)) {
+    if (!Array.isArray(stageHits)) continue;
+    sawArray = true;
+    count += stageHits.length;
+  }
+  return sawArray ? count : undefined;
+}
+
+function codeSearchTargetSummary(tool: ToolCallView): string | undefined {
+  const keyword = codeKeyword(tool);
+  const hits = codeHitCount(tool);
+  if (keyword && hits != null) return `${keyword} · ${hits} 处`;
+  if (keyword) return keyword;
+  if (hits != null) return `${hits} 处`;
+  return undefined;
+}
+
+function codeSliceTargetSummary(tool: ToolCallView): string | undefined {
+  const summary = asRecord(tool.summary);
+  const args = asRecord(tool.args);
+  const path =
+    asString(summary?.rel_path) ??
+    asString(summary?.file_path) ??
+    asString(args?.rel_path) ??
+    asString(args?.file_path);
+  if (!path) return undefined;
+  const file = fileBaseName(path);
+  const start = asNumber(summary?.start_line) ?? asNumber(args?.start_line);
+  const end = asNumber(summary?.end_line) ?? asNumber(args?.end_line);
+  const range = lineRangeLabel(start, end);
+  return range ? `${file}:${range}` : file;
+}
+
+/** 折叠标题上的子目标：只保留表名、符号、文件与行号，不带 WHERE 条件值。 */
+export function extractToolTargetSummary(tool: ToolCallView): string | undefined {
+  if (tool.tool === "inspect_datasource_schema") return schemaTargetSummary(tool);
+  if (tool.tool === "safe_readonly_query") return queryTargetSummary(tool);
+  if (tool.tool === "read_code_slice") return codeSliceTargetSummary(tool);
+  if (CODE_DETAIL_TOOLS.has(tool.tool)) return codeSearchTargetSummary(tool);
+  return undefined;
+}
+
+export type ToolGroupKind = "schema" | "code";
+
+export type GroupedToolEntry =
+  | { type: "single"; tool: ToolCallView }
+  | { type: "group"; kind: ToolGroupKind; tools: ToolCallView[] };
+
+function groupKind(tool: ToolCallView): ToolGroupKind | null {
+  if (resolveToolDisplayMeta(tool).hiddenDetails) return null;
+  if (tool.tool === "inspect_datasource_schema") return "schema";
+  if (CODE_DETAIL_TOOLS.has(tool.tool)) return "code";
+  return null;
+}
+
+/**
+ * 按原始顺序分组。隐藏项和异类工具会立刻断开当前组，
+ * 避免过滤 hidden_details 之后把不相邻的调用拼到一起。
+ */
+export function groupConsecutiveTools(tools: ToolCallView[]): GroupedToolEntry[] {
+  const entries: GroupedToolEntry[] = [];
+  let buffer: ToolCallView[] = [];
+  let bufferKind: ToolGroupKind | null = null;
+
+  const flush = () => {
+    if (buffer.length === 0 || !bufferKind) return;
+    if (buffer.length >= 2) {
+      entries.push({ type: "group", kind: bufferKind, tools: buffer });
+    } else {
+      entries.push({ type: "single", tool: buffer[0] });
+    }
+    buffer = [];
+    bufferKind = null;
+  };
+
+  for (const tool of tools) {
+    const kind = groupKind(tool);
+    if (!kind) {
+      flush();
+      entries.push({ type: "single", tool });
+      continue;
+    }
+    if (bufferKind && bufferKind !== kind) flush();
+    bufferKind = kind;
+    buffer.push(tool);
+  }
+  flush();
+  return entries;
+}
+
+function resolveGroupOutcome(tools: ToolCallView[]): ToolOutcome {
+  const outcomes = tools.map((tool) => resolveToolOutcome(tool));
+  if (outcomes.some((outcome) => outcome.kind === "running")) {
+    return { kind: "running", label: "调用中", tone: "warn" };
+  }
+  const failedCount = outcomes.filter((outcome) => outcome.kind === "failed").length;
+  if (failedCount === tools.length) {
+    return { kind: "failed", label: "失败", tone: "danger" };
+  }
+  if (failedCount > 0) {
+    return { kind: "failed", label: `含 ${failedCount} 项失败`, tone: "danger" };
+  }
+  if (outcomes.length > 0 && outcomes.every((outcome) => outcome.kind === "empty")) {
+    return { kind: "empty", label: "无结果", tone: "neutral" };
+  }
+  return { kind: "ok", label: "完成", tone: "ok" };
+}
+
+function groupTitle(tools: ToolCallView[], kind: ToolGroupKind): string {
+  const labels = [
+    ...new Set(tools.map((tool) => FALLBACK_TOOL_LABELS[tool.tool] || "业务核查")),
+  ];
+  const name = labels.length === 1 ? labels[0] : kind === "schema" ? "核对业务数据结构" : "代码核查";
+  return `${name} ${tools.length} 次`;
+}
+
+function uniqueTargetSummaries(tools: ToolCallView[], limit = 3): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const tool of tools) {
+    const summary = extractToolTargetSummary(tool);
+    if (!summary || seen.has(summary)) continue;
+    seen.add(summary);
+    result.push(summary);
+    if (result.length >= limit) break;
+  }
+  return result;
+}
+
 function GenericDetailBody({ tool }: { tool: ToolCallView }) {
   return (
     <div className="space-y-2 pb-3">
@@ -334,14 +578,20 @@ export function ToolCallCard({
   const showSqlDetail = SQL_DETAIL_TOOLS.has(tool.tool);
   const showCodeDetail = CODE_DETAIL_TOOLS.has(tool.tool);
   const title = displayLabel || FALLBACK_TOOL_LABELS[tool.tool] || "业务核查";
+  const targetSummary = extractToolTargetSummary(tool);
 
   return (
     <Collapsible.Root className="rounded-[10px] border border-line bg-canvas px-3">
-      <Collapsible.Trigger className="flex w-full items-center gap-2 py-2.5 text-left">
-        <Badge tone={outcome.tone}>{outcome.label}</Badge>
-        <span className="text-xs text-ink">{title}</span>
+      <Collapsible.Trigger className="flex w-full min-w-0 items-center gap-2 py-2.5 text-left">
+        <Badge tone={outcome.tone} className="shrink-0">
+          {outcome.label}
+        </Badge>
+        <span className="shrink-0 text-xs text-ink">{title}</span>
+        {targetSummary ? (
+          <span className="min-w-0 flex-1 truncate text-xs text-muted">{targetSummary}</span>
+        ) : null}
         {tool.durationMs !== undefined ? (
-          <span className="ml-auto text-xs text-muted">{tool.durationMs} ms</span>
+          <span className="ml-auto shrink-0 text-xs text-muted">{tool.durationMs} ms</span>
         ) : null}
       </Collapsible.Trigger>
       <Collapsible.Panel>
@@ -352,6 +602,55 @@ export function ToolCallCard({
         ) : (
           <GenericDetailBody tool={tool} />
         )}
+      </Collapsible.Panel>
+    </Collapsible.Root>
+  );
+}
+
+export function ToolCallGroupCard({
+  tools,
+  userRole,
+}: {
+  tools: ToolCallView[];
+  userRole?: UserRole | null;
+}) {
+  if (tools.length === 0) return null;
+  const kind: ToolGroupKind = tools.every((tool) => tool.tool === "inspect_datasource_schema")
+    ? "schema"
+    : "code";
+  const outcome = resolveGroupOutcome(tools);
+  const targets = uniqueTargetSummaries(tools);
+  const durations = tools
+    .map((tool) => tool.durationMs)
+    .filter((value): value is number => value !== undefined);
+  const totalMs = durations.reduce((sum, value) => sum + value, 0);
+
+  return (
+    <Collapsible.Root className="rounded-[10px] border border-line bg-canvas px-3">
+      <Collapsible.Trigger className="group flex w-full min-w-0 items-center gap-2 py-2.5 text-left">
+        <Badge tone={outcome.tone} className="shrink-0">
+          {outcome.label}
+        </Badge>
+        <span className="shrink-0 text-xs text-ink">{groupTitle(tools, kind)}</span>
+        {targets.length > 0 ? (
+          <span className="min-w-0 flex-1 truncate text-xs text-muted">{targets.join("、")}</span>
+        ) : (
+          <span className="min-w-0 flex-1" />
+        )}
+        {durations.length > 0 ? (
+          <span className="shrink-0 text-xs tabular-nums text-muted">{totalMs} ms</span>
+        ) : null}
+        <ChevronRight
+          className="size-3.5 shrink-0 text-muted transition-transform duration-150 group-data-panel-open:rotate-90"
+          aria-hidden
+        />
+      </Collapsible.Trigger>
+      <Collapsible.Panel>
+        <div className="space-y-2 pb-3">
+          {tools.map((tool) => (
+            <ToolCallCard key={tool.callId} tool={tool} userRole={userRole} />
+          ))}
+        </div>
       </Collapsible.Panel>
     </Collapsible.Root>
   );

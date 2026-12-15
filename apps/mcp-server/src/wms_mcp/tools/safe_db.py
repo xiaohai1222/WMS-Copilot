@@ -571,6 +571,96 @@ async def test_datasource_config_readonly(engine: str, dsn_ref: str, timeout_ms:
     }
 
 
+_SHARD_SUFFIX_RE = re.compile(r"^(?P<base>.+?)(\d{1,3})$")
+
+
+def _filter_visible_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        row
+        for row in rows
+        if row["table_name"].casefold() not in PRIVATE_TABLES
+        and row["table_schema"].casefold() not in SYSTEM_SCHEMAS
+    ]
+
+
+def _group_physical_tables(table_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按 (table_schema, base_name) 归并尾部数字后缀分表，仅 >= 3 张时折叠。"""
+    candidates: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for row in table_rows:
+        schema = row["table_schema"]
+        name = row["table_name"]
+        m = _SHARD_SUFFIX_RE.match(name)
+        key = (schema, m.group("base")) if m else (schema, name)
+        candidates.setdefault(key, []).append(row)
+
+    groups: list[dict[str, Any]] = []
+    for (schema, base), members in candidates.items():
+        sorted_members = sorted(members, key=lambda r: r["table_name"])
+        if len(sorted_members) >= 3 and _SHARD_SUFFIX_RE.match(sorted_members[0]["table_name"]):
+            comment = next(
+                (str(r.get("table_comment") or "") for r in sorted_members if r.get("table_comment")),
+                "",
+            )
+            groups.append(
+                {
+                    "table_schema": schema,
+                    "logical_table": base,
+                    "sample_table": sorted_members[0]["table_name"],
+                    "shard_count": len(sorted_members),
+                    "shard_pattern_candidate": f"{base}*",
+                    "sample_tables": [r["table_name"] for r in sorted_members[:3]],
+                    "table_comment": comment,
+                }
+            )
+        else:
+            for r in sorted_members:
+                groups.append(
+                    {
+                        "table_schema": schema,
+                        "logical_table": r["table_name"],
+                        "sample_table": r["table_name"],
+                        "shard_count": 1,
+                        "shard_pattern_candidate": None,
+                        "sample_tables": [r["table_name"]],
+                        "table_comment": str(r.get("table_comment") or ""),
+                    }
+                )
+
+    groups.sort(key=lambda g: (g["table_schema"], g["logical_table"]))
+    return groups
+
+
+def _fetch_tables_catalog(
+    conn,
+    engine: str,
+    like_val: str | None = None,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    with conn.cursor() as cur:
+        if engine == "postgresql":
+            sql = (
+                "SELECT table_schema, table_name, '' AS table_comment "
+                "FROM information_schema.tables WHERE " + _table_scope(engine)
+            )
+        else:
+            sql = (
+                "SELECT table_schema, table_name, COALESCE(table_comment, '') AS table_comment "
+                "FROM information_schema.tables WHERE " + _table_scope(engine)
+            )
+        params: list[Any] = []
+        if like_val is not None:
+            sql += " AND table_name LIKE %s"
+            params.append(like_val)
+        sql += " ORDER BY table_schema, table_name"
+        if limit is not None:
+            sql += f" LIMIT {int(limit)}"
+        if params:
+            cur.execute(sql, tuple(params))
+        else:
+            cur.execute(sql)
+        return cur.fetchall()
+
+
 async def inspect_datasource_schema(
     workspace_id: int,
     datasource_id: int,
@@ -580,39 +670,187 @@ async def inspect_datasource_schema(
         source = _active(await _lookup(workspace_id, datasource_id))
         engine = source["engine"]
         pattern = table_pattern.strip() if isinstance(table_pattern, str) else ""
-        like_val = (pattern if "%" in pattern else f"%{pattern}%") if pattern else None
 
-        def inspect(conn):
-            with conn.cursor() as cur:
-                sql = (
-                    "SELECT table_schema, table_name, column_name, data_type "
-                    "FROM information_schema.columns WHERE " + _table_scope(engine)
-                )
-                params: list[Any] = []
-                if like_val is not None:
-                    sql += " AND table_name LIKE %s"
-                    params.append(like_val)
-                sql += " ORDER BY table_schema, table_name, ordinal_position LIMIT 501"
-                if params:
-                    cur.execute(sql, tuple(params))
-                else:
-                    cur.execute(sql)
-                return cur.fetchall()
+        if not pattern:
+            raw_tables = await _run(source, lambda conn: _fetch_tables_catalog(conn, engine, limit=2001))
+            catalog_truncated = len(raw_tables) > 2000
+            filtered_tables = _filter_visible_rows(raw_tables[:2000])
+            table_groups = _group_physical_tables(filtered_tables)
 
-        rows = await _run(source, inspect)
-        columns = [
-            row for row in rows[:500]
-            if row["table_name"].casefold() not in PRIVATE_TABLES and row["table_schema"].casefold() not in SYSTEM_SCHEMAS
-        ]
-        tables = list(dict.fromkeys(row["table_name"] for row in columns))
+            if len(filtered_tables) <= 6:
+                def inspect_full(conn):
+                    with conn.cursor() as cur:
+                        sql = (
+                            "SELECT table_schema, table_name, column_name, data_type "
+                            "FROM information_schema.columns WHERE " + _table_scope(engine)
+                            + " ORDER BY table_schema, table_name, ordinal_position LIMIT 501"
+                        )
+                        cur.execute(sql)
+                        return cur.fetchall()
+
+                col_rows = await _run(source, inspect_full)
+                columns = _filter_visible_rows(col_rows[:500])
+                columns_truncated = len(col_rows) > 500
+                tables = list(dict.fromkeys(row["table_name"] for row in columns))
+                return {
+                    "ok": True,
+                    "mode": "full",
+                    "columns": columns,
+                    "table_count": len(tables),
+                    "tables": tables[:50],
+                    "truncated": columns_truncated,
+                    "columns_truncated": columns_truncated,
+                    "catalog_truncated": False,
+                    "table_groups": table_groups,
+                    "sampled_tables": tables[:50],
+                    "hint": "",
+                }
+
+            logical_names = [g["logical_table"] for g in table_groups]
+            return {
+                "ok": True,
+                "mode": "table_catalog",
+                "columns": [],
+                "table_count": len(table_groups),
+                "tables": logical_names[:50],
+                "truncated": catalog_truncated,
+                "columns_truncated": False,
+                "catalog_truncated": catalog_truncated,
+                "table_groups": table_groups,
+                "sampled_tables": [],
+                "hint": "数据源表数量较多，已返回逻辑表目录；请传入 table_pattern 查询具体表或分表簇的列结构。",
+            }
+
+        like_val = pattern if "%" in pattern else f"%{pattern}%"
+        exact_target = pattern.replace("%", "").casefold()
+        raw_matched = await _run(
+            source,
+            lambda conn: _fetch_tables_catalog(conn, engine, like_val=like_val, limit=2001),
+        )
+        matched_tables = _filter_visible_rows(raw_matched[:2000])
+        exact_hits = [r for r in matched_tables if r["table_name"].casefold() == exact_target]
+
+        if exact_hits:
+            table_groups = _group_physical_tables(exact_hits)
+            sampled_tables = list(dict.fromkeys(r["table_name"] for r in exact_hits))
+        else:
+            table_groups = _group_physical_tables(matched_tables)
+            sampled_tables = list(dict.fromkeys(g["sample_table"] for g in table_groups))[:6]
+
+        col_rows: list[dict[str, Any]] = []
+        if sampled_tables:
+            def inspect_pattern(conn):
+                with conn.cursor() as cur:
+                    placeholders = ", ".join(["%s"] * len(sampled_tables))
+                    sql = (
+                        "SELECT table_schema, table_name, column_name, data_type "
+                        "FROM information_schema.columns WHERE " + _table_scope(engine)
+                        + f" AND table_name IN ({placeholders})"
+                        + " ORDER BY table_schema, table_name, ordinal_position LIMIT 501"
+                    )
+                    cur.execute(sql, tuple(sampled_tables))
+                    return cur.fetchall()
+
+            col_rows = await _run(source, inspect_pattern)
+
+        columns = _filter_visible_rows(col_rows[:500])
+        columns_truncated = len(col_rows) > 500
+        logical_names = [g["logical_table"] for g in table_groups]
         return {
             "ok": True,
+            "mode": "pattern_columns",
             "columns": columns,
-            "table_count": len(tables),
-            "tables": tables[:50],
-            "truncated": len(rows) > 500,
+            "table_count": len(table_groups),
+            "tables": logical_names[:50],
+            "truncated": columns_truncated,
+            "columns_truncated": columns_truncated,
+            "catalog_truncated": False,
+            "table_groups": table_groups,
+            "sampled_tables": sampled_tables,
+            "hint": "",
         }
     except GuardrailError as exc:
         return _blocked(exc)
     except Exception:
         return _blocked(GuardrailError("G7_SCHEMA_FAILED", "数据源结构读取失败"))
+
+
+async def export_datasource_catalog(
+    workspace_id: int,
+    datasource_id: int,
+    cursor: int = 0,
+    page_size: int = 200,
+) -> dict[str, Any]:
+    try:
+        source = _active(await _lookup(workspace_id, datasource_id))
+        engine = source["engine"]
+        safe_cursor = max(0, int(cursor))
+        safe_page_size = max(1, min(int(page_size), 500))
+
+        raw_tables = await _run(source, lambda conn: _fetch_tables_catalog(conn, engine))
+        filtered_tables = _filter_visible_rows(raw_tables)
+        total_physical_tables = len(filtered_tables)
+        groups = _group_physical_tables(filtered_tables)
+        total_logical_tables = len(groups)
+
+        page_items = groups[safe_cursor : safe_cursor + safe_page_size]
+        has_more = (safe_cursor + len(page_items)) < total_logical_tables
+        next_cursor = (safe_cursor + len(page_items)) if has_more else None
+
+        by_schema: dict[str, list[str]] = {}
+        for item in page_items:
+            by_schema.setdefault(item["table_schema"], []).append(item["sample_table"])
+
+        columns_map: dict[tuple[str, str], list[dict[str, str]]] = {}
+        if by_schema:
+            def fetch_page_columns(conn):
+                result: dict[tuple[str, str], list[dict[str, str]]] = {}
+                with conn.cursor() as cur:
+                    for schema, table_names in by_schema.items():
+                        unique_names = list(dict.fromkeys(table_names))
+                        for i in range(0, len(unique_names), 20):
+                            batch = unique_names[i : i + 20]
+                            placeholders = ", ".join(["%s"] * len(batch))
+                            sql = (
+                                "SELECT table_schema, table_name, column_name, data_type "
+                                "FROM information_schema.columns "
+                                f"WHERE table_schema = %s AND table_name IN ({placeholders}) "
+                                "ORDER BY table_name, ordinal_position"
+                            )
+                            cur.execute(sql, (schema, *batch))
+                            for row in cur.fetchall():
+                                key = (row["table_schema"], row["table_name"])
+                                cols = result.setdefault(key, [])
+                                if len(cols) < 40:
+                                    cols.append({"name": row["column_name"], "type": row["data_type"]})
+                return result
+
+            columns_map = await _run(source, fetch_page_columns)
+
+        items = [
+            {
+                "table_schema": g["table_schema"],
+                "logical_table": g["logical_table"],
+                "sample_table": g["sample_table"],
+                "shard_count": g["shard_count"],
+                "shard_pattern_candidate": g["shard_pattern_candidate"],
+                "sample_tables": g["sample_tables"],
+                "table_comment": g["table_comment"],
+                "columns_summary": columns_map.get((g["table_schema"], g["sample_table"]), []),
+            }
+            for g in page_items
+        ]
+        return {
+            "ok": True,
+            "engine": engine,
+            "total_logical_tables": total_logical_tables,
+            "total_physical_tables": total_physical_tables,
+            "cursor": safe_cursor,
+            "next_cursor": next_cursor,
+            "has_more": has_more,
+            "items": items,
+        }
+    except GuardrailError as exc:
+        return _blocked(exc)
+    except Exception:
+        return _blocked(GuardrailError("G7_SCHEMA_FAILED", "数据源目录导出失败"))

@@ -837,6 +837,7 @@ def create_app() -> FastAPI:
                     {
                         "code": "REQUEST_TIMEOUT",
                         "message": f"本次排查耗时超过 {int(settings.request_timeout_seconds)} 秒已触发超时保护，请精简单号或稍后重试。",
+                        "thread_id": thread_id,
                     },
                 )
             except Exception as exc:
@@ -855,6 +856,7 @@ def create_app() -> FastAPI:
                     {
                         "code": "AGENT_EXECUTION_ERROR",
                         "message": f"编排执行异常：{type(exc).__name__}: {exc}",
+                        "thread_id": thread_id,
                     },
                 )
             finally:

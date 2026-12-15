@@ -1,35 +1,42 @@
-# WMS-Copilot 跨机交接文档（2026-12-14）
+# WMS-Copilot 跨机交接文档（2026-12-15 晚）
 
 ## 一、当前分支与最新基线
-- **当前分支**：`feat/rca-engine-refactor`（多余远端分支 `feat/rca-engine-refactor-1214` 已删除）
-- **今晚代码状态**：**未修改任何业务代码**；已完成远端融合、冗余脚本/旧评测日志清理、12 月收官排期落盘（`docs/04_V2_AI执行大纲与阶段任务清单.md`），并升级 `AGENTS.md` 写入全流程 Codex 双审与验收准则。
-- **今晚 A0 5 样本 + 11 图实测核心根因**：
-  1. 本地 14 个数据源 `sharding_rules` 仅含 `scope_rules`、**缺少 `table_semantics`**，导致 `order_playbook.py` A2 确定性直查剧本 100% 未触发，三角色退回盲调 schema 并撞 `G6_TURN_BUDGET_EXCEEDED`（6 次上限）。
-  2. `apps/web/components/chat/tool-call-card.tsx` 对连续同类工具调用无折叠、无子目标摘要，刷屏感严重。
-  3. `apps/agent/src/wms_agent/graph/prompts.py` 客服视图在无记录时仍在正文平铺底层表名「转研发排查单」，且出现把 `tb_ordertask_log0~34` 误判为“按小时分表”的幻觉。
-  4. 源码链路纯 grep 扫盘慢（70~110s）且漏抓核心算费主入口 `AmountTask.java:654`、`StockwarehouseServiceImpl.java:1828`。
+- **当前分支**：`feat/rca-engine-refactor`
+- **今日（2026-12-15 公司白班）已完成并验证通过的 3 大块**：
+  1. **任务 A + B（P1 交互收口与 A2 少库加固）**：
+     - 前端连续同类工具调用自动折叠与可读子目标摘要（`apps/web/components/chat/tool-call-card.tsx`、`activity-capsule.tsx`）；
+     - 客服视图提示词收口（`apps/agent/src/wms_agent/graph/prompts.py`：严禁臆断分表与平铺底层表名「转研发排查单」）；
+     - 诊断软超时与 A0 观测修复（`app.py`、`nodes.py`、`run_a0_baseline.py`）；
+     - A2 `order_playbook.py` 缺 `order_log` 降级与权限优先拦截加固；
+     - `AGENTS.md` 持久化「主控初审与 Codex 终审严格串行」。
+  2. **数据层四支柱彻底重构（借鉴 WrenAI + Vanna 2.0）**：
+     - MCP 两阶段 Schema 检索与先归并后游标分页导出 `export_datasource_catalog`（`safe_db.py`、`server.py`）；
+     - PG `infra/migrations/008_datasource_semantic_catalog.sql` + 增量同步/混合召回/注入清洗（`schema_catalog.py`、`routes_resources.py`）；
+     - `conversation_slots` 多轮槽位继承防“服务是 1008”失忆（`state.py`、`guards.py`、`nodes.py`）；
+     - SQL 单轮限 1 次重走护栏自愈。已在公司 6 库实跑同步落库 **3,558 张逻辑表**。
+  3. **B1-1 AST 代码图谱底座**：
+     - 新增 `tree-sitter>=0.23.0`、`tree-sitter-java>=0.23.0` 与 `apps/mcp-server/src/wms_mcp/tools/code_graph/`（`java_parser.py`、`mybatis_parser.py`、`store.py`、`__init__.py`）；
+     - 实现 4 表 SQLite 图谱、版本化 `.v{ts}.sqlite` + `.current` 原子指针切换与失败保旧、`Interface→Impl` 补边、MyBatis `<include>` + `sqlglot` 读写表提取；
+     - 单测 `test_code_graph.py` **5 passed**，Codex 终审有条件放行；已在公司 `wms-api`（5,167 文件）实跑建图 **34.2s / 100% 解析 / 72,319 符号 / 746,201 调用边 / 3,092 表引用**，反向血缘抽检 `tb_task_order_batch` 命中 `OrderController2.updateSaveShippingGroup → TaskOrderBatchMapper.saveTaskOrderBatch`。
 
 ---
 
-## 二、公司 vs 家里双机协同方案
-> 差异约束：公司电脑数据库较少且**无 `wms-log` 库**，但 **Java 代码仓完整**；家里电脑 14 个数据源完整（含 `wms-order` / `wms-order-history` / `wms-log`）。
-
-### 1. 明早公司白班（主攻任务 A + B，严禁阻塞 A2 发版）
-- **任务 A（P1 交互与边界，不依赖 `wms-log`）**：
-  1. `apps/web/components/chat/tool-call-card.tsx`：连续同类 `inspect_datasource_schema` / 代码检索做前端折叠与可读摘要降噪。
-  2. `apps/agent/src/wms_agent/graph/prompts.py`：客服视图收口——严禁臆断分表规则；查询无记录/疑似单号有误时禁止平铺底层表名「转研发排查单」。
-  3. 排查 A0 中 `dev_li` 出现 `history_tool_count=0` 的根因（先定位是代码/路由还是环境原因）。
-- **任务 B（A2 缺 `order_log` 降级加固）**：
-  - 核对 `apps/agent/src/wms_agent/graph/order_playbook.py` 在仅配 `order_main`（无 `order_log`）时的行为，严格区分「未配置 / 无权限 / 连接失败 / 查询无记录」，禁止降级绕权，确保公司少库环境也能稳定走通主表直查。
-- **任务 C（若余力充足，单开独立分支 `feat/b1-code-graph` 启动 B1）**：
-  - 利用公司完整 Java 仓开发 `tree-sitter-java` 静态调用图索引（硬验收：召回 `AmountTask.java:654` + `StockwarehouseServiceImpl.java:1828`、冷暖查询 P95、索引更新），严禁混入 `feat/rca-engine-refactor` 阻塞 A2 发版。
-
-### 2. 明晚回家（全库含 `wms-log` 联调收口）
-- 核实 `wms-order` / `wms-order-history` / `wms-log` 真实分表路由与索引（严禁盲加 `OR` 防全表扫描撞 `G3`）→ 保留 `scope_rules` 写入 `table_semantics` → 三角色全库回放 + A0 对比（暂缓提高 G6 配额，先消重复调用）→ 经 Codex 验收后合入 `main` 并打 `v2.0-rc1-a2`。
+## 二、回家电脑拉代码后必做环境对齐（3 步）
+1. `git pull --ff-only` 拉取最新 `feat/rca-engine-refactor`。
+2. 安装 MCP 新增依赖：`apps/mcp-server/.venv/Scripts/python.exe -m pip install "tree-sitter>=0.23.0" "tree-sitter-java>=0.23.0"`。
+3. 启动/重启服务（自动执行 `008` 迁移），对家里 14 库跑一次目录同步、对核心 Java 仓跑一次 B1-1 建图。
 
 ---
 
-## 三、新会话开工第 1 步
-1. 执行 `git pull` 拉取最新 `feat/rca-engine-refactor`。
-2. 主控只读 `AGENTS.md`（已含**全流程 Codex 方案审核 + 交付验收准则**）与 `docs/04_V2_AI执行大纲与阶段任务清单.md`。
-3. 直接从公司「任务 A + 任务 B」出具体修改方案，先过 Codex 红队审核再动手。
+## 三、下一步直接开工清单（B1-2，仅 2 路并发，方案已过 Codex 审校）
+- **W2a（`codex` / `gpt-6.3-astra`）**：`apps/mcp-server/src/wms_mcp/tools/code_explorer.py`、`apps/mcp-server/src/wms_mcp/server.py`
+  - `locate_symbol_definition` 接入图谱优先+旧版回退；暴露 `build_repo_code_graph`、`trace_table_code_lineage`、`query_call_graph`（受 `authorize_datasource_call` 保护）。
+- **W2b（`antigravity_subagent` / `inherit`）**：`apps/agent/src/wms_agent/mcp_client.py`、`apps/agent/src/wms_agent/graph/nodes.py`、`apps/agent/src/wms_agent/api/routes_resources.py`
+  - 注册 Agent 图谱工具契约、读码提示词引导（含动态分表占位符如 `${ordertables}` 提示）与独立建图 API `POST /api/admin/workspaces/{workspace_id}/repos/{repo_id}/build-graph`。
+- 完成后重启 `mcp` + `agent` 探活，用 `dev_li` / `support_chen` 在前端工作台亲测「数据层 + 代码图谱」全链路，再推进 Phase 2.4 双视角输出收官。
+
+---
+
+## 四、新会话开工第 1 步
+1. 执行 `git pull --ff-only` 并完成上述第 2 节 3 步环境对齐。
+2. 新会话只需告知 AI：“已拉取最新代码并装好 `tree-sitter-java`，请按 `.agent-hub/HANDOFF.md` 直接发车 B1-2。”

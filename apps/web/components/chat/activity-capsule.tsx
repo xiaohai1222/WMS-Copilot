@@ -4,8 +4,10 @@ import { ChevronRight } from "lucide-react";
 import { ExecutionTimeline } from "@/components/chat/execution-timeline";
 import {
   FALLBACK_TOOL_LABELS,
+  groupConsecutiveTools,
   resolveToolOutcome,
   ToolCallCard,
+  ToolCallGroupCard,
 } from "@/components/chat/tool-call-card";
 import { resolveToolDisplayMeta } from "@/components/providers/workbench-state";
 import type { AssistantMessage, UserRole } from "@/lib/types";
@@ -106,8 +108,8 @@ export function ActivityCapsule({
     label = `已完成 ${count} 项系统排查${durationSuffix}`;
   }
 
-  const visibleTools = message.tools.filter((tool) => !resolveToolDisplayMeta(tool).hiddenDetails);
   const hiddenTools = message.tools.filter((tool) => resolveToolDisplayMeta(tool).hiddenDetails);
+  const groupedTools = groupConsecutiveTools(message.tools);
 
   return (
     <details className="think">
@@ -125,9 +127,13 @@ export function ActivityCapsule({
             </p>
           );
         })}
-        {visibleTools.map((tool) => (
-          <ToolCallCard key={tool.callId} tool={tool} userRole={userRole} />
-        ))}
+        {groupedTools.map((entry) => {
+          if (entry.type === "group") {
+            return <ToolCallGroupCard key={entry.tools[0].callId} tools={entry.tools} userRole={userRole} />;
+          }
+          if (resolveToolDisplayMeta(entry.tool).hiddenDetails) return null;
+          return <ToolCallCard key={entry.tool.callId} tool={entry.tool} userRole={userRole} />;
+        })}
       </div>
     </details>
   );

@@ -48,3 +48,6 @@ config/local_workspaces.*.json
 # 评测过程日志与本地临时基线快照
 evals/reports/e2e_*/
 evals/a0_baseline/baseline_latest.json
+
+# Local code graphs (SQLite)
+data/code_graphs/
