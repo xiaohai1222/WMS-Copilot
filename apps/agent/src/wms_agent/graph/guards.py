@@ -154,6 +154,31 @@ _TECH_LOOKUP_RE = re.compile(
     re.IGNORECASE,
 )
 
+_CODE_FLOW_QUERY_RE = re.compile(
+    r"业务流程|整体流程|完整流程|主流程|核心流程|处理流程|执行流程|"
+    r"怎么走的|怎么流转|如何流转|状态流转|怎么实现|如何实现|实现逻辑|代码逻辑|底层逻辑|"
+    r"怎么计算|如何计算|怎么估算|如何估算|计算逻辑|估算逻辑|"
+    r"调用链路|完整链路|链路|时序|交互流程",
+    re.IGNORECASE,
+)
+
+_CODE_FLOW_RULE_EXCLUDE_RE = re.compile(
+    r"赔付标准|理赔公式|赔付规则|收费标准|费率标准|账单规则|计费规则|模拟规则|SOP|违约金|免责条款",
+    re.IGNORECASE,
+)
+
+
+def is_code_flow_query(query: str) -> bool:
+    """识别询问系统业务流程、状态流转或计算实现逻辑（非纯规章标准且无具体单号）的查询。"""
+    text = (query or "").strip()
+    if not text:
+        return False
+    if _BUSINESS_ENTITY_RE.search(text) or _REAL_ORDER_NO_RE.search(text):
+        return False
+    if _CODE_FLOW_RULE_EXCLUDE_RE.search(text):
+        return False
+    return bool(_CODE_FLOW_QUERY_RE.search(text))
+
 
 def is_followup_live_query(query: str) -> bool:
     """识别未指定具体业务实体或单号的实时追问。"""
@@ -221,7 +246,12 @@ def _check_missing_tenant_prompt(
         return None
     if (
         role in ("support", "developer", "admin")
-        and (_PUBLIC_TOPIC_RE.search(query) or _CODE_DIAGNOSE_HINTS.search(query) or _TECH_LOOKUP_RE.search(query))
+        and (
+            _PUBLIC_TOPIC_RE.search(query)
+            or _CODE_DIAGNOSE_HINTS.search(query)
+            or _TECH_LOOKUP_RE.search(query)
+            or is_code_flow_query(query)
+        )
         and not _BUSINESS_ENTITY_RE.search(query)
         and not _REAL_ORDER_NO_RE.search(query)
     ):

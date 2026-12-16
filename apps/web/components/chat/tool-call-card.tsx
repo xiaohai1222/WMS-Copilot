@@ -114,18 +114,54 @@ function pickSql(tool: ToolCallView): string | undefined {
   );
 }
 
-function pickGuardStatus(tool: ToolCallView): { label: string; tone: "ok" | "warn" | "danger" | "neutral" } {
+/** 客服等业务角色：不暴露英文护栏代号，统一映射为克制中文提示 */
+const SUPPORT_GUARD_LABELS: Record<string, string> = {
+  G2_SELECT_STAR: "查询语法不符合安全规范，已自动拦截",
+  G2_LIMIT_EXCEEDED: "查询范围过大，已自动拦截",
+  G3_EXPLAIN_FAILED: "安全校验未通过，已拦截",
+  G5_QUERY_TIMEOUT: "查询超时，已安全终止",
+  G7_SCOPE_DENIED: "数据访问权限受限，已拦截",
+};
+
+const INTERNAL_TABLE_NAMES = new Set(["datasource_table_catalog"]);
+
+function isPrivilegedRole(userRole?: UserRole | null): boolean {
+  return userRole === "developer" || userRole === "admin";
+}
+
+function maskInternalTableName(name: string, userRole?: UserRole | null): string {
+  if (isPrivilegedRole(userRole)) return name;
+  const bare = name.replace(/["'`]/g, "").split(".").pop()?.trim() ?? name;
+  if (INTERNAL_TABLE_NAMES.has(bare.toLowerCase())) return "业务数据表";
+  return name;
+}
+
+function supportGuardLabel(code?: string): string {
+  if (!code) return "安全校验未通过，已拦截";
+  return SUPPORT_GUARD_LABELS[code] ?? "安全校验未通过，已拦截";
+}
+
+function pickGuardStatus(
+  tool: ToolCallView,
+  userRole?: UserRole | null,
+): { label: string; tone: "ok" | "warn" | "danger" | "neutral" } {
   const summary = asRecord(tool.summary);
   const decision = asString(summary?.decision)?.toLowerCase();
   const code = asString(summary?.guardrail_code) ?? asString(summary?.error_code);
   const reason = asString(summary?.reason) ?? asString(summary?.message);
+  const privileged = isPrivilegedRole(userRole);
+
   if (decision === "blocked" || summary?.ok === false) {
+    if (!privileged) {
+      return { label: supportGuardLabel(code), tone: "danger" };
+    }
     return {
       label: [code, reason].filter(Boolean).join(" · ") || "护栏拦截",
       tone: "danger",
     };
   }
   if (decision === "allowed" || summary?.ok === true) {
+    if (!privileged) return { label: "已放行", tone: "ok" };
     return { label: code ? `已放行 · ${code}` : "已放行", tone: "ok" };
   }
   if (tool.status === "running") return { label: "执行中", tone: "warn" };
@@ -206,13 +242,24 @@ function formatCodeHitLine(hit: CodeHitView): string {
   return [hit.repo || "未知仓库", filePart, hit.preview].filter(Boolean).join(" · ");
 }
 
-function SqlDetailBody({ tool }: { tool: ToolCallView }) {
+function SqlDetailBody({
+  tool,
+  userRole,
+}: {
+  tool: ToolCallView;
+  userRole?: UserRole | null;
+}) {
   const summary = asRecord(tool.summary);
   const datasource = pickDatasource(tool);
-  const sql = pickSql(tool);
+  const rawSql = pickSql(tool);
+  const privileged = isPrivilegedRole(userRole);
+  const sql =
+    rawSql && !privileged
+      ? rawSql.replace(/\bdatasource_table_catalog\b/gi, "业务数据表")
+      : rawSql;
   const estimated = asNumber(summary?.estimated_rows);
   const returned = asNumber(summary?.returned_rows) ?? asNumber(summary?.row_count);
-  const guard = pickGuardStatus(tool);
+  const guard = pickGuardStatus(tool, userRole);
   const isSchema = tool.tool === "inspect_datasource_schema";
   const columnCount = Array.isArray(summary?.columns) ? summary.columns.length : undefined;
 
@@ -258,7 +305,7 @@ function SqlDetailBody({ tool }: { tool: ToolCallView }) {
           </pre>
         </div>
       ) : null}
-      {!sql && !isSchema && summary ? (
+      {!sql && !isSchema && summary && privileged ? (
         <>
           <p className="text-[11px] text-muted">返回摘要</p>
           <pre className="max-h-40 overflow-auto rounded-md border border-line bg-surface p-2 font-mono text-[11px] leading-5 text-ink-2">
@@ -341,12 +388,17 @@ function collectTableNames(value: unknown): string[] {
   return names;
 }
 
-function formatTableSet(names: string[], declaredCount?: number): string | undefined {
+function formatTableSet(
+  names: string[],
+  declaredCount?: number,
+  userRole?: UserRole | null,
+): string | undefined {
   if (names.length === 0) return undefined;
+  const display = names.map((name) => maskInternalTableName(name, userRole));
   const count =
-    declaredCount != null && declaredCount >= names.length ? declaredCount : names.length;
-  if (count <= 1) return names[0];
-  return `${names[0]} 等 ${count} 张表`;
+    declaredCount != null && declaredCount >= display.length ? declaredCount : display.length;
+  if (count <= 1) return display[0];
+  return `${display[0]} 等 ${count} 张表`;
 }
 
 /** FROM/JOIN 后的物理表名；跳过括号子查询，以及 EXTRACT/SUBSTRING 一类函数里的 FROM。 */
@@ -374,16 +426,22 @@ function extractPhysicalTableNames(sql: string): string[] {
   return names;
 }
 
-function schemaTargetSummary(tool: ToolCallView): string | undefined {
+function schemaTargetSummary(
+  tool: ToolCallView,
+  userRole?: UserRole | null,
+): string | undefined {
   const summary = asRecord(tool.summary);
   const args = asRecord(tool.args);
   const pattern = asString(args?.table_pattern) ?? asString(summary?.table_pattern);
-  if (pattern) return pattern;
+  if (pattern) return maskInternalTableName(pattern, userRole);
   const names = collectTableNames(summary?.tables);
-  return formatTableSet(names, asNumber(summary?.table_count));
+  return formatTableSet(names, asNumber(summary?.table_count), userRole);
 }
 
-function queryTargetSummary(tool: ToolCallView): string | undefined {
+function queryTargetSummary(
+  tool: ToolCallView,
+  userRole?: UserRole | null,
+): string | undefined {
   const summary = asRecord(tool.summary);
   let names = collectTableNames(summary?.tables);
   const tableName = asString(summary?.table_name);
@@ -392,11 +450,19 @@ function queryTargetSummary(tool: ToolCallView): string | undefined {
     const sql = pickSql(tool);
     if (sql) names = extractPhysicalTableNames(sql);
   }
-  const tableLabel = formatTableSet(names);
+  const tableLabel = formatTableSet(names, undefined, userRole);
   const blocked = summary?.ok === false || asString(summary?.decision)?.toLowerCase() === "blocked";
   const guardCode = asString(summary?.guardrail_code) ?? asString(summary?.error_code);
   const returned = asNumber(summary?.returned_rows) ?? asNumber(summary?.row_count);
-  const metric = blocked && guardCode ? guardCode : returned != null ? `${returned} 行` : guardCode;
+  const privileged = isPrivilegedRole(userRole);
+  let metric: string | undefined;
+  if (blocked && guardCode) {
+    metric = privileged ? guardCode : supportGuardLabel(guardCode);
+  } else if (returned != null) {
+    metric = `${returned} 行`;
+  } else if (guardCode) {
+    metric = privileged ? guardCode : undefined;
+  }
   return [tableLabel, metric].filter(Boolean).join(" · ") || undefined;
 }
 
@@ -459,15 +525,18 @@ function codeSliceTargetSummary(tool: ToolCallView): string | undefined {
 }
 
 /** 折叠标题上的子目标：只保留表名、符号、文件与行号，不带 WHERE 条件值。 */
-export function extractToolTargetSummary(tool: ToolCallView): string | undefined {
-  if (tool.tool === "inspect_datasource_schema") return schemaTargetSummary(tool);
-  if (tool.tool === "safe_readonly_query") return queryTargetSummary(tool);
+export function extractToolTargetSummary(
+  tool: ToolCallView,
+  userRole?: UserRole | null,
+): string | undefined {
+  if (tool.tool === "inspect_datasource_schema") return schemaTargetSummary(tool, userRole);
+  if (tool.tool === "safe_readonly_query") return queryTargetSummary(tool, userRole);
   if (tool.tool === "read_code_slice") return codeSliceTargetSummary(tool);
   if (CODE_DETAIL_TOOLS.has(tool.tool)) return codeSearchTargetSummary(tool);
   return undefined;
 }
 
-export type ToolGroupKind = "schema" | "code";
+export type ToolGroupKind = "schema" | "query" | "code";
 
 export type GroupedToolEntry =
   | { type: "single"; tool: ToolCallView }
@@ -476,6 +545,7 @@ export type GroupedToolEntry =
 function groupKind(tool: ToolCallView): ToolGroupKind | null {
   if (resolveToolDisplayMeta(tool).hiddenDetails) return null;
   if (tool.tool === "inspect_datasource_schema") return "schema";
+  if (tool.tool === "safe_readonly_query") return "query";
   if (CODE_DETAIL_TOOLS.has(tool.tool)) return "code";
   return null;
 }
@@ -537,15 +607,25 @@ function groupTitle(tools: ToolCallView[], kind: ToolGroupKind): string {
   const labels = [
     ...new Set(tools.map((tool) => FALLBACK_TOOL_LABELS[tool.tool] || "业务核查")),
   ];
-  const name = labels.length === 1 ? labels[0] : kind === "schema" ? "核对业务数据结构" : "代码核查";
+  const fallback =
+    kind === "schema"
+      ? "核对业务数据结构"
+      : kind === "query"
+        ? "查询订单与操作记录"
+        : "代码核查";
+  const name = labels.length === 1 ? labels[0] : fallback;
   return `${name} ${tools.length} 次`;
 }
 
-function uniqueTargetSummaries(tools: ToolCallView[], limit = 3): string[] {
+function uniqueTargetSummaries(
+  tools: ToolCallView[],
+  userRole?: UserRole | null,
+  limit = 3,
+): string[] {
   const seen = new Set<string>();
   const result: string[] = [];
   for (const tool of tools) {
-    const summary = extractToolTargetSummary(tool);
+    const summary = extractToolTargetSummary(tool, userRole);
     if (!summary || seen.has(summary)) continue;
     seen.add(summary);
     result.push(summary);
@@ -575,9 +655,10 @@ function GenericDetailBody({ tool }: { tool: ToolCallView }) {
 
 export function ToolCallCard({
   tool,
+  userRole,
 }: {
   tool: ToolCallView;
-  /** 兼容调用方；详情可见性只看 hidden_details */
+  /** 兼容调用方；详情可见性只看 hidden_details；客服视图脱敏护栏代号与内部表名 */
   userRole?: UserRole | null;
 }) {
   const { displayLabel, hiddenDetails } = resolveToolDisplayMeta(tool);
@@ -588,7 +669,7 @@ export function ToolCallCard({
   const showSqlDetail = SQL_DETAIL_TOOLS.has(tool.tool);
   const showCodeDetail = CODE_DETAIL_TOOLS.has(tool.tool);
   const title = displayLabel || FALLBACK_TOOL_LABELS[tool.tool] || "业务核查";
-  const targetSummary = extractToolTargetSummary(tool);
+  const targetSummary = extractToolTargetSummary(tool, userRole);
 
   return (
     <Collapsible.Root className="rounded-[10px] border border-line bg-canvas px-3">
@@ -606,7 +687,7 @@ export function ToolCallCard({
       </Collapsible.Trigger>
       <Collapsible.Panel>
         {showSqlDetail ? (
-          <SqlDetailBody tool={tool} />
+          <SqlDetailBody tool={tool} userRole={userRole} />
         ) : showCodeDetail ? (
           <CodeDetailBody tool={tool} />
         ) : (
@@ -617,6 +698,14 @@ export function ToolCallCard({
   );
 }
 
+function resolveGroupKind(tools: ToolCallView[]): ToolGroupKind {
+  const kinds = tools.map((tool) => groupKind(tool)).filter((kind): kind is ToolGroupKind => !!kind);
+  if (kinds.length > 0 && kinds.every((kind) => kind === kinds[0])) return kinds[0];
+  if (tools.every((tool) => tool.tool === "inspect_datasource_schema")) return "schema";
+  if (tools.every((tool) => tool.tool === "safe_readonly_query")) return "query";
+  return "code";
+}
+
 export function ToolCallGroupCard({
   tools,
   userRole,
@@ -625,11 +714,9 @@ export function ToolCallGroupCard({
   userRole?: UserRole | null;
 }) {
   if (tools.length === 0) return null;
-  const kind: ToolGroupKind = tools.every((tool) => tool.tool === "inspect_datasource_schema")
-    ? "schema"
-    : "code";
+  const kind = resolveGroupKind(tools);
   const outcome = resolveGroupOutcome(tools);
-  const targets = uniqueTargetSummaries(tools);
+  const targets = uniqueTargetSummaries(tools, userRole);
   const durations = tools
     .map((tool) => tool.durationMs)
     .filter((value): value is number => value !== undefined);

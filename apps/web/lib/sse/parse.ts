@@ -1,17 +1,22 @@
 import type { SseEvent, SseEventName } from "@/lib/types";
 
-const EVENT_NAMES = new Set<SseEventName>([
-  "node_status",
-  "tool_start",
-  "tool_end",
-  "citations",
-  "token",
-  "interrupt_approval",
-  "case_hit",
-  "case_suggestion",
-  "done",
-  "error",
-]);
+const EVENT_NAME_MAP: Record<SseEventName, true> = {
+  node_status: true,
+  tool_start: true,
+  tool_end: true,
+  citations: true,
+  token: true,
+  interrupt_approval: true,
+  case_hit: true,
+  case_suggestion: true,
+  dev_handoff: true,
+  done: true,
+  error: true,
+};
+
+function isSseEventName(name: string): name is SseEventName {
+  return Object.prototype.hasOwnProperty.call(EVENT_NAME_MAP, name);
+}
 
 export function encodeSseFrame(event: SseEvent): string {
   return `event: ${event.event}\ndata: ${JSON.stringify(event.data)}\n\n`;
@@ -33,7 +38,7 @@ export function parseSseFrame(frame: string): SseEvent | null {
     }
   }
 
-  if (!EVENT_NAMES.has(eventName as SseEventName) || dataLines.length === 0) {
+  if (!isSseEventName(eventName) || dataLines.length === 0) {
     return null;
   }
 

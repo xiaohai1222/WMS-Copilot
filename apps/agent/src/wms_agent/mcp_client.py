@@ -85,16 +85,63 @@ CODE_CHAT_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "search_code_symbol",
-            "description": "在当前工作区已绑定的代码仓库中检索符号、函数、类或报错关键词位置。",
+            "name": "trace_table_code_lineage",
+            "description": "沿代码图谱中的表引用（table_refs）与调用边（call_edges）反向追踪数据库表的读写代码血缘路径。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "要搜索的符号名、函数名、类名或关键词"},
-                    "repo_id": {"type": "integer", "description": "可选：限定搜索的目标仓库 ID"},
-                    "max_results": {"type": "integer", "description": "可选：返回匹配条数上限"},
+                    "table_name": {"type": "string", "description": "要追踪血缘的数据库表名或逻辑表名"},
+                    "rw_mode": {
+                        "type": "string",
+                        "enum": ["all", "read", "write"],
+                        "description": "可选：读写模式过滤（all 全部 / read 仅读 / write 仅写，默认 all）",
+                    },
+                    "repo_id": {"type": "integer", "description": "可选：限定查询的目标仓库 ID"},
+                    "max_depth": {"type": "integer", "description": "可选：沿调用链向上追溯的最大深度（1-4，默认 3）"},
+                    "max_paths": {"type": "integer", "description": "可选：返回血缘路径数量上限（1-20，默认 15）"},
                 },
-                "required": ["query"],
+                "required": ["table_name"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_call_graph",
+            "description": "基于代码图谱查询指定代码符号的上下游调用链关系图（支持入度、出度或双向 BFS 展开）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "symbol_name": {"type": "string", "description": "目标方法名、类名.方法名或全限定符号名"},
+                    "direction": {
+                        "type": "string",
+                        "enum": ["both", "in", "out"],
+                        "description": "可选：调用方向（both 上下游 / in 上游调用方 / out 下游被调方，默认 both）",
+                    },
+                    "repo_id": {"type": "integer", "description": "可选：限定查询的目标仓库 ID"},
+                    "max_depth": {"type": "integer", "description": "可选：调用链展开深度上限（1-4，默认 2）"},
+                    "max_nodes": {"type": "integer", "description": "可选：返回节点数量上限（1-40，默认 30）"},
+                },
+                "required": ["symbol_name"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "locate_symbol_definition",
+            "description": "直接定位代码符号的定义，返回包含注解的方法体片段。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "symbol_name": {"type": "string", "description": "类名.方法名、方法名、类名或 MyBatis SQL id"},
+                    "repo_id": {"type": "integer", "description": "限定搜索的目标仓库 ID"},
+                    "max_definitions": {"type": "integer", "description": "返回定义数量上限"},
+                    "body_lines": {"type": "integer", "description": "返回定义正文的行数上限"},
+                },
+                "required": ["symbol_name"],
                 "additionalProperties": False,
             },
         },
@@ -137,63 +184,16 @@ CODE_CHAT_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "locate_symbol_definition",
-            "description": "直接定位代码符号的定义，返回包含注解的方法体片段。",
+            "name": "search_code_symbol",
+            "description": "兜底全文符号检索（优先使用表血缘、调用图或符号定义定位）；优先输入英文类名、方法名、表名或错误码，禁止连续重复搜索中文报错原文。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "symbol_name": {"type": "string", "description": "类名.方法名、方法名、类名或 MyBatis SQL id"},
-                    "repo_id": {"type": "integer", "description": "限定搜索的目标仓库 ID"},
-                    "max_definitions": {"type": "integer", "description": "返回定义数量上限"},
-                    "body_lines": {"type": "integer", "description": "返回定义正文的行数上限"},
+                    "query": {"type": "string", "description": "要搜索的符号名、函数名、类名或关键词"},
+                    "repo_id": {"type": "integer", "description": "可选：限定搜索的目标仓库 ID"},
+                    "max_results": {"type": "integer", "description": "可选：返回匹配条数上限"},
                 },
-                "required": ["symbol_name"],
-                "additionalProperties": False,
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "trace_table_code_lineage",
-            "description": "沿代码图谱中的表引用（table_refs）与调用边（call_edges）反向追踪数据库表的读写代码血缘路径。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "table_name": {"type": "string", "description": "要追踪血缘的数据库表名或逻辑表名"},
-                    "rw_mode": {
-                        "type": "string",
-                        "enum": ["all", "read", "write"],
-                        "description": "可选：读写模式过滤（all 全部 / read 仅读 / write 仅写，默认 all）",
-                    },
-                    "repo_id": {"type": "integer", "description": "可选：限定查询的目标仓库 ID"},
-                    "max_depth": {"type": "integer", "description": "可选：沿调用链向上追溯的最大深度（1-4，默认 3）"},
-                    "max_paths": {"type": "integer", "description": "可选：返回血缘路径数量上限（1-20，默认 15）"},
-                },
-                "required": ["table_name"],
-                "additionalProperties": False,
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "query_call_graph",
-            "description": "基于代码图谱查询指定代码符号的上下游调用链关系图（支持入度、出度或双向 BFS 展开）。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "symbol_name": {"type": "string", "description": "目标方法名、类名.方法名或全限定符号名"},
-                    "direction": {
-                        "type": "string",
-                        "enum": ["both", "in", "out"],
-                        "description": "可选：调用方向（both 上下游 / in 上游调用方 / out 下游被调方，默认 both）",
-                    },
-                    "repo_id": {"type": "integer", "description": "可选：限定查询的目标仓库 ID"},
-                    "max_depth": {"type": "integer", "description": "可选：调用链展开深度上限（1-4，默认 2）"},
-                    "max_nodes": {"type": "integer", "description": "可选：返回节点数量上限（1-40，默认 30）"},
-                },
-                "required": ["symbol_name"],
+                "required": ["query"],
                 "additionalProperties": False,
             },
         },

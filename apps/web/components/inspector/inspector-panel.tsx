@@ -402,13 +402,28 @@ export function InspectorPanel({
     () => (focus ? `${focus.index}:${focus.items.map((item) => `${item.index}:${item.chunk_id}`).join("|")}` : ""),
     [focus],
   );
-  const [panel, setPanel] = useState<{ token: string; tab: string; picked: number | null }>({
-    token: "",
+  /** 引用集合指纹（不含 index），用于区分「同轮异步增补」与「新消息/新聚焦」 */
+  const citationSetKey = useMemo(
+    () =>
+      focus && focus.items.length > 0
+        ? focus.items.map((item) => `${item.index}:${item.chunk_id}`).join("|")
+        : null,
+    [focus],
+  );
+  const [panel, setPanel] = useState<{
+    token: string | null;
+    tab: string;
+    picked: number | null;
+    manualTab: string | null;
+  }>({
+    token: null,
     tab: "snapshot",
     picked: null,
+    manualTab: null,
   });
   const [chunkState, setChunkState] = useState<ChunkState>({ status: "idle" });
   const itemRefs = useRef<Record<number, HTMLButtonElement | null>>({});
+  const prevCitationSetKeyRef = useRef<string | null>(null);
 
   const items = focus?.items ?? [];
   const selectedIndex =
@@ -419,6 +434,28 @@ export function InspectorPanel({
     if (selectedIndex == null) return;
     itemRefs.current[selectedIndex]?.scrollIntoView({ block: "nearest" });
   }, [selectedIndex]);
+
+  // 切换到另一条新消息 / 新的非空引用聚焦时清除手动页签；同轮引用集合增补则保留
+  useEffect(() => {
+    const prev = prevCitationSetKeyRef.current;
+    prevCitationSetKeyRef.current = citationSetKey;
+    if (citationSetKey === null) return;
+    if (prev !== null) {
+      const prevParts = new Set(prev.split("|"));
+      const nextParts = new Set(citationSetKey.split("|"));
+      let grownOrSame = true;
+      for (const part of prevParts) {
+        if (!nextParts.has(part)) {
+          grownOrSame = false;
+          break;
+        }
+      }
+      if (grownOrSame) return;
+    }
+    setPanel((current) =>
+      current.manualTab !== null ? { ...current, manualTab: null, token: null } : current,
+    );
+  }, [citationSetKey]);
 
   useEffect(() => {
     if (!active || mode !== "real") return;
@@ -479,15 +516,16 @@ export function InspectorPanel({
   const showRealEmptyHint = isRealSourceWorkspace && !hasDatasourceQueries && !hasV1Data;
   const role = user?.role ?? "operator";
   const hasCitations = items.length > 0;
-  const hasBusinessOverview = hasDatasourceQueries || hasV1Data || showRealEmptyHint;
-  // 无引用但有业务速览数据时默认切到「业务速览」
-  const autoTab = hasCitations ? "citation" : hasBusinessOverview ? "snapshot" : focus ? "citation" : "snapshot";
-  const tab = panel.token === focusToken ? panel.tab : autoTab;
+  // 无规则引用时稳定停在「业务速览」，不因 focus 对象存在而回退到原文页
+  const autoTab = hasCitations ? "citation" : "snapshot";
+  const tab = panel.manualTab ?? (panel.token === focusToken ? panel.tab : autoTab);
 
   return (
     <TabGroup
       value={tab}
-      onValueChange={(next) => setPanel({ token: focusToken, tab: next, picked: selectedIndex })}
+      onValueChange={(next) =>
+        setPanel({ token: focusToken, tab: next, picked: selectedIndex, manualTab: next })
+      }
       tabs={[
         { value: "citation", label: "原文引用" },
         { value: "snapshot", label: "业务速览" },
@@ -510,7 +548,14 @@ export function InspectorPanel({
                         itemRefs.current[item.index] = node;
                       }}
                       className={cn("src w-full text-left", hit && "hit")}
-                      onClick={() => setPanel({ token: focusToken, tab: "citation", picked: item.index })}
+                      onClick={() =>
+                        setPanel({
+                          token: focusToken,
+                          tab: "citation",
+                          picked: item.index,
+                          manualTab: panel.manualTab,
+                        })
+                      }
                     >
                       <b>
                         <span>{item.index}</span>

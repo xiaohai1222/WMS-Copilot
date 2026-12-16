@@ -48,6 +48,7 @@ from wms_agent.graph.guards import (
     _resolve_bound_tenants,
     detect_route_intent,
     detect_wants_ticket_action,
+    is_code_flow_query,
     is_followup_live_query,
     merge_conversation_slots,
     should_bypass_l1_short_circuit,
@@ -353,6 +354,18 @@ async def router_node(
             query = f"{prev_query}（追问：{query}）"
 
     route_intent = detect_route_intent(query)
+    if (
+        route_intent == "rule_only"
+        and role in ("admin", "developer", "support")
+        and is_code_flow_query(query)
+        and state.get("workspace_id") is not None
+    ):
+        has_active_repo = await db.fetch_one(
+            "SELECT 1 FROM workspace_repos WHERE workspace_id = %s AND is_active = TRUE LIMIT 1",
+            (state.get("workspace_id"),),
+        )
+        if has_active_repo:
+            route_intent = "ops_diagnose"
     wants_action = detect_wants_ticket_action(query)
     missing_tenant_prompt = _check_missing_tenant_prompt(
         query=query,
@@ -430,8 +443,22 @@ async def diagnose_agent_node(
     read_schemas = await mcp_client.list_read_only_tool_schemas()
     workspace_id = state.get("workspace_id")
     scope_context = state.get("data_scope")
+    role = (config.get("metadata") or {}).get("user_role", state.get("user_role"))
+    can_access_code = role in ("admin", "developer", "support")
+    code_only_mode = (
+        can_access_code
+        and is_code_flow_query(query)
+        and not _BUSINESS_ENTITY_RE.search(query)
+        and not _REAL_ORDER_NO_RE.search(query)
+        and not _EXPLICIT_TENANT_RE.search(query)
+    )
     datasources: dict[int, dict[str, Any]] = {}
-    if workspace_id is not None and state.get("user_id") is not None and scope_context is not None:
+    if (
+        not code_only_mode
+        and workspace_id is not None
+        and state.get("user_id") is not None
+        and scope_context is not None
+    ):
         rows = await db.fetch_all(
             """
             SELECT id, name, engine, max_rows, sharding_rules FROM workspace_datasources
@@ -451,8 +478,12 @@ async def diagnose_agent_node(
             }
             for row in rows
         }
-    role = (config.get("metadata") or {}).get("user_role", state.get("user_role"))
-    can_access_code = role in ("admin", "developer", "support")
+        if not is_demo_query:
+            datasources = {
+                k: v
+                for k, v in datasources.items()
+                if "demo" not in str(v.get("name") or "").lower()
+            }
     repos: dict[int, dict[str, Any]] = {}
     if can_access_code and workspace_id is not None:
         repo_rows = await db.fetch_all(
@@ -486,7 +517,8 @@ async def diagnose_agent_node(
         system_prompt += (
             "\n\n【当前工作区已启用的数据源】\n"
             + json.dumps(datasources_for_prompt, ensure_ascii=False)
-            + "\n工作区业务数据优先从适用的数据源查证。先查看表和字段，再用对应数据库方言编写只读 SELECT。"
+            + "\n严禁使用 `SELECT *`（必须显式列出必要字段，避免触发 `G2_SELECT_STAR`）。"
+            "\n工作区业务数据优先从适用的数据源查证。先查看表和字段，再用对应数据库方言编写只读 SELECT。"
             "SQL 中的 `LIMIT` 严禁超过对应数据源的 `max_rows` 上限（建议默认 `LIMIT 10~20`），避免触发 `G2_LIMIT_EXCEEDED`。"
             "按分表规则及其中的 scope_rules，在每个相关表上添加账号范围的精确过滤条件。"
             "\n【分表与查表规则】"
@@ -538,14 +570,16 @@ async def diagnose_agent_node(
             "切片返回 has_more=true 时按 next_start_line 连续翻页，留意多数据源切换注解（如 @DS）、AOP 切面、事务与拦截器。"
             "综合核查五类根因：代码逻辑、外部入参异常、服务重启导致状态悬挂、Redis 或本地缓存脏数据、"
             "异步队列积压或多数据源切库。无证据不得归咎于代码缺陷。"
-            "\n【代码定位硬约束】日志 title 是代码写死的文案，content 往往由拼接生成，不要搜 content 片段。"
-            "先用日志 title 原文（如「保存订单信息成功」）调用 search_code_symbol，命中后用 read_code_slice 读上下文，"
-            "再用 locate_symbol_definition 跟进被调方法（如 calculateFrozenBill）。没有 title 或未命中时，"
-            "必须优先从真实表名、核心字段名、英文类名/方法名、接口路径、错误码/状态值切入，"
-            "按上述工具优先级沿调用链追踪；"
-            "连续 2 次搜索返回空结果时必须立即切换搜索维度（表名 → 方法名 → 目录/文件名），严禁原地重复搜同类中文耗尽步数。"
+            "\n【代码定位硬约束】日志 title 是代码写死的文案，content 往往由拼接生成，严禁原地连搜中文报错文案。"
+            "\n按输入条件选工具："
+            "① 有单号/业务异常时，先查库或日志拿到真实表名/字段，再调用 `trace_table_code_lineage`、`query_call_graph` 或 `locate_symbol_definition`；"
+            "② 纯问流程且暂无表名时，可先用模块名或英文入口关键词定位；"
+            "③ 连续 2 次搜索返回空结果时必须立即切换搜索维度（真实表名 → 英文类名/方法名 → 接口路径/错误码），严禁原地重复搜同类中文耗尽步数。"
         )
-        read_schemas = [*read_schemas, *CODE_CHAT_TOOL_SCHEMAS]
+        if code_only_mode:
+            read_schemas = [*CODE_CHAT_TOOL_SCHEMAS]
+        else:
+            read_schemas = [*read_schemas, *CODE_CHAT_TOOL_SCHEMAS]
     llm = _build_llm(streaming=False, temperature=0.0, max_tokens=1024).bind_tools(read_schemas)
 
     allowed_tenants = list(state.get("allowed_tenants") or [])
@@ -690,6 +724,7 @@ async def diagnose_agent_node(
     else:
         max_steps = 4
     sql_repair_count = 0
+    consecutive_empty_code_searches = 0
     for _step in range(max_steps):
         remaining = soft_deadline - time.monotonic()
         if remaining <= 1.0:
@@ -743,8 +778,23 @@ async def diagnose_agent_node(
             )
 
         # 2. 并发执行本轮所有只读 MCP 工具调用，消除多工具串行 RTT 叠加（保留已完成结果，仅对未完成项补发超时）
+        async def _short_circuit_empty_search() -> tuple[dict[str, Any], int]:
+            return {
+                "ok": False,
+                "error_code": "EMPTY_SEARCH_SWITCH_REQUIRED",
+                "message": "已连续多次中文搜索无命中，本次拦截以保留排查步数，请改用表名、英文类名/方法名或查库获取线索。",
+            }, 1
+
         tool_tasks = [
-            asyncio.create_task(_exec_read_tool(tool_name, tool_args))
+            asyncio.create_task(
+                _short_circuit_empty_search()
+                if (
+                    consecutive_empty_code_searches >= 2
+                    and tool_name == "search_code_symbol"
+                    and re.search(r"[\u4e00-\u9fff]", str(tool_args.get("query") or ""))
+                )
+                else _exec_read_tool(tool_name, tool_args)
+            )
             for _, tool_name, tool_args in prepared_calls
         ]
         done_tasks, pending_tasks = await asyncio.wait(
@@ -829,6 +879,21 @@ async def diagnose_agent_node(
 
             tool_content = _compact_tool_message(summary)
             if (
+                tool_name == "search_code_symbol"
+                and isinstance(summary, dict)
+                and summary.get("ok") is not False
+                and (not summary.get("matches") or summary.get("found") is False)
+            ):
+                consecutive_empty_code_searches += 1
+                if consecutive_empty_code_searches == 2:
+                    tool_content += (
+                        "\n\n【系统硬提醒】连续 2 次符号搜索均无命中，禁止继续搜索中文文案，"
+                        "请立即改用真实表名/英文符号调用 `trace_table_code_lineage`、`query_call_graph`、"
+                        "`locate_symbol_definition` 或先查业务库/日志。"
+                    )
+            elif isinstance(summary, dict) and summary.get("error_code") != "EMPTY_SEARCH_SWITCH_REQUIRED":
+                consecutive_empty_code_searches = 0
+            if (
                 tool_name == "safe_readonly_query"
                 and isinstance(summary, dict)
                 and summary.get("ok") is False
@@ -841,7 +906,7 @@ async def diagnose_agent_node(
                     "PERMISSION_DENIED",
                 }
                 is_repairable = not is_denied and (
-                    err_code == "G2_LIMIT_EXCEEDED"
+                    err_code in ("G2_LIMIT_EXCEEDED", "G2_SELECT_STAR")
                     or any(k in err_code for k in ("UNKNOWN_COLUMN", "NO_SUCH_TABLE", "SHARD", "SCOPE"))
                     or any(
                         k in err_msg
@@ -1622,14 +1687,33 @@ async def synthesize_node(
             tool_facts["订单排查结论"] = sanitize_playbook_for_operator(
                 order_context["playbook_result"]
             )
-    evidence_payload = {
+    ds_evidences = [
+        ev for ev in (order_context.get("datasource_evidences") or [])
+        if isinstance(ev, dict) and isinstance(ev.get("summary"), dict)
+    ]
+    if not ds_evidences:
+        datasource_query_status = "not_run"
+    elif all(ev["summary"].get("ok") is not True for ev in ds_evidences):
+        datasource_query_status = "all_failed"
+    elif any(ev["summary"].get("ok") is not True for ev in ds_evidences):
+        datasource_query_status = "partial_failed"
+    else:
+        datasource_query_status = "ok"
+
+    evidence_payload: dict[str, Any] = {
         "user_query": state["user_query"],
         "route_intent": state.get("route_intent"),
         "wants_ticket_action": state.get("wants_ticket_action", False),
+        "datasource_query_status": datasource_query_status,
         "mcp_tool_facts": tool_facts,
         "approval_decision": state.get("approval_decision"),
         "ticket_execution_result": state.get("execution_result"),
     }
+    if datasource_query_status == "all_failed":
+        evidence_payload["system_notice"] = (
+            "本轮数据库查询全部因安全护栏或执行异常未成功，尚未核实单据是否存在，"
+            "严禁归因为单号或服务商编号录入有误。"
+        )
 
     user_prompt = (
         "## 一、用户问题与系统排查事实（JSON）\n"

@@ -84,7 +84,20 @@ def _scan_source_files(root: Path, ignore_patterns: list[str]) -> list[tuple[str
             if d not in _SKIP_DIRS and not _matches_ignore(d, d, ignore_patterns)
         ]
         for fname in filenames:
-            if not (fname.endswith(".java") or fname.endswith(".xml")):
+            if not (
+                fname.endswith(".java")
+                or fname.endswith(".xml")
+                or fname.endswith(".vue")
+                or fname.endswith(".js")
+            ):
+                continue
+            if (
+                fname.endswith(".min.js")
+                or fname.endswith(".bundle.js")
+                or (fname.startswith("chunk-") and fname.endswith(".js"))
+                or (fname.startswith("app.") and fname != "app.js" and fname.endswith(".js"))
+                or fname.endswith(".map")
+            ):
                 continue
             if _is_sensitive_file(fname):
                 continue
@@ -101,6 +114,9 @@ def _parse_single_file(task: tuple[str, str]) -> dict[str, Any]:
     try:
         if rel_path.endswith(".java"):
             return parse_java_file(full_path, rel_path)
+        if rel_path.endswith(".vue") or rel_path.endswith(".js"):
+            from wms_mcp.tools.code_graph.vue_js_parser import parse_vue_js_file
+            return parse_vue_js_file(full_path, rel_path)
         return parse_mybatis_file(full_path, rel_path)
     except Exception as exc:
         return {"ok": False, "error": str(exc), "rel_path": rel_path}
@@ -286,18 +302,25 @@ async def build_repo_code_graph(
 
         parsed_files = 0
         parse_errors: list[dict[str, str]] = []
+        lang_counts: dict[str, dict[str, int]] = {}
         symbols_rows: list[tuple[Any, ...]] = []
         call_edge_rows: list[tuple[Any, ...]] = []
         table_ref_rows: list[tuple[Any, ...]] = []
         implements_map: dict[str, list[tuple[str, str]]] = {}
 
-        for res in parsed_results:
+        for (_full_path, rel_p), res in zip(files, parsed_results):
+            ext = Path(rel_p).suffix.lstrip(".").lower()
+            if ext in ("java", "xml", "vue", "js"):
+                stat = lang_counts.setdefault(ext, {"total": 0, "parsed": 0})
+                stat["total"] += 1
             if not res.get("ok"):
                 parse_errors.append(
                     {"rel_path": _relative_path(res.get("rel_path", "")), "error": "源码解析失败"}
                 )
                 continue
             parsed_files += 1
+            if ext in lang_counts:
+                lang_counts[ext]["parsed"] += 1
             for sym in res.get("symbols", []):
                 anns = sym.get("annotations", "")
                 if isinstance(anns, list):
@@ -365,6 +388,18 @@ async def build_repo_code_graph(
         call_edge_rows.extend(impl_extra_edges)
 
         parsed_ratio = (parsed_files / total_files) if total_files > 0 else 1.0
+        lang_stats: dict[str, dict[str, Any]] = {
+            lang: {
+                "total": counts["total"],
+                "parsed": counts["parsed"],
+                "ratio": round(counts["parsed"] / counts["total"], 4) if counts["total"] > 0 else 1.0,
+            }
+            for lang, counts in lang_counts.items()
+        }
+        lang_low_ratio = any(
+            stat["total"] >= 10 and stat["ratio"] < 0.70
+            for stat in lang_stats.values()
+        )
         ts_ms = int(time.time() * 1000)
         prefix = f"ws_{workspace_id}_repo_{repo_id}"
         sqlite_path = base_dir / f"{prefix}.v{ts_ms}.sqlite"
@@ -395,6 +430,7 @@ async def build_repo_code_graph(
                     ("total_files", str(total_files)),
                     ("parsed_files", str(parsed_files)),
                     ("parsed_ratio", f"{parsed_ratio:.4f}"),
+                    ("lang_stats", json.dumps(lang_stats, ensure_ascii=False)),
                 ]
                 conn.executemany("INSERT OR REPLACE INTO graph_meta(key, value) VALUES (?, ?)", meta_items)
                 conn.commit()
@@ -407,7 +443,7 @@ async def build_repo_code_graph(
             quick_check = await asyncio.to_thread(_write_sqlite)
         except sqlite3.DatabaseError:
             quick_check = "corrupted"
-        if quick_check.lower() != "ok" or (total_files > 0 and parsed_ratio < 0.70):
+        if quick_check.lower() != "ok" or (total_files > 0 and parsed_ratio < 0.70) or lang_low_ratio:
             try:
                 sqlite_path.unlink(missing_ok=True)
             except OSError:
@@ -417,6 +453,7 @@ async def build_repo_code_graph(
                 "preserved_previous": True,
                 **({"graph_status": "corrupted"} if quick_check.lower() != "ok" else {}),
                 "parsed_ratio": round(parsed_ratio, 4),
+                "lang_stats": lang_stats,
                 "parse_errors": parse_errors,
             }
 
@@ -434,6 +471,7 @@ async def build_repo_code_graph(
             "total_files": total_files,
             "parsed_files": parsed_files,
             "parsed_ratio": round(parsed_ratio, 4),
+            "lang_stats": lang_stats,
             "symbols_count": len(symbols_rows),
             "call_edges_count": len(call_edge_rows),
             "table_refs_count": len(table_ref_rows),
@@ -464,6 +502,7 @@ async def query_symbol_from_graph(
 
     limit = max(1, min(int(max_definitions), 50))
     definitions: list[dict[str, Any]] = []
+    seen_defs: set[tuple[int, str, int]] = set()
     for rid, db_path in db_files:
         try:
             with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
@@ -474,7 +513,23 @@ async def query_symbol_from_graph(
                     (symbol_name, symbol_name, f"%.{symbol_name}", limit),
                 ).fetchall()
                 for r in rows:
-                    definitions.append({"repo_id": rid, **dict(r), "rel_path": _relative_path(r["rel_path"])})
+                    key = (rid, str(r["fq_name"] or ""), int(r["start_line"] or 0))
+                    if key not in seen_defs:
+                        seen_defs.add(key)
+                        definitions.append({"repo_id": rid, **dict(r), "rel_path": _relative_path(r["rel_path"])})
+                if len(definitions) < limit:
+                    remain = limit - len(definitions)
+                    escaped_kw = symbol_name.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                    action_rows = conn.execute(
+                        "SELECT fq_name, class_name, symbol_name, kind, rel_path, start_line, end_line, annotations, signature "
+                        "FROM symbols WHERE kind = 'template_action' AND annotations LIKE ? ESCAPE '\\' LIMIT ?",
+                        (f"%{escaped_kw}%", remain),
+                    ).fetchall()
+                    for r in action_rows:
+                        key = (rid, str(r["fq_name"] or ""), int(r["start_line"] or 0))
+                        if key not in seen_defs:
+                            seen_defs.add(key)
+                            definitions.append({"repo_id": rid, **dict(r), "rel_path": _relative_path(r["rel_path"])})
         except sqlite3.DatabaseError:
             return {"ok": False, "graph_status": "corrupted", "definitions": []}
         if len(definitions) >= limit:
@@ -596,65 +651,100 @@ async def query_call_graph(
     if not db_files:
         return {"ok": True, "graph_status": "not_built", "nodes": [], "edges": []}
 
+    from wms_mcp.tools.code_graph.http_bridge import find_http_bridge_targets
+
     depth_limit = max(1, min(int(max_depth), 4))
     node_limit = max(1, min(int(max_nodes), 40))
     nodes: list[str] = []
     edges: list[dict[str, Any]] = []
     seen_nodes: set[str] = set()
+    seen_edges: set[tuple[str, str, int]] = set()
 
-    for rid, db_path in db_files:
-        try:
-            with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
-                conn.row_factory = sqlite3.Row
-                seed_rows = conn.execute(
-                    "SELECT DISTINCT fq_name FROM symbols WHERE symbol_name = ? OR fq_name = ? OR fq_name LIKE ? LIMIT 5",
-                    (symbol_name, symbol_name, f"%.{symbol_name}"),
-                ).fetchall()
-                seeds = [r["fq_name"] for r in seed_rows] or [symbol_name]
+    def _add_edge(edge_dict: dict[str, Any]) -> None:
+        ek = (str(edge_dict.get("from", "")), str(edge_dict.get("to", "")), int(edge_dict.get("repo_id", 0)))
+        if ek not in seen_edges:
+            seen_edges.add(ek)
+            edges.append(edge_dict)
 
-                for seed in seeds:
-                    if len(seen_nodes) >= node_limit:
-                        break
-                    queue: deque[tuple[str, int]] = deque([(seed, 0)])
-                    if seed not in seen_nodes:
-                        seen_nodes.add(seed)
-                        nodes.append(seed)
+    conns: list[tuple[int, sqlite3.Connection]] = []
+    try:
+        for rid, db_path in db_files:
+            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+            conn.row_factory = sqlite3.Row
+            conns.append((rid, conn))
 
-                    while queue and len(seen_nodes) < node_limit:
-                        curr, depth = queue.popleft()
-                        if depth >= depth_limit:
-                            continue
-                        short_curr = curr.rsplit(".", 1)[-1]
+        seeds: list[str] = []
+        for _rid, conn in conns:
+            seed_rows = conn.execute(
+                "SELECT DISTINCT fq_name FROM symbols WHERE symbol_name = ? OR fq_name = ? OR fq_name LIKE ? LIMIT 5",
+                (symbol_name, symbol_name, f"%.{symbol_name}"),
+            ).fetchall()
+            for r in seed_rows:
+                fq = r["fq_name"]
+                if fq not in seeds:
+                    seeds.append(fq)
+        if not seeds:
+            seeds = [symbol_name]
 
-                        if direction in ("out", "both"):
-                            out_rows = conn.execute(
-                                "SELECT caller_fq, callee_name, callee_fq_hint, edge_kind, confidence "
-                                "FROM call_edges WHERE caller_fq = ?",
-                                (curr,),
-                            ).fetchall()
-                            for r in out_rows:
-                                target = r["callee_fq_hint"] or r["callee_name"]
-                                edges.append({"repo_id": rid, "from": curr, "to": target, "confidence": r["confidence"]})
-                                if target not in seen_nodes and len(seen_nodes) < node_limit:
-                                    seen_nodes.add(target)
-                                    nodes.append(target)
-                                    queue.append((target, depth + 1))
+        queue: deque[tuple[str, int]] = deque()
+        for seed in seeds:
+            if len(seen_nodes) >= node_limit:
+                break
+            if seed not in seen_nodes:
+                seen_nodes.add(seed)
+                nodes.append(seed)
+                queue.append((seed, 0))
 
-                        if direction in ("in", "both"):
-                            in_rows = conn.execute(
-                                "SELECT caller_fq, callee_name, callee_fq_hint, edge_kind, confidence "
-                                "FROM call_edges WHERE callee_fq_hint = ? OR callee_name = ?",
-                                (curr, short_curr),
-                            ).fetchall()
-                            for r in in_rows:
-                                caller = r["caller_fq"]
-                                edges.append({"repo_id": rid, "from": caller, "to": curr, "confidence": r["confidence"]})
-                                if caller not in seen_nodes and len(seen_nodes) < node_limit:
-                                    seen_nodes.add(caller)
-                                    nodes.append(caller)
-                                    queue.append((caller, depth + 1))
-        except sqlite3.DatabaseError:
-            return {"ok": False, "graph_status": "corrupted", "nodes": [], "edges": []}
+        while queue and len(seen_nodes) < node_limit:
+            curr, depth = queue.popleft()
+            if depth >= depth_limit:
+                continue
+            short_curr = curr.rsplit(".", 1)[-1]
+
+            for rid, conn in conns:
+                if direction in ("out", "both"):
+                    out_rows = conn.execute(
+                        "SELECT caller_fq, callee_name, callee_fq_hint, edge_kind, confidence "
+                        "FROM call_edges WHERE caller_fq = ?",
+                        (curr,),
+                    ).fetchall()
+                    for r in out_rows:
+                        target = r["callee_fq_hint"] or r["callee_name"]
+                        _add_edge({"repo_id": rid, "from": curr, "to": target, "confidence": r["confidence"]})
+                        if target not in seen_nodes and len(seen_nodes) < node_limit:
+                            seen_nodes.add(target)
+                            nodes.append(target)
+                            queue.append((target, depth + 1))
+
+                if direction in ("in", "both"):
+                    in_rows = conn.execute(
+                        "SELECT caller_fq, callee_name, callee_fq_hint, edge_kind, confidence "
+                        "FROM call_edges WHERE callee_fq_hint = ? OR callee_name = ?",
+                        (curr, short_curr),
+                    ).fetchall()
+                    for r in in_rows:
+                        caller = r["caller_fq"]
+                        _add_edge({"repo_id": rid, "from": caller, "to": curr, "confidence": r["confidence"]})
+                        if caller not in seen_nodes and len(seen_nodes) < node_limit:
+                            seen_nodes.add(caller)
+                            nodes.append(caller)
+                            queue.append((caller, depth + 1))
+
+            for b_edge in find_http_bridge_targets(db_files, curr, direction):
+                _add_edge(b_edge)
+                neighbor = b_edge["to"] if b_edge.get("from") == curr else b_edge.get("from", "")
+                if neighbor and neighbor not in seen_nodes and len(seen_nodes) < node_limit:
+                    seen_nodes.add(neighbor)
+                    nodes.append(neighbor)
+                    queue.append((neighbor, depth + 1))
+    except sqlite3.DatabaseError:
+        return {"ok": False, "graph_status": "corrupted", "nodes": [], "edges": []}
+    finally:
+        for _rid, conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     return {
         "ok": True,

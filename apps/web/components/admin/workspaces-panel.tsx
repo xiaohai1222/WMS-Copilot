@@ -150,7 +150,6 @@ export function WorkspacesPanel() {
                     <p className="mt-0.5 text-sm font-medium text-ink">{ws.datasource_count}</p>
                   </div>
                 </div>
-                <p className="mt-2 text-[11px] text-faint">Phase 2.3 开放代码仓库与多数据源配置</p>
                 <div className="mt-3 flex gap-1">
                   <Button type="button" size="sm" variant="outline" onClick={() => void onRename(ws)}>
                     编辑

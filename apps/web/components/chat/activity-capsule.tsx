@@ -79,8 +79,8 @@ export function ActivityCapsule({
       compactLabel = actionsText ? `核查未成功：${actionsText}` : "业务核查未成功";
     } else if (failedCount > 0) {
       compactLabel = actionsText
-        ? `已核对：${actionsText}（含失败记录）`
-        : "已完成业务核查（含失败记录）";
+        ? `已核对：${actionsText}（部分查询未完成）`
+        : "已完成业务核查（部分查询未完成）";
     } else if (emptyCount > 0) {
       compactLabel = actionsText
         ? `已核对：${actionsText}（含未命中记录）`
