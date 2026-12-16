@@ -1,48 +1,48 @@
-# WMS-Copilot 跨机交接文档（2026-12-15 深夜 · 准备次日公司实测）
+# WMS-Copilot 跨机交接文档（2026-12-16 下午 · 公司实测问题定位完毕）
 
 ## 一、当前分支与最新基线
-- **当前分支**：`feat/rca-engine-refactor`
-- **2026-12-15 公司白班基线**（已合入并验证）：
-  - 任务 A + B：前端连续同类工具调用折叠、客服视图提示词收口、诊断软超时与 A0 观测修复、`order_playbook.py` 降级加固、`AGENTS.md` 串行双审持久化。
-  - 数据层四支柱重构：MCP 两阶段 Schema 检索与 `export_datasource_catalog`、PG `008_datasource_semantic_catalog` 增量同步与混合召回、`conversation_slots` 多轮槽位继承、SQL 护栏自愈（已在公司 6 库实跑同步 **3,558 张逻辑表**）。
-  - B1-1 AST 代码图谱底座：`tree-sitter-java` + `code_graph/` 四表 SQLite 图谱与原子指针切换（已在公司 `wms-api` 实跑建图）。
-- **2026-12-15 家庭晚班已完成并验证通过的 4 块成果**：
-  1. **规则与手册重构**：
-     - `AGENTS.md` 瘦身至 8.2KB（补齐 Git 保护、DB 迁移/审计、接管前停机核查、定向复审、实证交付红线）；
-     - 新增按需手册 `docs/agent_playbook.md`，同步 `.agent-hub/bin/agy_hook.py` PreInvocation 心跳；
-     - `test_agy_hook.py` **10/10 passed**，Codex 终审通过。
-  2. **Wave 1（Phase 2.3 B1-2 AST 代码图谱全链路接线，8 路并发）**：
-     - MCP 侧：`store.py` 活跃仓过滤与损坏容错、`code_explorer.py` `locate_symbol_definition` 图谱优先+旧版回退、`server.py` 暴露 3 个图谱工具；
-     - Agent 侧：`mcp_client.py` 工具白名单与 180s 建图超时、`nodes.py` 读码提示词优先走图谱（含动态分表 `${ordertables}` 提示）、`routes_resources.py` 管理员建图 API；
-     - 前后端：`app.py` 与 `tool-call-card.tsx` 工具中文标签与空结果/状态判定；
-     - 验收：`test_code_graph.py` **5/5**、`test_graph_and_api.py` **32/32**、`tsc`/`eslint`、Codex 终审与定向复审全通过。
-  3. **Wave 2（Phase 2.4 双视角 `dev_handoff` 研发交接单，6 路并发）**：
-     - 后端：`state.py` + `handoff.py`（路径/凭证脱敏、严格要求异常数据才标记 `root_cause_confirmed`、生成可复制 Markdown）、`nodes.py` 与 `app.py` SSE/历史接口双重角色白名单隔离（`support`/`developer`/`admin` 可见，`operator` 零暴露）；
-     - 前端：`types.ts`、`use-workbench.ts`、`dev-handoff-card.tsx`、`message-list.tsx`（去 AI 味 B 端折叠卡片 + 一键复制 + F5 回放持久化）；
-     - 验收：`test_role_views_and_tenant_guard.py` + `test_graph_and_api.py` **58/58**、`tsc`/`eslint`、Codex 终审及阻断项修复复验通过。
-  4. **Wave 3（本地落地与大纲同步）**：
-     - 家里已补齐 `tree-sitter` 依赖、校验 `008` 迁移、对 `wms-api接口` 实跑建图成功、重启并探活 `mcp`/`agent`/`web`（HTTP 200），同步更新 `docs/04_V2_AI执行大纲与阶段任务清单.md`。
+- **当前分支**：`feat/rca-engine-refactor`（最新提交 `6d5acf4`）
+- **今日公司实测状态**：已完成 5 步分步人工亲测，并逐一定位全部核心根因；**本次未修改任何代码**，全部修复留待今晚回家统一处理。
 
 ---
 
-## 二、明天到公司电脑无缝衔接（3 步）
-1. `git pull --ff-only` 拉取最新 `feat/rca-engine-refactor`（公司白天已装 `tree-sitter-java`、已跑 6 库目录同步和 `wms-api` 建图，无需重装）。
-2. 重启核心服务使新代码生效：`node dev-control/manager.cjs restart mcp`、`node dev-control/manager.cjs restart agent`、`node dev-control/manager.cjs restart web`，确认 `8101`/`8100`/`3001` 探活返回 `200`。
-3. 如需给公司其他 Java 仓补建代码图谱，直接调用管理端建图接口 `POST /api/admin/workspaces/{workspace_id}/repos/{repo_id}/build-graph`。
+## 二、今日实测发现的问题与已确认根因（按优先级排序）
+
+### P0（阻断核心能力）
+1. **P0-1｜研发交接卡在客服/研发页面均不显示（多 Agent 拆单漏接缝）**
+   - **根因**：后端已正常生成并推送 `dev_handoff` 事件，但前端流式事件解析白名单 `apps/web/lib/sse/parse.ts` 中的 `EVENT_NAMES` 漏加 `"dev_handoff"`，导致前端收到后直接静默丢弃。
+   - **修复方向**：补齐 `"dev_handoff"`，并将 `EVENT_NAMES` 改为 `Record<SseEventName, true>` 编译期强穷举校验；同时复验 F5 刷新后历史对话的卡片还原。
+2. **P0-2｜研发问“整体业务流程”被老规则路由截胡，未走代码图谱**
+   - **根因**：`apps/agent/src/wms_agent/graph/guards.py` 中的 `detect_route_intent` 将“订单创建到估算费用的整体业务流程是怎么走的？”判为 `rule_only`，工作区未配规则文档时直接结束，压根没进入代码图谱/读码节点。
+   - **修复方向**：工作区已挂载代码仓库且用户询问业务流程/调用链/系统逻辑时，即使无规则文档也放行进入代码图谱与读码链路。
+3. **P0-3｜读码依然先连搜中文报错原文耗光步数 + 其余 6 仓未建 AST 图谱**
+   - **根因**：`apps/agent/src/wms_agent/graph/nodes.py` 提示词仍诱导先搜中文报错原文，且 `CODE_CHAT_TOOL_SCHEMAS` 首位仍是 `search_code_symbol`，导致模型一上来连搜 4~5 次中文（0 命中、耗时 ~20s），耗光步数后没额度再去查真实订单库；此外 `data/code_graphs` 目前仅建了 `ws_1_repo_2`（`wms-api`），其余 6 仓（含前端 `wms-web`）尚未建图。
+   - **修复方向**：调整提示词与工具顺序，强制优先「查真实库拿事实 → 表血缘 / 方法调用图 / 英文符号定位」，并对“连续 2 次空结果”做硬切换拦截；同时为其余可用仓库补建 AST 图谱。
+
+### P1（体验与脱敏红线）
+4. **P1-1｜客服页撞 SQL 护栏、错误归因且平铺暴露底层错误码**
+   - **根因**：当前工作区（slug 仍为 `wms-demo`）混挂了旧演示 PG 库与 5 个真实 MySQL 库，客服查单时先去猜旧表并写 `SELECT *` 连续触发护栏；被拦截后结论却归因“倾向单号录入有误”；前端连续平铺 6 条失败卡并直接暴露 `G2_SELECT_STAR`、`G3_EXPLAIN_FAILED`、`datasource_table_catalog` 等内部代号。
+   - **修复方向**：隔离/停用真实工作区中的旧演示库、收紧 SQL 生成约束防撞 `SELECT *`；客服端折叠连续失败工具条，彻底屏蔽英文内部错误码；被护栏拦截时禁止甩锅给用户单号错误。
+5. **P1-2｜运营页顶部进度摘要文案有歧义**
+   - **根因**：工具查库失败时，顶部灰字显示「查询订单与操作记录（含失败记录）」，容易让运营误以为“订单本身有失败记录”。
+   - **修复方向**：调整为准确的查证状态表述，避免与业务失败混淆。
+
+### P2（小体验与配置清理）
+6. **P2-1｜右侧溯源默认页签**：未引用规则文档时，右侧仍默认停在空的「原文引用」，可优化为自动切到「业务速览」或默认收起。
+7. **P2-2｜管理台过时文案**：工作区管理卡片仍残留 `Phase 2.3 开放代码仓库与多数据源配置`。
+8. **P2-3｜角色边界备忘**：超管账号仅做后台配置管理，无对话页。
 
 ---
 
-## 三、明天公司首要任务（先实测，后复盘推进）
-1. 打开 `http://localhost:3001` 做 **3 角色端到端人工验收**（4 步清单）：
-   - **客服（`operator`）**：确认纯业务人话，严禁出现「研发交接单」卡片或底层表名/路径。
-   - **运维/研发/管理员（`support`/`developer`/`admin`）**：确认命中代码图谱、展示可折叠「研发交接单」卡片、一键复制 Markdown 正常。
-   - **F5 刷新持久化**：确认历史对话中的交接卡片保留，切回 `operator` 仍严格不可见。
-   - **边界回退**：查未建图仓库确认平滑退回旧查法不中断。
-2. 若测出问题当场定位修复；若全部通过，执行一次 **Phase 2.3 + 2.4 阶段综合面试复盘** 并静默写入 `docs/interview_qa.md`。
-3. 随后按 `docs/04_V2_AI执行大纲与阶段任务清单.md` 推进下一阶段收官任务。
+## 三、`.agent-hub/` 跨模块共同约束待办登记
+- 针对本次“多 Agent 精细拆单后，各路各自完工但中间接线点（`apps/web/lib/sse/parse.ts`）漏改”的协同盲区，已按 `.agent-hub/` 封箱冻结原则，将 **「精细化拆单下的关联模块共同契约约束（C3）」** 登记至 `docs/05_AgentHub_智能额度调度总纲.md`，待解冻后微调，本次不改 `.agent-hub/` 代码。
 
 ---
 
-## 四、新会话开工第 1 步
-新会话只需告知 AI：
-> “已到公司拉取最新代码并重启服务，请按 `.agent-hub/HANDOFF.md` 协助完成 3 角色人工验收，验收通过后做 Phase 2.3+2.4 综合面试复盘并推进下一步。”
+## 四、今晚回家无缝衔接（3 步）
+1. 确认分支在 `feat/rca-engine-refactor` 且工作区干净（`git status -sb`）。
+2. 按本交接文档的 P0/P1/P2 清单，先让 AI 输出**精确修改方案 + 跨路接线核对表**（过 Codex 红队审核），确认后再多路并发修复。
+3. 修复后重启 `mcp` / `agent` / `web`，跑一轮 `evals/e2e_role_acceptance.py` 三角色自动化回归验证。
+
+### 新会话开工第 1 句话
+> “我回家了，请按 `.agent-hub/HANDOFF.md` 里的 P0/P1/P2 问题清单，先出精确修改方案并过 Codex 红队审核，确认后我们开始修。”
