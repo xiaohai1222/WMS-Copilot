@@ -61,6 +61,9 @@ class AgentState(TypedDict, total=False):
 
     # 路由决策与显式写操作意图门控
     route_intent: str          # rule_only | ops_diagnose
+    diagnose_mode: str         # full | code_only
+    clarify_prompt: str | None
+    route_decision: dict[str, Any] | None
     wants_ticket_action: bool  # 仅用户明确要求建单/发起调账/申请赔付/提交修复/工单提案时为 True
     needs_rag: bool
     rule_kb_short_circuit: bool  # 本轮是否因工作区未接入规则文档而短路

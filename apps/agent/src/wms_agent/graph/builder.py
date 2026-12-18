@@ -21,7 +21,7 @@ from wms_agent.graph.state import AgentState
 
 
 def _route_after_router(state: AgentState) -> str:
-    if state.get("missing_tenant_prompt"):
+    if state.get("missing_tenant_prompt") or state.get("clarify_prompt"):
         return END
     if state.get("route_intent") == "rule_only":
         return "rag_node"

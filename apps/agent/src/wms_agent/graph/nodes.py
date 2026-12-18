@@ -46,8 +46,10 @@ from wms_agent.graph.guards import (
     _hide_operator_technical_details,
     _prev_human_query,
     _resolve_bound_tenants,
+    classify_fast_route,
     detect_route_intent,
     detect_wants_ticket_action,
+    enforce_route_permissions,
     is_code_flow_query,
     is_followup_live_query,
     merge_conversation_slots,
@@ -319,6 +321,167 @@ async def _workspace_has_real_sources(workspace_id: int | None) -> bool:
     return bool(rows)
 
 
+_SEMANTIC_ROUTES = ("code_flow", "ops_diagnose", "rule_only", "clarify")
+
+
+def _extract_recent_history(messages: Any, *, limit: int = 4, max_chars: int = 120) -> list[str]:
+    """取最近 4 条消息里的简短文本，覆盖近两轮对话。"""
+    try:
+        recent = list(messages or [])[-limit:]
+    except TypeError:
+        return []
+    texts: list[str] = []
+    for msg in recent:
+        content = getattr(msg, "content", None)
+        if content is None and isinstance(msg, dict):
+            content = msg.get("content")
+        if isinstance(content, list):
+            chunks: list[str] = []
+            for part in content:
+                if isinstance(part, str):
+                    chunks.append(part)
+                elif isinstance(part, dict):
+                    chunks.append(str(part.get("text") or part.get("content") or ""))
+            text = " ".join(chunks)
+        else:
+            text = str(content or "")
+        text = " ".join(text.split()).strip()
+        if not text:
+            continue
+        if len(text) > max_chars:
+            text = text[:max_chars]
+        texts.append(text)
+    return texts
+
+
+def _loads_route_json(text: str) -> Any:
+    """剥离 ```json 代码块后解析路由 JSON。"""
+    raw = (text or "").strip()
+    fenced = re.search(r"```(?:json)?\s*([\s\S]*?)```", raw, flags=re.IGNORECASE)
+    if fenced:
+        raw = fenced.group(1).strip()
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        start = raw.find("{")
+        end = raw.rfind("}")
+        if start >= 0 and end > start:
+            return json.loads(raw[start : end + 1])
+        raise
+
+
+def _message_text(message: Any) -> str:
+    content = getattr(message, "content", "")
+    if isinstance(content, list):
+        chunks: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                chunks.append(part)
+            elif isinstance(part, dict):
+                chunks.append(str(part.get("text") or part.get("content") or ""))
+        return "".join(chunks).strip()
+    return str(content or "").strip()
+
+
+async def _get_workspace_capabilities(workspace_id: int | None) -> tuple[bool, bool, bool]:
+    """返回 (has_active_repos, has_datasources, has_kb_docs)。查询失败时对应能力降级为 False。"""
+    if workspace_id is None:
+        return (False, False, True)
+    has_active_repos = False
+    has_datasources = False
+    try:
+        repo_row = await db.fetch_one(
+            "SELECT 1 FROM workspace_repos WHERE workspace_id = %s AND is_active = TRUE LIMIT 1",
+            (workspace_id,),
+        )
+        has_active_repos = bool(repo_row)
+    except Exception:
+        logger.warning("查询工作区代码仓失败，按未接入处理", exc_info=True)
+        has_active_repos = False
+    try:
+        datasource_row = await db.fetch_one(
+            "SELECT 1 FROM workspace_datasources WHERE workspace_id = %s AND is_active = TRUE LIMIT 1",
+            (workspace_id,),
+        )
+        has_datasources = bool(datasource_row)
+    except Exception:
+        logger.warning("查询工作区数据源失败，按未接入处理", exc_info=True)
+        has_datasources = False
+    has_kb_docs = not (has_active_repos or has_datasources)
+    return (has_active_repos, has_datasources, has_kb_docs)
+
+
+async def _semantic_route_with_llm(
+    query: str,
+    recent_history: list[str],
+    *,
+    role: str,
+    has_active_repos: bool,
+    has_datasources: bool,
+    has_kb_docs: bool,
+) -> tuple[dict[str, Any] | None, dict[str, int]]:
+    """用低温度短输出做语义路由。超时或 JSON 不合法时返回 (None, usage)，不向外抛异常。"""
+    usage = {"prompt_tokens": 0, "completion_tokens": 0}
+    history_text = "\n".join(f"{idx}. {item}" for idx, item in enumerate(recent_history, start=1)) or "（无）"
+    capability = (
+        f"代码仓={'已接入' if has_active_repos else '未接入'}；"
+        f"业务数据源={'已接入' if has_datasources else '未接入'}；"
+        f"规章知识库={'可用' if has_kb_docs else '不可用'}"
+    )
+    system_prompt = (
+        "你是跨境云仓运维助手的意图路由器。只输出一个 JSON 对象，不要输出解释或其他文字。\n"
+        "route 只能是以下 4 个值之一：\n"
+        "- code_flow：查前端/后端代码实现、按钮接口调用、状态流转逻辑\n"
+        "- ops_diagnose：排查具体单据/数据异常/查库+查码\n"
+        "- rule_only：纯业务规章/赔付标准/SOP\n"
+        "- clarify：信息不足需追问澄清\n"
+        "输出字段：route、confidence（0 到 1 的小数）、reason（简短中文）、"
+        'clarify_question（仅 clarify 时填写追问，否则空字符串）。\n'
+        '示例：{"route":"ops_diagnose","confidence":0.86,"reason":"用户在查具体单据异常","clarify_question":""}'
+    )
+    user_content = (
+        f"用户角色：{role}\n"
+        f"工作区能力画像：{capability}\n"
+        f"近轮对话：\n{history_text}\n"
+        f"当前问题：{query}"
+    )
+    try:
+        llm = _build_llm(streaming=False, temperature=0.0, max_tokens=180)
+        ai_msg = await asyncio.wait_for(
+            llm.ainvoke(
+                [
+                    SystemMessage(content=system_prompt),
+                    HumanMessage(content=user_content),
+                ]
+            ),
+            timeout=4.5,
+        )
+        usage = _extract_usage(ai_msg)
+        parsed = _loads_route_json(_message_text(ai_msg))
+        if not isinstance(parsed, dict):
+            logger.warning("语义路由返回的不是 JSON 对象")
+            return None, usage
+        route = parsed.get("route")
+        if route not in _SEMANTIC_ROUTES:
+            logger.warning("语义路由 route 不在允许范围内: %s", route)
+            return None, usage
+        confidence = float(parsed.get("confidence", 0.0))
+        raw_clarify = parsed.get("clarify_question")
+        clarify_q = raw_clarify.strip() if isinstance(raw_clarify, str) and raw_clarify.strip() else None
+        return {
+            "route": route,
+            "confidence": confidence,
+            "reason": str(parsed.get("reason") or ""),
+            "clarify_question": clarify_q,
+        }, usage
+    except TimeoutError:
+        logger.warning("语义路由超时，改为降级路由")
+        return None, usage
+    except Exception:
+        logger.warning("语义路由解析失败，改为降级路由", exc_info=True)
+        return None, usage
+
+
 async def router_node(
     state: AgentState,
     config: RunnableConfig = {},
@@ -353,26 +516,104 @@ async def router_node(
         if prev_query and detect_route_intent(prev_query) == "ops_diagnose":
             query = f"{prev_query}（追问：{query}）"
 
-    route_intent = detect_route_intent(query)
-    if (
-        route_intent == "rule_only"
-        and role in ("admin", "developer", "support")
-        and is_code_flow_query(query)
-        and state.get("workspace_id") is not None
-    ):
-        has_active_repo = await db.fetch_one(
-            "SELECT 1 FROM workspace_repos WHERE workspace_id = %s AND is_active = TRUE LIMIT 1",
-            (state.get("workspace_id"),),
+    recent_history = _extract_recent_history(state.get("messages"))
+    has_active_repos, has_datasources, has_kb_docs = await _get_workspace_capabilities(
+        state.get("workspace_id")
+    )
+    llm_usage: dict[str, int] | None = None
+    fast = classify_fast_route(
+        query,
+        role=role,
+        has_active_repos=has_active_repos,
+        has_datasources=has_datasources,
+        has_kb_docs=has_kb_docs,
+    )
+    if fast is not None:
+        decision = fast
+    else:
+        result, llm_usage = await _semantic_route_with_llm(
+            query,
+            recent_history,
+            role=role,
+            has_active_repos=has_active_repos,
+            has_datasources=has_datasources,
+            has_kb_docs=has_kb_docs,
         )
-        if has_active_repo:
-            route_intent = "ops_diagnose"
+        if result is not None and float(result.get("confidence", 0.0)) >= 0.6:
+            decision = {
+                "route": result.get("route"),
+                "source": "llm",
+                "confidence": float(result.get("confidence", 0.0)),
+                "reason": result.get("reason") or "",
+                "clarify_question": result.get("clarify_question"),
+            }
+        else:
+            if (
+                role in ("admin", "developer", "support")
+                and has_active_repos
+                and is_code_flow_query(query)
+            ):
+                raw_route = "code_flow"
+            elif has_kb_docs:
+                raw_route = "rule_only"
+            else:
+                raw_route = "clarify"
+            decision = {
+                "route": raw_route,
+                "source": "fallback",
+                "confidence": 0.0,
+                "reason": "语义路由降级",
+            }
+
+    enforced = enforce_route_permissions(
+        decision["route"],
+        role=role,
+        has_active_repos=has_active_repos,
+        has_datasources=has_datasources,
+        has_kb_docs=has_kb_docs,
+        query=query,
+        clarify_question=decision.get("clarify_question"),
+    )
+    route_intent = enforced["route_intent"]
+    diagnose_mode = enforced["diagnose_mode"]
+    clarify_prompt = enforced["clarify_prompt"]
     wants_action = detect_wants_ticket_action(query)
+
+    if clarify_prompt:
+        _emit(
+            "node_status",
+            {"node": "router_node", "status": "done", "label": "需要补充排查信息"},
+        )
+        _emit("token", {"content": clarify_prompt})
+        clarify_state: dict[str, Any] = {
+            "user_query": query,
+            "final_answer": clarify_prompt,
+            "messages": [AIMessage(content=clarify_prompt)],
+            "clarify_prompt": clarify_prompt,
+            "missing_tenant_prompt": None,
+            "diagnose_mode": "full",
+            "route_intent": route_intent,
+            "route_decision": decision,
+            "wants_ticket_action": False,
+            "needs_rag": False,
+            "rule_kb_short_circuit": False,
+            "conversation_slots": next_slots,
+            "order_context": {},
+            "pending_action": None,
+            "approval_decision": None,
+            "execution_result": None,
+        }
+        if llm_usage is not None:
+            clarify_state["usage"] = llm_usage
+        return clarify_state
+
     missing_tenant_prompt = _check_missing_tenant_prompt(
         query=query,
         role=role,
         data_scope=state.get("data_scope"),
         allowed_tenants=state.get("allowed_tenants"),
         route_intent=route_intent,
+        diagnose_mode=diagnose_mode,
     )
     if missing_tenant_prompt:
         _emit(
@@ -380,9 +621,12 @@ async def router_node(
             {"node": "router_node", "status": "done", "label": "需要补充服务商/租户 ID 后再继续排查"},
         )
         _emit("token", {"content": missing_tenant_prompt})
-        return {
+        missing_state: dict[str, Any] = {
             "user_query": query,
             "route_intent": route_intent,
+            "diagnose_mode": diagnose_mode,
+            "clarify_prompt": None,
+            "route_decision": decision,
             "wants_ticket_action": wants_action,
             "needs_rag": False,
             "rule_kb_short_circuit": False,
@@ -395,21 +639,26 @@ async def router_node(
             "approval_decision": None,
             "execution_result": None,
         }
+        if llm_usage is not None:
+            missing_state["usage"] = llm_usage
+        return missing_state
 
-    label = (
-        "准备检索规则文档"
-        if route_intent == "rule_only"
-        else (
-            "识别为云仓排障并含工单提案诉求，准备只读排查 + 规则核验"
-            if wants_action
-            else "准备查询业务数据"
-        )
-    )
+    if diagnose_mode == "code_only":
+        label = "准备追踪代码逻辑与调用链"
+    elif route_intent == "rule_only":
+        label = "准备检索规则文档"
+    elif wants_action:
+        label = "识别为云仓排障并含工单提案诉求，准备只读排查 + 规则核验"
+    else:
+        label = "准备查询业务数据"
     _emit("node_status", {"node": "router_node", "status": "done", "label": label})
 
-    return {
+    routed_state: dict[str, Any] = {
         "user_query": query,
         "route_intent": route_intent,
+        "diagnose_mode": diagnose_mode,
+        "clarify_prompt": None,
+        "route_decision": decision,
         "wants_ticket_action": wants_action,
         "needs_rag": True,
         "rule_kb_short_circuit": False,
@@ -420,6 +669,9 @@ async def router_node(
         "approval_decision": None,
         "execution_result": None,
     }
+    if llm_usage is not None:
+        routed_state["usage"] = llm_usage
+    return routed_state
 
 
 # ============================================================
@@ -445,13 +697,21 @@ async def diagnose_agent_node(
     scope_context = state.get("data_scope")
     role = (config.get("metadata") or {}).get("user_role", state.get("user_role"))
     can_access_code = role in ("admin", "developer", "support")
-    code_only_mode = (
-        can_access_code
-        and is_code_flow_query(query)
-        and not _BUSINESS_ENTITY_RE.search(query)
-        and not _REAL_ORDER_NO_RE.search(query)
-        and not _EXPLICIT_TENANT_RE.search(query)
-    )
+    diagnose_mode = state.get("diagnose_mode")
+    if diagnose_mode == "code_only":
+        # 路由已判纯代码追踪；这里只保留角色硬权限，避免无读码权限被上一轮状态带入。
+        code_only_mode = can_access_code
+    elif diagnose_mode == "full":
+        code_only_mode = False
+    else:
+        # 未传 diagnose_mode 时沿用原问句判定，兼容直接调用本节点的旧单测。
+        code_only_mode = (
+            can_access_code
+            and is_code_flow_query(query)
+            and not _BUSINESS_ENTITY_RE.search(query)
+            and not _REAL_ORDER_NO_RE.search(query)
+            and not _EXPLICIT_TENANT_RE.search(query)
+        )
     datasources: dict[int, dict[str, Any]] = {}
     if (
         not code_only_mode

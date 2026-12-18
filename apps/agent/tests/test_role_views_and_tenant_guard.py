@@ -11,7 +11,9 @@ from wms_agent.api.app import _chat_event_data, _sanitize_execution_result_for_r
 from wms_agent.api.schemas import UserRole
 from wms_agent.graph.builder import _route_after_rag, _route_after_router
 from wms_agent.graph.guards import (
+    DEFAULT_CLARIFY_PROMPT,
     _extract_tenant_supplement,
+    classify_fast_route,
     merge_conversation_slots,
     should_bypass_l1_short_circuit,
 )
@@ -867,3 +869,262 @@ def test_tenant_supplement_ignores_quantifier_1008_rules() -> None:
     )
     assert eff == "1008条规则"
     assert "tenant_id" not in slots
+
+
+@pytest.mark.asyncio
+async def test_semantic_route_colloquial_frontend_backend_code_only(monkeypatch) -> None:
+    """前后端口语走语义路由进入 ops_diagnose + code_only，且免租户追问。"""
+    from wms_agent.graph import nodes
+
+    query = "待审单页点审核订单按钮后，前端怎么调接口、后端怎么改订单状态的"
+    assert (
+        classify_fast_route(
+            query,
+            role="developer",
+            has_active_repos=True,
+            has_datasources=True,
+            has_kb_docs=False,
+        )
+        is None
+    )
+
+    async def fake_fetch_one(sql: str, params: tuple = ()):
+        return {"ok": 1}
+
+    llm_mock = AsyncMock(
+        return_value=(
+            {
+                "route": "code_flow",
+                "confidence": 0.92,
+                "reason": "询问前端按钮接口调用与后端订单状态变更实现",
+                "clarify_question": "",
+            },
+            {"prompt_tokens": 20, "completion_tokens": 12},
+        )
+    )
+    monkeypatch.setattr(nodes.db, "fetch_one", fake_fetch_one)
+    monkeypatch.setattr(nodes, "_semantic_route_with_llm", llm_mock)
+
+    res = await router_node(
+        {
+            "user_query": query,
+            "user_role": "developer",
+            "workspace_id": 1,
+            "allowed_tenants": [],
+            "data_scope": {},
+            "messages": [HumanMessage(content=query)],
+        },
+        config={"metadata": {"user_role": "developer"}},
+    )
+    llm_mock.assert_awaited_once()
+    assert res["route_intent"] == "ops_diagnose"
+    assert res["diagnose_mode"] == "code_only"
+    assert res["missing_tenant_prompt"] is None
+    assert res["clarify_prompt"] is None
+    assert res["route_decision"]["source"] == "llm"
+    assert _route_after_router(res) == "diagnose_agent_node"
+
+
+@pytest.mark.asyncio
+async def test_conflict_query_order_and_rule_bypasses_fast_route(monkeypatch) -> None:
+    """既带单号又带赔付标准词时，classify_fast_route 返回 None 并交由语义层处理。"""
+    from wms_agent.graph import nodes
+
+    query = "订单 SO202612110001 的赔付标准是什么"
+    assert (
+        classify_fast_route(
+            query,
+            role="operator",
+            has_active_repos=False,
+            has_datasources=True,
+            has_kb_docs=False,
+        )
+        is None
+    )
+
+    async def fake_fetch_one(sql: str, params: tuple = ()):
+        if "workspace_datasources" in sql:
+            return {"ok": 1}
+        return None
+
+    llm_mock = AsyncMock(
+        return_value=(
+            {
+                "route": "ops_diagnose",
+                "confidence": 0.89,
+                "reason": "需结合订单状态核对赔付标准",
+                "clarify_question": "",
+            },
+            {"prompt_tokens": 18, "completion_tokens": 10},
+        )
+    )
+    monkeypatch.setattr(nodes.db, "fetch_one", fake_fetch_one)
+    monkeypatch.setattr(nodes, "_semantic_route_with_llm", llm_mock)
+
+    res = await router_node(
+        {
+            "user_query": query,
+            "user_role": "operator",
+            "workspace_id": 1,
+            "allowed_tenants": ["1008"],
+            "data_scope": {"tenant_ids": ["1008"]},
+            "messages": [HumanMessage(content=query)],
+        },
+        config={"metadata": {"user_role": "operator"}},
+    )
+    llm_mock.assert_awaited_once()
+    assert res["route_decision"]["source"] == "llm"
+    assert res["route_intent"] == "ops_diagnose"
+    assert res["diagnose_mode"] == "full"
+    assert res["clarify_prompt"] is None
+    assert _route_after_router(res) == "diagnose_agent_node"
+
+
+@pytest.mark.asyncio
+async def test_operator_privilege_guard_and_timeout_clarify_to_end(monkeypatch) -> None:
+    """运营即使被判为 code_flow 或超时降级也绝不进 code_only；无规则库超时无法进 code_only 时产出 clarify_prompt 并导向 END。"""
+    from wms_agent.graph import nodes
+
+    query = "待审单页点审核订单按钮后怎么流转的"
+
+    async def fake_repo_only(sql: str, params: tuple = ()):
+        if "workspace_repos" in sql:
+            return {"ok": 1}
+        return None
+
+    # 1. operator 被 LLM 误判为 code_flow（即便工作区有代码仓），仍严禁落入 code_only
+    monkeypatch.setattr(nodes.db, "fetch_one", fake_repo_only)
+    monkeypatch.setattr(
+        nodes,
+        "_semantic_route_with_llm",
+        AsyncMock(
+            return_value=(
+                {
+                    "route": "code_flow",
+                    "confidence": 0.95,
+                    "reason": "代码流转查询",
+                    "clarify_question": "",
+                },
+                {"prompt_tokens": 15, "completion_tokens": 8},
+            )
+        ),
+    )
+    op_ai_res = await router_node(
+        {
+            "user_query": query,
+            "user_role": "operator",
+            "workspace_id": 1,
+            "allowed_tenants": ["1008"],
+            "messages": [HumanMessage(content=query)],
+        },
+        config={"metadata": {"user_role": "operator"}},
+    )
+    assert op_ai_res["diagnose_mode"] != "code_only"
+    assert op_ai_res["diagnose_mode"] == "full"
+    assert op_ai_res["clarify_prompt"] == DEFAULT_CLARIFY_PROMPT
+    assert _route_after_router(op_ai_res) == "__end__"
+
+    # 2. operator 在有规则库工作区超时降级，绝不进 code_only
+    monkeypatch.setattr(nodes.db, "fetch_one", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        nodes,
+        "_semantic_route_with_llm",
+        AsyncMock(return_value=(None, {"prompt_tokens": 0, "completion_tokens": 0})),
+    )
+    op_kb_timeout = await router_node(
+        {
+            "user_query": query,
+            "user_role": "operator",
+            "workspace_id": 1,
+            "allowed_tenants": ["1008"],
+            "messages": [HumanMessage(content=query)],
+        },
+        config={"metadata": {"user_role": "operator"}},
+    )
+    assert op_kb_timeout["diagnose_mode"] == "full"
+    assert op_kb_timeout["route_intent"] == "rule_only"
+    assert op_kb_timeout["clarify_prompt"] is None
+
+    # 3. 无规则库工作区（仅数据源）超时且无法进 code_only 时，产出 clarify_prompt 且导向 END
+    async def fake_ds_only(sql: str, params: tuple = ()):
+        if "workspace_datasources" in sql:
+            return {"ok": 1}
+        return None
+
+    monkeypatch.setattr(nodes.db, "fetch_one", fake_ds_only)
+    monkeypatch.setattr(
+        nodes,
+        "_semantic_route_with_llm",
+        AsyncMock(return_value=(None, {"prompt_tokens": 0, "completion_tokens": 0})),
+    )
+    timeout_clarify = await router_node(
+        {
+            "user_query": "帮我看下这个怎么处理",
+            "user_role": "developer",
+            "workspace_id": 1,
+            "allowed_tenants": [],
+            "messages": [HumanMessage(content="帮我看下这个怎么处理")],
+        },
+        config={"metadata": {"user_role": "developer"}},
+    )
+    assert timeout_clarify["diagnose_mode"] == "full"
+    assert timeout_clarify["clarify_prompt"] == DEFAULT_CLARIFY_PROMPT
+    assert timeout_clarify["final_answer"] == DEFAULT_CLARIFY_PROMPT
+    assert _route_after_router(timeout_clarify) == "__end__"
+
+
+@pytest.mark.asyncio
+async def test_multi_turn_resets_clarify_prompt_and_code_only_mode(monkeypatch) -> None:
+    """第 1 轮带 clarify_prompt / code_only，第 2 轮普通单号查询必须重置并正常触发租户校验。"""
+    from wms_agent.graph import nodes
+
+    async def fake_fetch_one(sql: str, params: tuple = ()):
+        if "workspace_datasources" in sql:
+            return {"ok": 1}
+        return None
+
+    monkeypatch.setattr(nodes.db, "fetch_one", fake_fetch_one)
+
+    # 第 1 轮：无规则库且超时，产出 clarify_prompt
+    monkeypatch.setattr(
+        nodes,
+        "_semantic_route_with_llm",
+        AsyncMock(return_value=(None, {"prompt_tokens": 0, "completion_tokens": 0})),
+    )
+    turn1 = await router_node(
+        {
+            "user_query": "帮我看下这个怎么处理",
+            "user_role": "operator",
+            "workspace_id": 1,
+            "allowed_tenants": ["1008", "1009"],
+            "messages": [HumanMessage(content="帮我看下这个怎么处理")],
+        },
+        config={"metadata": {"user_role": "operator"}},
+    )
+    assert turn1["clarify_prompt"] == DEFAULT_CLARIFY_PROMPT
+
+    # 第 2 轮：携带第 1 轮 clarify_prompt 与残留的 code_only，发起普通单号查询
+    turn2 = await router_node(
+        {
+            "user_query": "查下 订单 SO202612110001",
+            "user_role": "operator",
+            "workspace_id": 1,
+            "allowed_tenants": ["1008", "1009"],
+            "clarify_prompt": turn1["clarify_prompt"],
+            "diagnose_mode": "code_only",
+            "conversation_slots": turn1.get("conversation_slots", {}),
+            "messages": [
+                HumanMessage(content="帮我看下这个怎么处理"),
+                AIMessage(content=turn1["clarify_prompt"]),
+                HumanMessage(content="查下 订单 SO202612110001"),
+            ],
+        },
+        config={"metadata": {"user_role": "operator"}},
+    )
+    assert turn2["clarify_prompt"] is None
+    assert turn2["diagnose_mode"] == "full"
+    assert turn2["route_intent"] == "ops_diagnose"
+    assert turn2["missing_tenant_prompt"] is not None
+    assert "1008" in turn2["missing_tenant_prompt"]
+    assert "1009" in turn2["missing_tenant_prompt"]
+    assert _route_after_router(turn2) == "__end__"

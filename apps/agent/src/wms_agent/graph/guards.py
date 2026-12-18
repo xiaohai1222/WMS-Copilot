@@ -1,4 +1,4 @@
-"""路由/租户/运营脱敏等纯函数与正则常量（从 nodes 无损抽离，无业务行为变化）。"""
+"""路由/租户/运营脱敏等纯函数与正则常量（含确定性快路径与出口权限校正）。"""
 
 from __future__ import annotations
 
@@ -158,7 +158,10 @@ _CODE_FLOW_QUERY_RE = re.compile(
     r"业务流程|整体流程|完整流程|主流程|核心流程|处理流程|执行流程|"
     r"怎么走的|怎么流转|如何流转|状态流转|怎么实现|如何实现|实现逻辑|代码逻辑|底层逻辑|"
     r"怎么计算|如何计算|怎么估算|如何估算|计算逻辑|估算逻辑|"
-    r"调用链路|完整链路|链路|时序|交互流程",
+    r"调用链路|完整链路|链路|时序|交互流程|"
+    r"前端|后端|调接口|调用接口|请求接口|哪个接口|接口路径|哪张表|落库|写库|路由|组件|"
+    r"(?:页面|待审单|列表页|弹窗|按钮|点击)[^，,。；;！？?!\n]{0,16}"
+    r"(?:接口|状态|逻辑|流程|触发|怎么改|如何改|更新|调用|请求)",
     re.IGNORECASE,
 )
 
@@ -178,6 +181,132 @@ def is_code_flow_query(query: str) -> bool:
     if _CODE_FLOW_RULE_EXCLUDE_RE.search(text):
         return False
     return bool(_CODE_FLOW_QUERY_RE.search(text))
+
+
+_FAST_ROUTE_REASONS = {
+    "ops_diagnose": "命中明确单号或实时排障意图",
+    "code_flow": "命中明确技术代码检索意图",
+    "rule_only": "命中明确业务规章咨询意图",
+}
+
+DEFAULT_CLARIFY_PROMPT = (
+    "为了更准确地帮你排查，请补充具体订单号/服务商编号，或说明你想查询的页面功能与业务场景。"
+)
+
+
+def _fast_route(route: str) -> dict[str, Any]:
+    return {
+        "route": route,
+        "source": "fast_path",
+        "confidence": 1.0,
+        "reason": _FAST_ROUTE_REASONS[route],
+    }
+
+
+def classify_fast_route(
+    query: str,
+    *,
+    role: str,
+    has_active_repos: bool,
+    has_datasources: bool,
+    has_kb_docs: bool,
+) -> dict[str, Any] | None:
+    """确定性快路径。口语或信号冲突时返回 None，交给 Layer 2 语义路由。"""
+    # 数据源与知识库是否就绪不改快路径判据，只在出口权限校正时使用。
+    del has_datasources, has_kb_docs
+
+    has_entity_or_order = bool(
+        _BUSINESS_ENTITY_RE.search(query) or _REAL_ORDER_NO_RE.search(query)
+    )
+    has_rule_exclude = bool(_CODE_FLOW_RULE_EXCLUDE_RE.search(query))
+    has_strong_tech = bool(
+        _CODE_DIAGNOSE_HINTS.search(query) or _TECH_LOOKUP_RE.search(query)
+    )
+    has_ops_or_live = bool(
+        any(kw in query for kw in _OPS_KEYWORD_HINTS + _FOLLOWUP_LIVE_HINTS)
+        or _REALTIME_STATUS_RE.search(query)
+        or detect_wants_ticket_action(query)
+    )
+
+    if has_entity_or_order and has_rule_exclude:
+        return None
+    if has_entity_or_order or has_ops_or_live:
+        return _fast_route("ops_diagnose")
+    if (
+        has_strong_tech
+        and not has_entity_or_order
+        and role in ("admin", "developer", "support")
+        and has_active_repos
+    ):
+        return _fast_route("code_flow")
+    if (
+        (has_rule_exclude or re.search(r"一般是|通常是|哪个模块|什么规则|怎么规定", query))
+        and not has_entity_or_order
+        and not has_ops_or_live
+    ):
+        return _fast_route("rule_only")
+    return None
+
+
+def enforce_route_permissions(
+    raw_route: str,
+    *,
+    role: str,
+    has_active_repos: bool,
+    has_datasources: bool,
+    has_kb_docs: bool,
+    query: str,
+    clarify_question: str | None = None,
+) -> dict[str, Any]:
+    """全出口统一权限校正。无代码仓或无读码权限时严禁落入 code_only。"""
+    can_access_code = role in ("admin", "developer", "support")
+    if raw_route == "clarify":
+        prompt = (clarify_question or "").strip() or DEFAULT_CLARIFY_PROMPT
+        return {
+            "route_intent": "rule_only",
+            "diagnose_mode": "full",
+            "clarify_prompt": prompt,
+        }
+    if raw_route == "code_flow":
+        if can_access_code and has_active_repos:
+            return {
+                "route_intent": "ops_diagnose",
+                "diagnose_mode": "code_only",
+                "clarify_prompt": None,
+            }
+        has_live_target = bool(
+            _BUSINESS_ENTITY_RE.search(query)
+            or _REAL_ORDER_NO_RE.search(query)
+            or _REALTIME_STATUS_RE.search(query)
+        )
+        if has_datasources and has_live_target:
+            return {
+                "route_intent": "ops_diagnose",
+                "diagnose_mode": "full",
+                "clarify_prompt": None,
+            }
+        if has_kb_docs:
+            return {
+                "route_intent": "rule_only",
+                "diagnose_mode": "full",
+                "clarify_prompt": None,
+            }
+        return {
+            "route_intent": "rule_only",
+            "diagnose_mode": "full",
+            "clarify_prompt": DEFAULT_CLARIFY_PROMPT,
+        }
+    if raw_route == "ops_diagnose":
+        return {
+            "route_intent": "ops_diagnose",
+            "diagnose_mode": "full",
+            "clarify_prompt": None,
+        }
+    return {
+        "route_intent": "rule_only",
+        "diagnose_mode": "full",
+        "clarify_prompt": None,
+    }
 
 
 def is_followup_live_query(query: str) -> bool:
@@ -237,7 +366,11 @@ def _check_missing_tenant_prompt(
     data_scope: dict[str, Any] | None,
     allowed_tenants: list[str] | None,
     route_intent: str,
+    *,
+    diagnose_mode: str = "full",
 ) -> str | None:
+    if diagnose_mode == "code_only":
+        return None
     if route_intent == "rule_only":
         return None
     if _DEMO_ENTITY_RE.search(query):
