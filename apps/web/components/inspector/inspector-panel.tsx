@@ -269,37 +269,6 @@ function SupportCheckPanel({ records }: { records: DatasourceQueryRecord[] }) {
           );
         })}
       </ol>
-      <details className="mx-1 mt-3 rounded-[10px] border border-line bg-canvas px-3 py-2">
-        <summary className="cursor-pointer text-[11px] text-muted select-none">转研发核查凭据</summary>
-        <div className="mt-2 space-y-2 border-t border-line pt-2">
-          {records.map((record, idx) => (
-            <div key={idx} className="text-[11px] leading-5 text-muted">
-              <p>
-                数据来源：{record.datasource_name || "未命名数据源"} · 查询记录数{" "}
-                {record.row_count}
-              </p>
-              <ul className="mt-1 space-y-1">
-                {sortRowsChronologically(record.rows).map((row, rowIdx) => {
-                  const ids = pickBusinessIds(row);
-                  if (ids.length === 0) {
-                    return (
-                      <li key={rowIdx} className="text-faint">
-                        记录 {rowIdx + 1}：无关联业务 ID
-                      </li>
-                    );
-                  }
-                  return (
-                    <li key={rowIdx}>
-                      记录 {rowIdx + 1}：
-                      {ids.map((item) => `${item.key}=${item.value}`).join(" · ")}
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-          ))}
-        </div>
-      </details>
     </section>
   );
 }

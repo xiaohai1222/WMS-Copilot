@@ -37,11 +37,12 @@
 - [x] **B2**：`local.override.json` 配置 5H 软阈值，超限自动 `green→yellow`；8200 看板支持 60s 自动刷新与手动刷新展示。
 - [x] **B3**：单测覆盖（101/101 全绿）+ Windows 原子写重试加固 + 用户亲测验收通过。
 
-### Stage C：多主体 Hook 适配与独立抽离（按需）
+### Stage C：多主体 Hook 适配与独立抽离（已过本地 Codex 红队复核，待 WMS 主线收官后按序解冻执行，详见第五章）
 
-- [ ] **C1**：补齐 Claude Code `.claude/settings.json` 钩子适配器。
-- [ ] **C2**：整理为独立开源仓结构（脱敏、CLI 打包、README）。
-- [ ] **C3（2026-12-16 冻结期登记，待解冻后处理）**：**精细化拆单下的关联模块共同契约约束**——针对多 Agent 并发拆单时各路各自完工但跨端/跨模块中间管道漏改问题（如 `dev_handoff` 漏改 `apps/web/lib/sse/parse.ts`），在调度/派单规范中增加「发车前全仓检索上下游消费点 + 显式锁定跨路接线文件归属 + 编译期强校验」共同约束。
+- [ ] **C1a/C1b**：契约固化、模块化拆包与 SQLite 三层状态机重构（`Run / Task / Dispatch`）。
+- [ ] **C2**：去中心化多主体能力矩阵、薄引导自举（`agent-hub guide`）与结构化交接包升级。
+- [ ] **C3**：权限收敛与双向审批闭环、`--isolation worktree` 可选隔离、全局额度池预扣对账与 **关联模块共同契约约束**（2026-12-16 冻结期登记：发车前全仓检索上下游消费点 + 显式锁定跨路接线文件归属 + 编译期强校验）。
+- [ ] **C4**：独立开源仓分发（`pipx` / `uvx`、`agent-hub init`、配置迁移、跨平台冒烟与中英文文档）。
 - [x] Codex 官方额度面板在 5H 重置后若未触发新调用仍显示旧快照（13:49 滞后），待解冻后修复自动刷新。
 
 ## 四、核心数据契约 `local.override.json`
@@ -64,3 +65,30 @@
 ```
 
 `plan.json` 任务节点可选 `"complexity": "low" | "medium" | "high"`（默认 `medium`）。
+
+## 五、竞品调研与 Stage C 独立开源吸收清单（2026-12-16 沉淀）
+
+### 1. 市场格局与差异化卡位
+
+当前开源生态分裂为两大阵营，中间存在明显空白点：
+
+- **营地 A：多 Agent 并行编排工作台**（管并行 / Worktree / 看板，不管额度与 429 熔断）：
+  - 代表项目：`OpenMOSS/claude-codex-handoff`（`.handoff/` 异步文件传话）、`stablyai/orca`（ADE + Worktree + Run/Task/Dispatch）、`codingagentsystem/cas`（Supervisor + SQLite 记忆 + Worktree）、`vibe-kanban`、`claude-squad`、`getpaseo/paseo`
+  - 反面教材：`Conductor` / `Crystal`（重型桌面/云端路线维护成本极高，已停更或转型）
+- **营地 B：多模型/多账号额度路由网关**（管反代 / 429 切流，不懂任务 DAG 与 CLI 派单）：
+  - `diegosouzapw/omniroute`（50+ 供应商、多账号池、实时配额与 <1s 熔断）
+  - `decolua/9router`（40+ 路由 + Failover + 工具输出 Token 压缩）
+  - `bulutmuf/opencode-failover`（区分临时 429 与永久失效 Key 的动态隔离）
+  - `GoDiao/Free-Way` / `yinxulai/osw`（本地反代切流）
+- **AgentHub 独立定位**：精准占位「营地 A × 营地 B」交叉空白点——**去中心化总控（动态宿主反转 + 跨机接班）+ 零依赖、不抢 IDE、面向本地 Coding CLI 的智能额度路由器与轻量 DAG 调度层**。
+
+### 2. Stage C 独立演进实施计划（已过 Codex 红队复核）
+
+- **C1a（契约固化与模块化拆包）**：先锁死现有核心行为契约与回归基线，再将巨石脚本按职责拆包（CLI / 路由 / 额度 / 调度 / 存储 / Worktree / 宿主适配 / 看板），不设死板行数上限；坚持零依赖，项目配置采用标准库原生 **TOML（Python 3.11+）或 JSON**（不用 YAML）。
+- **C1b（SQLite 三层状态机与防并发事故）**：用标准库 `sqlite3`（WAL + 短事务，仅限本机全局目录 `~/.agent-hub/`，不支持网络共享盘）替换散落 JSON 与文件锁，保留回滚路径；建立 `Run / Task / Dispatch` 三层表与唯一 `dispatch_id`，采用 `PID + 启动时间` 组合校验防 PID 复用与孤儿进程回收，增加多总控防抢单与幂等防重派。
+- **C2（去中心化多主体与薄引导自举）**：建立 Antigravity / Claude Code / Codex / Cursor 宿主能力矩阵与降级协议；引入 `agent-hub guide` 薄引导自举替代大段 Hook 规则注入，省 Token 防漂移；升级 `HANDOFF.md` 为结构化交接包（含基准分支/提交版本、未提交改动提醒与敏感信息脱敏）。
+- **C3（权限收敛、Worktree 隔离与精细化省额度）**：
+  - **优先做安全与双向审批闭环**：收敛默认全放权启动参数；Worker 遇歧义或高风险动作时通过 `ask` / `gate` 挂起推送至 8200 看板，人工/主控拍板后自动唤醒；补齐 8200 看板本地 Token 鉴权、防重放与审批超时策略。
+  - **可选 `git worktree` 物理隔离**：默认保留同目录轻量文件锁（快路径）；大并发/高风险任务支持 `--isolation worktree`，大依赖目录采用只读共享或明确写隔离约束，`.env` 按白名单拷贝并在销毁工作树时强制清理。
+  - **全局额度池与执行中省流**：按「供应商 / 账号 / 额度池」隔离记账（预扣 → 结算 → 对账）；区分临时 429 短期冷却与永久凭据失效；回传主控前自动压缩超长 diff 与测试日志；同步落地跨模块共同契约约束。
+- **C4（独立开源分发与生命周期验收）**：打包为 `pipx` / `uvx` 全局 CLI + `agent-hub init`，补齐配置版本迁移、跨平台（Windows / macOS / Linux）冒烟验收、干净卸载流程与中英文开源文档。

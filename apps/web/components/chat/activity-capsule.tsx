@@ -14,7 +14,7 @@ import type { AssistantMessage, UserRole } from "@/lib/types";
 
 function normalizeCompactLabel(displayLabel?: string, toolName?: string): string {
   const raw = displayLabel || (toolName ? FALLBACK_TOOL_LABELS[toolName] : undefined);
-  if (!raw) return "";
+  if (!raw) return "核查业务信息";
   return raw
     .trim()
     .replace(/^(?:正在|已)/, "")
@@ -45,10 +45,10 @@ export function ActivityCapsule({
   const failedCount = outcomes.filter((outcome) => outcome.kind === "failed").length;
   const emptyCount = outcomes.filter((outcome) => outcome.kind === "empty").length;
 
-  const operatorView = userRole === "operator";
+  const compactRoleView = userRole === "operator" || userRole === "support";
   const allHidden =
     toolCount > 0 && message.tools.every((tool) => resolveToolDisplayMeta(tool).hiddenDetails);
-  const compactOnly = operatorView || allHidden;
+  const compactOnly = compactRoleView || allHidden;
 
   if (compactOnly) {
     const seen = new Set<string>();

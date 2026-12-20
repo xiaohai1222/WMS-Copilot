@@ -619,15 +619,25 @@ def test_g5_alias_and_expression_of_sensitive_columns_are_masked():
 @pytest.mark.parametrize("engine", ["postgresql", "mysql"])
 def test_g5_sensitive_column_words_are_masked(monkeypatch, engine):
     monkeypatch.setattr(safe_db, "_explain", lambda cur, engine, sql: 1)
+    credential_forbidden = [
+        "apiToken", "orderTokenJson", "defaultPassword", "backupPasswd", "appPwd",
+        "appSecret", "backupApiKey", "integrationCredential", "signingPrivateKey",
+    ]
+    quote = '"' if engine == "postgresql" else "`"
+    for col in credential_forbidden:
+        expect_blocked(
+            f"SELECT {quote}{col}{quote} FROM wms_orders WHERE order_no = 'SO1' LIMIT 1",
+            "G2_SENSITIVE_COLUMN_FORBIDDEN",
+            engine=engine,
+        )
+
     sensitive = [
-        "bindPhone", "apiToken", "orderTokenJson", "address1", "agency_mobile", "defaultPassword",
-        "contactTEL", "office telephone", "contactEmail", "backupPasswd", "appPwd", "appSecret",
-        "backupApiKey", "idCardNumber", "bank_card_no", "integrationCredential", "signingPrivateKey",
-        "recipientCity", "consigneeName", "identity2IDCARD", "customerName", "internalMemo",
+        "bindPhone", "address1", "agency_mobile", "contactTEL", "office telephone",
+        "contactEmail", "idCardNumber", "bank_card_no", "recipientCity",
+        "consigneeName", "identity2IDCARD", "customerName", "internalMemo",
     ]
     ordinary = ["status", "stockSku", "hotel", "tokenized", "addressable"]
     names = sensitive + ordinary
-    quote = '"' if engine == "postgresql" else "`"
     projections = ", ".join(f"{quote}{name}{quote}" for name in names)
     query = run_check(
         f"SELECT {projections} FROM wms_orders WHERE order_no = 'SO1' LIMIT 1",
@@ -637,6 +647,23 @@ def test_g5_sensitive_column_words_are_masked(monkeypatch, engine):
     result = safe_db._query(conn, engine, query, False, 50)
     assert result["masked_columns"] == sorted(sensitive)
     assert result["rows"] == [{**dict.fromkeys(sensitive, "***"), **dict.fromkeys(ordinary, "fixture")}]
+
+
+@pytest.mark.parametrize("engine", ["postgresql", "mysql"])
+@pytest.mark.parametrize("col", ["appKey", "appSecret", "mes_token", "videoFtp"])
+@pytest.mark.parametrize("position", ["select", "where", "substring", "alias"])
+def test_g2_credential_columns_forbidden_in_any_sql_position(engine, col, position):
+    quote = '"' if engine == "postgresql" else "`"
+    ident = f"{quote}{col}{quote}"
+    if position == "select":
+        sql = f"SELECT {ident} FROM wms_orders WHERE order_no = 'SO1' LIMIT 10"
+    elif position == "where":
+        sql = f"SELECT order_no FROM wms_orders WHERE {ident} = 'x' LIMIT 10"
+    elif position == "substring":
+        sql = f"SELECT SUBSTRING({ident}, 1, 4) FROM wms_orders WHERE order_no = 'SO1' LIMIT 10"
+    else:
+        sql = f"SELECT {ident} AS safe_alias FROM wms_orders WHERE order_no = 'SO1' LIMIT 10"
+    expect_blocked(sql, "G2_SENSITIVE_COLUMN_FORBIDDEN", engine=engine)
 
 
 def test_g5_duplicate_result_label_keeps_sensitive_value_masked(monkeypatch):
@@ -874,29 +901,35 @@ async def test_g1_missing_datasource_blocked(monkeypatch):
 
 async def test_g6_seventh_query_in_one_turn_is_blocked(monkeypatch):
     harness = Harness(monkeypatch, make_datasource(), OK_RESULT)
-    for index in range(6):
+    limit = safe_db.TURN_MAX_EFFECTIVE_QUERIES
+    for index in range(limit):
         sql = f"SELECT order_no FROM wms_orders WHERE order_no = 'SO{index}' LIMIT 10"
         assert (await safe_db.safe_readonly_query(1, 7, sql, thread_id="turn-A"))["ok"] is True
     blocked = await safe_db.safe_readonly_query(
-        1, 7, "SELECT order_no FROM wms_orders WHERE order_no = 'SO9' LIMIT 10", thread_id="turn-A",
+        1, 7, "SELECT order_no FROM wms_orders WHERE order_no = 'SO99' LIMIT 10", thread_id="turn-A",
     )
     assert blocked["ok"] is False and blocked["guardrail_code"] == "G6_TURN_BUDGET_EXCEEDED"
-    assert harness.run_calls == 6
+    assert str(limit) in blocked["reason"]
+    assert harness.run_calls == limit
     # 其它会话 / 无 thread_id 不受影响
     other = await safe_db.safe_readonly_query(1, 7, GOOD_SQL, thread_id="turn-B")
     assert other["ok"] is True
     anonymous = await safe_db.safe_readonly_query(
-        1, 7, "SELECT order_no FROM wms_orders WHERE order_no = 'SO8' LIMIT 10",
+        1, 7, "SELECT order_no FROM wms_orders WHERE order_no = 'SO88' LIMIT 10",
     )
     assert anonymous["ok"] is True
 
 
 def test_g6_budget_is_isolated_per_workspace():
-    for _ in range(6):
+    for _ in range(safe_db.TURN_MAX_EFFECTIVE_QUERIES):
+        budget = safe_db._charge_turn(1, "shared-thread")
+        safe_db._settle_turn(budget, True, 10)
+    with pytest.raises(GuardrailError) as info:
         safe_db._charge_turn(1, "shared-thread")
-    with pytest.raises(GuardrailError):
-        safe_db._charge_turn(1, "shared-thread")
-    safe_db._charge_turn(2, "shared-thread")
+    assert info.value.code == "G6_TURN_BUDGET_EXCEEDED"
+    other = safe_db._charge_turn(2, "shared-thread")
+    assert isinstance(other, safe_db._TurnBudget) and other.in_flight == 1
+    safe_db._settle_turn(other, True, 10)
 
 
 async def test_g6_statically_rejected_sql_does_not_consume_budget(monkeypatch):
@@ -907,38 +940,160 @@ async def test_g6_statically_rejected_sql_does_not_consume_budget(monkeypatch):
 
 
 async def test_g6_cache_hit_does_not_consume_budget(monkeypatch):
-    """缓存命中不扣单轮额度：6 次未命中打满额度后，重复 SQL 命中仍成功。"""
+    """缓存命中不扣单轮额度：8 次未命中打满有效额度后，重复 SQL 命中仍成功。"""
     harness = Harness(monkeypatch, make_datasource(), OK_RESULT)
-    for index in range(6):
+    limit = safe_db.TURN_MAX_EFFECTIVE_QUERIES
+    for index in range(limit):
         sql = f"SELECT order_no FROM wms_orders WHERE order_no = 'SOc{index}' LIMIT 10"
         result = await safe_db.safe_readonly_query(1, 7, sql, thread_id="turn-cache")
         assert result["ok"] is True and result["cached"] is False
-    # 额度已满（6/6）；同 SQL 缓存命中仍应成功且不扣次
+    # 额度已满（8/8）；同 SQL 缓存命中仍应成功且不扣次
     cached = await safe_db.safe_readonly_query(
         1, 7, "SELECT order_no FROM wms_orders WHERE order_no = 'SOc0' LIMIT 10", thread_id="turn-cache",
     )
     assert cached["ok"] is True and cached["cached"] is True
-    assert harness.run_calls == 6
+    assert harness.run_calls == limit
     # 未命中新 SQL 才触发 G6
     blocked = await safe_db.safe_readonly_query(
         1, 7, "SELECT order_no FROM wms_orders WHERE order_no = 'SOc99' LIMIT 10", thread_id="turn-cache",
     )
     assert blocked["ok"] is False and blocked["guardrail_code"] == "G6_TURN_BUDGET_EXCEEDED"
-    assert harness.run_calls == 6
+    assert harness.run_calls == limit
 
 
 def test_g6_budget_resets_after_300s_window(monkeypatch):
     """超过 300 秒窗口后额度重置（用 monkeypatch 替换 monotonic）。"""
     clock = {"now": 1_000.0}
     monkeypatch.setattr(safe_db, "monotonic", lambda: clock["now"])
-    for _ in range(6):
-        safe_db._charge_turn(1, "turn-window")
+    for _ in range(safe_db.TURN_MAX_EFFECTIVE_QUERIES):
+        budget = safe_db._charge_turn(1, "turn-window")
+        safe_db._settle_turn(budget, True, 10)
     with pytest.raises(GuardrailError) as info:
         safe_db._charge_turn(1, "turn-window")
     assert info.value.code == "G6_TURN_BUDGET_EXCEEDED"
     clock["now"] += 301.0
-    safe_db._charge_turn(1, "turn-window")
-    assert safe_db._turns[(1, "turn-window")][1] == 1
+    fresh = safe_db._charge_turn(1, "turn-window")
+    safe_db._settle_turn(fresh, True, 15)
+    stored = safe_db._turns[(1, "turn-window")]
+    assert stored.effective_queries == 1
+    assert stored.total_attempts == 1
+    assert stored.in_flight == 0
+
+
+async def test_g6_tiered_budget_failed_and_total_attempts_limits(monkeypatch):
+    """分级预算：失败 6 次拦截、有效+失败合计 12 次总尝试拦截。"""
+    harness = Harness(monkeypatch, make_datasource(), OK_RESULT)
+    harness.run_error = RuntimeError("boom")
+    for index in range(safe_db.TURN_MAX_FAILED_QUERIES):
+        sql = f"SELECT order_no FROM wms_orders WHERE order_no = 'F{index}' LIMIT 10"
+        res = await safe_db.safe_readonly_query(1, 7, sql, thread_id="turn-fail")
+        assert res["ok"] is False and res["guardrail_code"] == "G5_QUERY_FAILED"
+    harness.run_error = None
+    blocked_fail = await safe_db.safe_readonly_query(
+        1, 7, "SELECT order_no FROM wms_orders WHERE order_no = 'F_ok' LIMIT 10", thread_id="turn-fail",
+    )
+    assert blocked_fail["ok"] is False and blocked_fail["guardrail_code"] == "G6_TURN_BUDGET_EXCEEDED"
+    assert str(safe_db.TURN_MAX_FAILED_QUERIES) in blocked_fail["reason"]
+    assert safe_db._turns[(1, "turn-fail")].failed_queries == safe_db.TURN_MAX_FAILED_QUERIES
+
+    # 5 次失败 + 7 次有效 = 12 次总尝试，均未触及单类上限，第 13 次被总尝试上限拦截
+    harness.run_error = RuntimeError("boom")
+    for index in range(5):
+        sql = f"SELECT order_no FROM wms_orders WHERE order_no = 'TF{index}' LIMIT 10"
+        assert (await safe_db.safe_readonly_query(1, 7, sql, thread_id="turn-total"))["ok"] is False
+    harness.run_error = None
+    for index in range(7):
+        sql = f"SELECT order_no FROM wms_orders WHERE order_no = 'TO{index}' LIMIT 10"
+        assert (await safe_db.safe_readonly_query(1, 7, sql, thread_id="turn-total"))["ok"] is True
+    blocked_total = await safe_db.safe_readonly_query(
+        1, 7, "SELECT order_no FROM wms_orders WHERE order_no = 'T13' LIMIT 10", thread_id="turn-total",
+    )
+    assert blocked_total["ok"] is False and blocked_total["guardrail_code"] == "G6_TURN_BUDGET_EXCEEDED"
+    assert str(safe_db.TURN_MAX_TOTAL_ATTEMPTS) in blocked_total["reason"]
+    budget = safe_db._turns[(1, "turn-total")]
+    assert budget.failed_queries == 5
+    assert budget.effective_queries == 7
+    assert budget.total_attempts == safe_db.TURN_MAX_TOTAL_ATTEMPTS
+
+
+async def test_g6_concurrent_in_flight_reservation_and_exception_release(monkeypatch):
+    """并发 in_flight 占位拦截超额并发请求，且异常退出时释放 in_flight 占位。"""
+    harness = Harness(monkeypatch, make_datasource(max_connections=5), OK_RESULT)
+    entered = 0
+    all_entered = asyncio.Event()
+    release = asyncio.Event()
+    fail_indices = {1, 3, 5, 7}
+
+    async def indexed_run(source, operation):
+        nonlocal entered
+        idx = entered
+        entered += 1
+        if entered == safe_db.TURN_MAX_EFFECTIVE_QUERIES:
+            all_entered.set()
+        await release.wait()
+        if idx in fail_indices:
+            raise RuntimeError("transient error")
+        return dict(OK_RESULT)
+
+    monkeypatch.setattr(safe_db, "_run", indexed_run)
+    tasks = [
+        asyncio.create_task(
+            safe_db.safe_readonly_query(
+                1, 7, f"SELECT order_no FROM wms_orders WHERE order_no = 'C{i}' LIMIT 10", thread_id="turn-conc",
+            )
+        )
+        for i in range(safe_db.TURN_MAX_EFFECTIVE_QUERIES)
+    ]
+    await all_entered.wait()
+    assert safe_db._turns[(1, "turn-conc")].in_flight == safe_db.TURN_MAX_EFFECTIVE_QUERIES
+
+    # 8 个在途时第 9 个并发请求立即被 G6 拦截
+    blocked = await safe_db.safe_readonly_query(
+        1, 7, "SELECT order_no FROM wms_orders WHERE order_no = 'C_extra' LIMIT 10", thread_id="turn-conc",
+    )
+    assert blocked["ok"] is False and blocked["guardrail_code"] == "G6_TURN_BUDGET_EXCEEDED"
+
+    release.set()
+    results = await asyncio.gather(*tasks)
+    assert sum(1 for r in results if r["ok"]) == 4
+    assert sum(1 for r in results if not r["ok"]) == 4
+    budget = safe_db._turns[(1, "turn-conc")]
+    assert budget.in_flight == 0
+    assert budget.effective_queries == 4
+    assert budget.failed_queries == 4
+    assert budget.total_attempts == 8
+
+    # 释放后可继续发起（未触及 8/6/12 上限）
+    monkeypatch.setattr(safe_db, "_run", lambda _s, _op: asyncio.sleep(0, result=dict(OK_RESULT)))
+    follow = await safe_db.safe_readonly_query(
+        1, 7, "SELECT order_no FROM wms_orders WHERE order_no = 'C_after' LIMIT 10", thread_id="turn-conc",
+    )
+    assert follow["ok"] is True
+    assert harness.audits
+
+
+async def test_g6_total_elapsed_ms_limit_blocks_subsequent_query(monkeypatch):
+    """单轮累计耗时达到 TURN_MAX_ELAPSED_MS 后拦截后续查询。"""
+    clock = {"now": 1_000.0}
+    monkeypatch.setattr(safe_db, "monotonic", lambda: clock["now"])
+    Harness(monkeypatch, make_datasource(), OK_RESULT)
+
+    async def slow_run(_source, _operation):
+        clock["now"] += (safe_db.TURN_MAX_ELAPSED_MS + 100) / 1000.0
+        return dict(OK_RESULT)
+
+    monkeypatch.setattr(safe_db, "_run", slow_run)
+    first = await safe_db.safe_readonly_query(
+        1, 7, "SELECT order_no FROM wms_orders WHERE order_no = 'E1' LIMIT 10", thread_id="turn-elapsed",
+    )
+    assert first["ok"] is True
+    assert safe_db._turns[(1, "turn-elapsed")].total_elapsed_ms >= safe_db.TURN_MAX_ELAPSED_MS
+
+    blocked = await safe_db.safe_readonly_query(
+        1, 7, "SELECT order_no FROM wms_orders WHERE order_no = 'E2' LIMIT 10", thread_id="turn-elapsed",
+    )
+    assert blocked["ok"] is False and blocked["guardrail_code"] == "G6_TURN_BUDGET_EXCEEDED"
+    assert f"{safe_db.TURN_MAX_ELAPSED_MS // 1000} 秒" in blocked["reason"]
 
 
 # ---------------------------------------------------------------- G7 缓存
@@ -1558,9 +1713,13 @@ async def test_export_datasource_catalog_pagination_and_mcp_tool(monkeypatch):
     monkeypatch.setattr(safe_db, "_lookup", lambda *_a: asyncio.sleep(0, result=source))
 
     table_rows = [
-        {"table_schema": "wms_db", "table_name": f"tb_item_{i:02d}", "table_comment": f"表{i}"}
-        for i in range(25)
+        {"table_schema": "wms_db", "table_name": f"tb_item_{chr(97 + i)}", "table_comment": f"表{i}"}
+        for i in range(24)
     ]
+    table_rows.extend(
+        {"table_schema": "wms_db", "table_name": f"tb_shard_{i}", "table_comment": "分表"}
+        for i in range(3)
+    )
     batch_sizes: list[int] = []
 
     class CatalogCursor:
@@ -1589,6 +1748,7 @@ async def test_export_datasource_catalog_pagination_and_mcp_tool(monkeypatch):
                     "table_name": tname,
                     "column_name": f"col_{c}",
                     "data_type": "varchar",
+                    "column_comment": f"注释{c}",
                 }
                 for tname in self._last_params[1:]
                 for c in range(45)
@@ -1603,10 +1763,11 @@ async def test_export_datasource_catalog_pagination_and_mcp_tool(monkeypatch):
     page1 = await safe_db.export_datasource_catalog(1, 7, cursor=0, page_size=22)
     assert page1["ok"] is True
     assert page1["total_logical_tables"] == 25
+    assert page1["total_physical_tables"] == 27
     assert page1["has_more"] is True
     assert page1["next_cursor"] == 22
     assert len(page1["items"]) == 22
-    assert len(page1["items"][0]["columns_summary"]) == 40
+    assert len(page1["items"][0]["columns_summary"]) == 45
     assert batch_sizes == [20, 2]
 
     page2 = await safe_db.export_datasource_catalog(1, 7, cursor=22, page_size=22)
@@ -1614,3 +1775,260 @@ async def test_export_datasource_catalog_pagination_and_mcp_tool(monkeypatch):
     assert page2["has_more"] is False
     assert page2["next_cursor"] is None
     assert len(page2["items"]) == 3
+    shard_group = page2["items"][-1]
+    assert shard_group["logical_table"] == "tb_shard"
+    assert shard_group["shard_count"] == 3
+    assert shard_group["sample_table"] == "tb_shard_0"
+
+
+@pytest.mark.asyncio
+async def test_export_datasource_catalog_50_cols_no_truncation_keeps_comment_and_filters_credentials(monkeypatch):
+    source = make_datasource(engine="mysql")
+    monkeypatch.setattr(safe_db, "_lookup", lambda *_a: asyncio.sleep(0, result=source))
+    table_rows = [{"table_schema": "wms_db", "table_name": "tb_orders", "table_comment": "订单表"}]
+    col_rows = [
+        {
+            "table_schema": "wms_db",
+            "table_name": "tb_orders",
+            "column_name": f"biz_col_{i:02d}",
+            "data_type": "varchar",
+            "column_comment": f"业务列注释_{i:02d}",
+        }
+        for i in range(50)
+    ]
+    for cred in ("appKey", "appSecret", "mes_token", "videoFtp", "phone"):
+        col_rows.append(
+            {
+                "table_schema": "wms_db",
+                "table_name": "tb_orders",
+                "column_name": cred,
+                "data_type": "varchar",
+                "column_comment": "敏感列",
+            }
+        )
+
+    class CatalogCursor:
+        def __init__(self):
+            self._last_sql = ""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql, params=None):
+            self._last_sql = sql
+
+        def fetchall(self):
+            return table_rows if "information_schema.tables" in self._last_sql else col_rows
+
+    class CatalogConn:
+        def cursor(self):
+            return CatalogCursor()
+
+    monkeypatch.setattr(safe_db, "_run", lambda _s, op: asyncio.sleep(0, result=op(CatalogConn())))
+
+    res = await safe_db.export_datasource_catalog(1, 7)
+    assert res["ok"] is True
+    summary = res["items"][0]["columns_summary"]
+    assert len(summary) == 50
+    exported_names = {c["name"] for c in summary}
+    assert {"appKey", "appSecret", "mes_token", "videoFtp", "phone"}.isdisjoint(exported_names)
+    assert summary[0] == {"name": "biz_col_00", "type": "varchar", "comment": "业务列注释_00"}
+    assert summary[49] == {"name": "biz_col_49", "type": "varchar", "comment": "业务列注释_49"}
+
+
+def test_group_physical_tables_folds_base_table_with_numbered_shards():
+    rows = [{"table_schema": "wms_db", "table_name": "tb_task_order", "table_comment": "订单主表"}]
+    rows.extend(
+        {"table_schema": "wms_db", "table_name": f"tb_task_order{i}", "table_comment": ""}
+        for i in range(10)
+    )
+    rows.extend(
+        [
+            {"table_schema": "wms_db", "table_name": "tb_logistics", "table_comment": ""},
+            {"table_schema": "wms_db", "table_name": "tb_logistics1", "table_comment": ""},
+            {"table_schema": "wms_db", "table_name": "tb_logistics2", "table_comment": ""},
+        ]
+    )
+
+    groups = safe_db._group_physical_tables(rows)
+    by_name = {g["logical_table"]: g for g in groups}
+
+    assert "tb_task_order" in by_name
+    assert by_name["tb_task_order"]["shard_count"] == 11
+    assert by_name["tb_task_order"]["sample_table"] == "tb_task_order0"
+    assert by_name["tb_task_order"]["shard_pattern_candidate"] == "tb_task_order*"
+
+    assert "tb_logistics" in by_name
+    assert "tb_logistics1" in by_name
+    assert "tb_logistics2" in by_name
+    assert by_name["tb_logistics"]["shard_count"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pattern", ["tb_task_order%", "tb_task_order"])
+async def test_inspect_datasource_schema_keeps_shard_group_and_samples_nonempty_shard(monkeypatch, pattern):
+    """通配符 tb_task_order% 与精确传母表 tb_task_order 均不丢弃分表组，且采样非空分表。"""
+    source = make_datasource(engine="mysql")
+    monkeypatch.setattr(safe_db, "_lookup", lambda *_a: asyncio.sleep(0, result=source))
+
+    table_rows = [{"table_schema": "wms_db", "table_name": "tb_task_order", "table_comment": "空模板"}]
+    table_rows.extend(
+        {"table_schema": "wms_db", "table_name": f"tb_task_order{i}", "table_comment": ""}
+        for i in range(10)
+    )
+    col_rows = [
+        {"table_schema": "wms_db", "table_name": "tb_task_order0", "column_name": "id", "data_type": "bigint"},
+        {"table_schema": "wms_db", "table_name": "tb_task_order0", "column_name": "order_no", "data_type": "varchar"},
+    ]
+
+    class SchemaCursor:
+        def __init__(self):
+            self._last_sql = ""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql, params=None):
+            self._last_sql = sql
+
+        def fetchall(self):
+            return table_rows if "information_schema.tables" in self._last_sql else col_rows
+
+    class SchemaConn:
+        def cursor(self):
+            return SchemaCursor()
+
+    monkeypatch.setattr(safe_db, "_run", lambda _s, op: asyncio.sleep(0, result=op(SchemaConn())))
+
+    res = await safe_db.inspect_datasource_schema(1, 7, table_pattern=pattern)
+    assert res["ok"] is True
+    assert res["mode"] == "pattern_columns"
+    assert res["sampled_tables"] == ["tb_task_order0"]
+    assert res["table_groups"][0]["logical_table"] == "tb_task_order"
+    assert res["table_groups"][0]["shard_count"] == 11
+    assert res["table_groups"][0]["sample_table"] == "tb_task_order0"
+
+
+@pytest.mark.parametrize(
+    ("base", "sep", "indices", "has_template", "expected_type", "hint_tokens"),
+    [
+        ("tb_waybill", "", range(1, 13), True, "monthly_1_12", ("月份1~12", "tb_waybill<月份1~12>", "空模板")),
+        ("tb_waybill", "_", range(1, 13), False, "monthly_1_12", ("月份1~12", "tb_waybill_<月份1~12>")),
+        ("tb_order_log", "_", range(0, 12), True, "monthly_0_11", ("0~11", "缺少后缀 12", "空模板")),
+        ("tb_supplier_item", "", range(0, 10), True, "supplier_mod_10", ("supplier_id % 10", "空模板")),
+        ("tb_task_order", "", range(0, 100), True, "supplier_mod_100", ("supplier_id % 100", "空模板")),
+    ],
+)
+def test_group_physical_tables_shard_types_and_hints(base, sep, indices, has_template, expected_type, hint_tokens):
+    rows = []
+    if has_template:
+        rows.append({"table_schema": "wms_db", "table_name": base, "table_comment": "母表"})
+    rows.extend(
+        {"table_schema": "wms_db", "table_name": f"{base}{sep}{i}", "table_comment": ""}
+        for i in indices
+    )
+    groups = safe_db._group_physical_tables(rows)
+    assert len(groups) == 1
+    group = groups[0]
+    assert group["logical_table"] == base
+    assert group["shard_type"] == expected_type
+    assert group["missing_shards"] == []
+    for token in hint_tokens:
+        assert token in group["shard_rule_hint"]
+
+
+@pytest.mark.asyncio
+async def test_g4_physical_table_missing_template_and_cte_allowed(monkeypatch):
+    """缺表拦截 G4_SHARD_TABLE_NOT_FOUND、空模板母表拦截 G4_TEMPLATE_TABLE_FORBIDDEN、CTE 虚拟表放行。"""
+    source = make_datasource(engine="mysql", dsn_ref="mysql://u:p@127.0.0.1:3306/wms_db")
+    harness = Harness(monkeypatch, source)
+
+    table_rows = [{"table_schema": "wms_db", "table_name": "tb_order_log", "table_comment": "母表"}]
+    table_rows.extend(
+        {"table_schema": "wms_db", "table_name": f"tb_order_log_{i}", "table_comment": ""}
+        for i in range(12)
+    )
+
+    class PhysicalCursor(FakeCursor):
+        def execute(self, sql, params=None):
+            self.last_sql = sql
+
+        def fetchall(self):
+            if "information_schema.tables" in self.last_sql:
+                return table_rows
+            return []
+
+    class PhysicalConn(FakeConn):
+        def cursor(self, *args, **kwargs):
+            return PhysicalCursor([], [])
+
+    async def fake_run(_source, operation):
+        harness.run_calls += 1
+        return operation(PhysicalConn())
+
+    monkeypatch.setattr(safe_db, "_run", fake_run)
+    monkeypatch.setattr(safe_db, "_query", lambda *_a, **_kw: dict(OK_RESULT))
+
+    missing = await safe_db.safe_readonly_query(
+        1, 7, "SELECT order_no FROM tb_order_log_12 WHERE order_no = 'SO1' LIMIT 10",
+    )
+    assert missing["ok"] is False
+    assert missing["guardrail_code"] == "G4_SHARD_TABLE_NOT_FOUND"
+    assert "tb_order_log_0 ~ tb_order_log_11" in missing["reason"]
+
+    template = await safe_db.safe_readonly_query(
+        1, 7, "SELECT order_no FROM tb_order_log WHERE order_no = 'SO1' LIMIT 10",
+    )
+    assert template["ok"] is False
+    assert template["guardrail_code"] == "G4_TEMPLATE_TABLE_FORBIDDEN"
+    assert "tb_order_log_0" in template["reason"]
+
+    cte_ok = await safe_db.safe_readonly_query(
+        1,
+        7,
+        "WITH cte_orders AS (SELECT order_no FROM tb_order_log_0 WHERE order_no = 'SO1') "
+        "SELECT order_no FROM cte_orders WHERE order_no = 'SO1' LIMIT 10",
+    )
+    assert cte_ok["ok"] is True
+
+
+@pytest.mark.parametrize(
+    ("exc_cls", "code", "msg", "expected_guardrail", "expected_hint"),
+    [
+        (pymysql.err.OperationalError, 1054, "Unknown column 'bad_col' in 'field list'", "G5_QUERY_FAILED", "列名"),
+        (pymysql.err.ProgrammingError, 1054, "Unknown column 'bad_col' in 'field list'", "G5_QUERY_FAILED", "列名"),
+        (pymysql.err.ProgrammingError, 1146, "Table 'wms.missing_tbl' doesn't exist", "G5_QUERY_FAILED", None),
+        (pymysql.err.ProgrammingError, 1064, "You have an error in your SQL syntax", "G5_QUERY_FAILED", None),
+        (pymysql.err.OperationalError, 2003, "Can't connect to MySQL server", "G1_CONNECTION_FAILED", None),
+        (pymysql.err.OperationalError, 1045, "Access denied for user", "G1_CONNECTION_FAILED", None),
+        (pymysql.err.OperationalError, 3024, "Query execution was interrupted, maximum statement execution time exceeded", "G5_QUERY_TIMEOUT", None),
+        (pymysql.err.OperationalError, 1317, "Query execution was interrupted", "G5_QUERY_TIMEOUT", None),
+    ],
+)
+async def test_mysql_exception_mapping(
+    monkeypatch,
+    exc_cls,
+    code,
+    msg,
+    expected_guardrail,
+    expected_hint,
+):
+    """验证 MySQL 常见错误码（1054/1146/1064/2003/1045/3024/1317）准确映射到对应护栏码。"""
+    ds = make_datasource(engine="mysql", dsn_ref="mysql+pymysql://readonly:pw@127.0.0.1:3306/wms_demo")
+    harness = Harness(monkeypatch, ds)
+    harness.run_error = exc_cls(code, msg)
+
+    res = await safe_db.safe_readonly_query(1, 7, "SELECT id FROM wms_orders WHERE id = 1 LIMIT 10")
+
+    assert res["ok"] is False
+    assert res["guardrail_code"] == expected_guardrail
+    if expected_hint:
+        assert expected_hint in res["reason"]
+
+

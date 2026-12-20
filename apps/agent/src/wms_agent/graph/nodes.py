@@ -43,9 +43,11 @@ from wms_agent.graph.guards import (
     _compact_tool_message,
     _extract_tenant_supplement,
     _flush_operator_line_buffer,
+    _flush_support_line_buffer,
     _hide_operator_technical_details,
     _prev_human_query,
     _resolve_bound_tenants,
+    _sanitize_support_answer_sections,
     classify_fast_route,
     detect_route_intent,
     detect_wants_ticket_action,
@@ -679,6 +681,81 @@ async def router_node(
 # ============================================================
 
 
+def _estimate_diagnose_max_steps(
+    query: str,
+    role: str | None,
+    *,
+    has_datasources: bool,
+    has_repos: bool,
+    is_demo_query: bool,
+) -> int:
+    """按问题复杂度、角色权限与可用数据源/代码仓动态估算排查最大步数。"""
+    if (not has_datasources and not has_repos) or is_demo_query:
+        return 4
+
+    q = query or ""
+    complex_keywords = (
+        "原因",
+        "为什么",
+        "怎么算",
+        "异常",
+        "失败",
+        "报错",
+        "卡单",
+        "未同步",
+        "日志",
+        "时区",
+        "跨仓",
+        "链路",
+        "排查",
+    )
+    entity_groups = (
+        ("订单", "单号", "出库单", "入库单"),
+        ("运单", "物流", "轨迹", "面单", "承运商"),
+        ("仓库", "库位", "库存", "波次", "拣货"),
+        ("费用", "账单", "计费", "结算", "赔付"),
+        ("租户", "客户", "货主"),
+    )
+    entity_hits = sum(1 for group in entity_groups if any(k in q for k in group))
+
+    if any(k in q for k in complex_keywords) or entity_hits >= 2:
+        if role == "operator":
+            return 7
+        if role == "support":
+            return 8
+        if role in ("admin", "developer"):
+            return 12
+        return 6
+
+    medium_keywords = (
+        "仓库",
+        "物流",
+        "运单",
+        "费用",
+        "账单",
+        "库存",
+        "明细",
+        "对比",
+        "核对",
+    )
+    if any(k in q for k in medium_keywords):
+        if role == "operator":
+            return 6
+        if role == "support":
+            return 7
+        if role in ("admin", "developer"):
+            return 9
+        return 5
+
+    if role == "operator":
+        return 4
+    if role == "support":
+        return 5
+    if role in ("admin", "developer"):
+        return 6
+    return 4
+
+
 async def diagnose_agent_node(
     state: AgentState,
     config: RunnableConfig = {},
@@ -696,17 +773,23 @@ async def diagnose_agent_node(
     workspace_id = state.get("workspace_id")
     scope_context = state.get("data_scope")
     role = (config.get("metadata") or {}).get("user_role", state.get("user_role"))
-    can_access_code = role in ("admin", "developer", "support")
+    can_direct_code_only = role in ("admin", "developer", "support")
+    can_internal_code_read = (
+        role in ("admin", "developer", "support", "operator")
+        and workspace_id is not None
+        and state.get("user_id") is not None
+        and scope_context is not None
+    )
     diagnose_mode = state.get("diagnose_mode")
     if diagnose_mode == "code_only":
         # 路由已判纯代码追踪；这里只保留角色硬权限，避免无读码权限被上一轮状态带入。
-        code_only_mode = can_access_code
+        code_only_mode = can_direct_code_only
     elif diagnose_mode == "full":
         code_only_mode = False
     else:
         # 未传 diagnose_mode 时沿用原问句判定，兼容直接调用本节点的旧单测。
         code_only_mode = (
-            can_access_code
+            can_direct_code_only
             and is_code_flow_query(query)
             and not _BUSINESS_ENTITY_RE.search(query)
             and not _REAL_ORDER_NO_RE.search(query)
@@ -745,7 +828,7 @@ async def diagnose_agent_node(
                 if "demo" not in str(v.get("name") or "").lower()
             }
     repos: dict[int, dict[str, Any]] = {}
-    if can_access_code and workspace_id is not None:
+    if can_internal_code_read and workspace_id is not None:
         repo_rows = await db.fetch_all(
             """
             SELECT id, name, language_stack, COALESCE(index_meta->>'description', '') AS description
@@ -974,17 +1057,18 @@ async def diagnose_agent_node(
                 if schema_hints and convo and isinstance(convo[0], SystemMessage):
                     convo[0] = SystemMessage(content=f"{system_prompt}\n\n{schema_hints}")
 
-    # 按角色与是否挂载代码仓控制排查步数，避免运营/无仓场景空转。
-    if role == "operator":
-        max_steps = 5 if (datasources and not is_demo_query) else 4
-    elif role == "support" and repos:
-        max_steps = 6
-    elif role in ("admin", "developer") and repos:
-        max_steps = 10
-    else:
-        max_steps = 4
+    # 按角色、复杂度与是否挂载数据源/代码仓动态控制排查步数，避免空转。
+    max_steps = _estimate_diagnose_max_steps(
+        query,
+        role,
+        has_datasources=bool(datasources),
+        has_repos=bool(repos),
+        is_demo_query=is_demo_query,
+    )
     sql_repair_count = 0
     consecutive_empty_code_searches = 0
+    consecutive_schema_only_rounds = 0
+    schema_stop_reminded = False
     for _step in range(max_steps):
         remaining = soft_deadline - time.monotonic()
         if remaining <= 1.0:
@@ -1097,6 +1181,9 @@ async def diagnose_agent_node(
                 )
 
         # 3. 严格按原始 tool_calls 顺序回发 tool_end、记录轨迹并追加 ToolMessage
+        round_has_schema = False
+        round_has_non_schema = False
+        round_has_progress = False
         for (call_id, tool_name, tool_args), (summary, duration_ms) in zip(
             prepared_calls, results, strict=True
         ):
@@ -1136,6 +1223,24 @@ async def diagnose_agent_node(
                 order_context.setdefault("code_evidences", []).append(
                     {"tool": tool_name, "args": tool_args, "summary": summary}
                 )
+            if tool_name == "inspect_datasource_schema":
+                round_has_schema = True
+            else:
+                round_has_non_schema = True
+                if tool_name == "safe_readonly_query":
+                    if isinstance(summary, dict) and summary.get("ok") is True:
+                        round_has_progress = True
+                elif tool_name in CODE_READ_TOOLS:
+                    if (
+                        isinstance(summary, dict)
+                        and summary.get("ok") is not False
+                        and summary.get("found") is not False
+                        and not (
+                            isinstance(summary.get("matches"), list)
+                            and not summary.get("matches")
+                        )
+                    ):
+                        round_has_progress = True
 
             tool_content = _compact_tool_message(summary)
             if (
@@ -1194,6 +1299,22 @@ async def diagnose_agent_node(
                     tool_call_id=call_id,
                     name=tool_name,
                     content=tool_content,
+                )
+            )
+
+        if round_has_progress:
+            consecutive_schema_only_rounds = 0
+        elif round_has_schema and not round_has_non_schema:
+            consecutive_schema_only_rounds += 1
+
+        if consecutive_schema_only_rounds >= 3 and not schema_stop_reminded:
+            schema_stop_reminded = True
+            convo.append(
+                HumanMessage(
+                    content=(
+                        "【系统收口提醒】已连续探查多次表结构仍未定位到目标列，"
+                        "请勿继续枚举表结构，请直接回复 `DONE` 进入结果汇总。"
+                    )
                 )
             )
 
@@ -1879,16 +2000,19 @@ async def synthesize_node(
     )
 
     role = config.get("metadata", {}).get("user_role", state.get("user_role"))
-    operator_view = role not in ("admin", "developer", "support")
-    if role == "support":
+    operator_view = role == "operator"
+    support_view = role == "support"
+    tech_view = role in ("admin", "developer")
+    if support_view:
         system_prompt = _SYNTHESIZE_SYSTEM_PROMPT + _SUPPORT_SYNTHESIS_RULE
-    elif role in ("admin", "developer"):
+    elif tech_view:
         # 研发/管理员：只拼公共底座 + 技术视角，彻底避开客服/运营互斥指令
         system_prompt = (
             _SYNTHESIS_COMMON_BASE
             + _DEVELOPER_SYNTHESIS_RULE.removesuffix(_SYNTHESIS_EVIDENCE_RULE)
         )
     else:
+        operator_view = True
         system_prompt = _SYNTHESIS_COMMON_BASE + _OPERATOR_SYNTHESIS_RULE
     citations = state.get("citations") or []
     if (
@@ -1947,6 +2071,28 @@ async def synthesize_node(
             tool_facts["订单排查结论"] = sanitize_playbook_for_operator(
                 order_context["playbook_result"]
             )
+        raw_code_evidences = order_context.get("code_evidences") or []
+        if raw_code_evidences:
+            stripped_keys = {"snippet", "content", "path", "repo", "file_path", "symbol"}
+            cleaned_rules: list[dict[str, Any]] = []
+            for ev in raw_code_evidences:
+                if not isinstance(ev, dict):
+                    continue
+                summary_obj = ev.get("summary")
+                if not isinstance(summary_obj, dict):
+                    continue
+                sanitized_entry: dict[str, Any] = {}
+                for k, v in summary_obj.items():
+                    if k in stripped_keys:
+                        continue
+                    if isinstance(v, str):
+                        sanitized_entry[k] = _hide_operator_technical_details(v, state)
+                    else:
+                        sanitized_entry[k] = v
+                if sanitized_entry:
+                    cleaned_rules.append(sanitized_entry)
+            if cleaned_rules:
+                tool_facts["业务规则说明"] = cleaned_rules
     ds_evidences = [
         ev for ev in (order_context.get("datasource_evidences") or [])
         if isinstance(ev, dict) and isinstance(ev.get("summary"), dict)
@@ -1988,6 +2134,13 @@ async def synthesize_node(
     usage = {"prompt_tokens": 0, "completion_tokens": 0}
     degraded = False
     op_line_buf = ""
+    support_line_buf = ""
+    support_in_handoff = False
+    support_in_fence = False
+    allow_support_handoff = (
+        state.get("route_intent") == "ops_diagnose"
+        and (bool(ds_evidences) or bool(order_context.get("code_evidences")))
+    )
 
     try:
         async with asyncio.timeout(settings.llm_timeout_seconds):
@@ -2008,6 +2161,18 @@ async def synthesize_node(
                         )
                         for piece in ready_lines:
                             _emit("token", {"content": piece})
+                    elif support_view:
+                        support_line_buf += text
+                        support_line_buf, ready_lines, support_in_handoff, support_in_fence = _flush_support_line_buffer(
+                            support_line_buf,
+                            state,
+                            allow_handoff=allow_support_handoff,
+                            in_handoff=support_in_handoff,
+                            in_fence=support_in_fence,
+                            flush_all=False,
+                        )
+                        for piece in ready_lines:
+                            _emit("token", {"content": piece})
                     else:
                         _emit("token", {"content": text})
                 c_usage = _extract_usage(chunk)
@@ -2024,11 +2189,33 @@ async def synthesize_node(
             error=str(exc),
             partial_chunks=len(chunks),
         )
-        if operator_view:
+        if operator_view and op_line_buf:
+            op_line_buf, ready_lines = _flush_operator_line_buffer(
+                op_line_buf, state, flush_all=True
+            )
+            for piece in ready_lines:
+                _emit("token", {"content": piece})
+        if support_view and support_line_buf:
+            support_line_buf, ready_lines, support_in_handoff, support_in_fence = _flush_support_line_buffer(
+                support_line_buf,
+                state,
+                allow_handoff=allow_support_handoff,
+                in_handoff=support_in_handoff,
+                in_fence=support_in_fence,
+                flush_all=True,
+            )
+            for piece in ready_lines:
+                _emit("token", {"content": piece})
+        if operator_view or support_view:
             if not chunks:
                 chunks.append(_OPERATOR_RETRY_ANSWER)
                 _emit("token", {"content": _OPERATOR_RETRY_ANSWER})
                 op_line_buf = ""
+                support_line_buf = ""
+            else:
+                suffix = "\n\n> 提示：本次内容生成中途中断，请稍后重试。"
+                chunks.append(suffix)
+                _emit("token", {"content": suffix})
         elif not chunks:
             fallback_text = _build_degraded_answer(
                 user_query=state["user_query"],
@@ -2050,10 +2237,27 @@ async def synthesize_node(
         )
         for piece in ready_lines:
             _emit("token", {"content": piece})
+    if support_view and support_line_buf:
+        support_line_buf, ready_lines, support_in_handoff, support_in_fence = _flush_support_line_buffer(
+            support_line_buf,
+            state,
+            allow_handoff=allow_support_handoff,
+            in_handoff=support_in_handoff,
+            in_fence=support_in_fence,
+            flush_all=True,
+        )
+        for piece in ready_lines:
+            _emit("token", {"content": piece})
 
     final_answer = "".join(chunks).strip()
     if operator_view:
         final_answer = _hide_operator_technical_details(final_answer, state)
+    elif support_view:
+        final_answer = _sanitize_support_answer_sections(
+            final_answer, state, allow_handoff=allow_support_handoff
+        )
+    elif tech_view and "datasource_query_status" in final_answer:
+        final_answer = final_answer.replace("datasource_query_status", "数据库查询状态")
     workspace_id = state.get("workspace_id")
     if final_answer and not degraded and workspace_id is not None:
         query = state["user_query"]

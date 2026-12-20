@@ -191,7 +191,9 @@ export function MessageList({
               {message.error ? (
                 <div className="mt-4 rounded-xl border border-line bg-surface px-4 py-3 text-sm leading-6 text-ink-2">
                   <p>
-                    {message.error.code}：{message.error.message}
+                    {userRole !== "developer" && userRole !== "admin"
+                      ? message.error.message
+                      : `${message.error.code}：${message.error.message}`}
                   </p>
                   <Button className="mt-2" size="sm" variant="outline" onClick={onRetry}>
                     重试
@@ -214,7 +216,7 @@ export function MessageList({
                   </button>
                 </div>
               ) : null}
-              {message.done && userRole !== "operator" ? (
+              {message.done && (userRole === "developer" || userRole === "admin") ? (
                 <details className="meta">
                   <summary>运行信息</summary>
                   <div>{runMeta(message)}</div>

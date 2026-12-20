@@ -10,7 +10,7 @@ from langchain_core.messages import HumanMessage
 
 from wms_agent.graph.prompts import _OPERATOR_RETRY_ANSWER, _OPERATOR_SYSTEM_PHRASES
 from wms_agent.graph.state import AgentState
-from wms_agent.mcp_client import DATASOURCE_READ_TOOLS
+from wms_agent.mcp_client import CODE_READ_TOOLS, DATASOURCE_READ_TOOLS
 
 # ============================================================
 # 显式写操作触发边界（严格避免与 40 题只读评测冲突）
@@ -360,6 +360,16 @@ def _resolve_bound_tenants(
             merged.append(val)
     return merged
 
+_PUBLIC_LOG_OR_WAREHOUSE_RE = re.compile(
+    r"(?:tb_apilog(?:_extend)?|tb_cheap_shipfee_log|tb_jt_api_log|tb_warehouse"
+    r"|日志库|接口日志|极兔日志|运费试算日志|仓库时区|仓库\s*\d+)",
+    re.IGNORECASE,
+)
+_TENANT_DOC_ENTITY_RE = re.compile(
+    r"(?:订单|入库单|出库单|调拨单|运单|账单|费用|SKU|库存)",
+    re.IGNORECASE,
+)
+
 def _check_missing_tenant_prompt(
     query: str,
     role: str,
@@ -391,6 +401,14 @@ def _check_missing_tenant_prompt(
         return None
 
     bound_tenants = _resolve_bound_tenants(data_scope, allowed_tenants)
+    if (
+        role in ("support", "developer", "admin")
+        and not bound_tenants
+        and _PUBLIC_LOG_OR_WAREHOUSE_RE.search(query)
+        and not _REAL_ORDER_NO_RE.search(query)
+        and not _TENANT_DOC_ENTITY_RE.search(query)
+    ):
+        return None
     if role == "operator":
         if len(bound_tenants) == 1:
             return None
@@ -641,7 +659,28 @@ _SQL_ANSWER_RE = re.compile(
     re.IGNORECASE,
 )
 
-def _hide_operator_technical_details(answer: str, state: AgentState) -> str:
+_CODE_PATH_RE = re.compile(
+    r"(?:[A-Za-z0-9_.-]+[/\\])*[A-Za-z0-9_.-]+\.(?:java|py|xml|ts|tsx)\b"
+)
+_TB_NAME_RE = re.compile(r"\btb_[a-z0-9_]+\b", re.IGNORECASE)
+_ERROR_CODE_RE = re.compile(
+    r"\b(?:G[1-8]_[A-Z0-9_]+|LLM_TIMEOUT|AGENT_EXECUTION_ERROR|REQUEST_TIMEOUT|TENANT_ACCESS_DENIED)\b"
+)
+_BIZ_DATA_PAREN_RE = re.compile(r"[（(]\s*业务数据\s*[=:：]\s*[A-Za-z0-9_-]+\s*[)）]")
+_OPERATOR_ESCALATION_RE = re.compile(r"(?:或转研发排查|或转技术排查|转研发排查|转技术排查)(?!单)")
+
+def _add_path_identifier(identifiers: set[str], raw_path: Any) -> None:
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return
+    p = raw_path.strip()
+    identifiers.add(p)
+    base = p.replace("\\", "/").rsplit("/", 1)[-1]
+    if base:
+        identifiers.add(base)
+
+def _hide_operator_technical_details(
+    answer: str, state: AgentState, *, is_operator: bool = True
+) -> str:
     """校验完整答复，防止跨多个模型输出片段的语句、代码仓代号或内部系统词提前送达客户端。"""
     if _SQL_ANSWER_RE.search(answer):
         return _OPERATOR_RETRY_ANSWER
@@ -649,6 +688,10 @@ def _hide_operator_technical_details(answer: str, state: AgentState) -> str:
     cleaned = answer
     for phrase, replacement in _OPERATOR_SYSTEM_PHRASES:
         cleaned = cleaned.replace(phrase, replacement)
+
+    cleaned = _CODE_PATH_RE.sub("业务规则", cleaned)
+    cleaned = _TB_NAME_RE.sub("业务数据", cleaned)
+    cleaned = _ERROR_CODE_RE.sub("系统处理受限", cleaned)
 
     identifiers = {
         "orders_archive",
@@ -663,50 +706,168 @@ def _hide_operator_technical_details(answer: str, state: AgentState) -> str:
         "wms-zipLabel-run",
     }
     for trace in state.get("tool_traces") or []:
-        if trace.get("tool") not in DATASOURCE_READ_TOOLS:
-            continue
+        tool_name = trace.get("tool")
         summary = trace.get("summary") or {}
-        identifiers.update(
-            name for name in (summary.get("datasource_name"),) if isinstance(name, str) and name
-        )
-        identifiers.update(
-            name for name in (summary.get("tables") or []) if isinstance(name, str) and name
-        )
-        for column in summary.get("columns") or []:
-            if isinstance(column, str) and column:
-                identifiers.add(column)
-            elif isinstance(column, dict):
-                identifiers.update(
-                    name for name in (column.get("table_name"), column.get("column_name"))
-                    if isinstance(name, str) and name
-                )
-        sql = (trace.get("args") or {}).get("sql")
-        if isinstance(sql, str):
-            for m in re.finditer(
-                r'\b(?:FROM|JOIN)\s+["`]?([A-Za-z_][A-Za-z0-9_$]*)["`]?(?:\s*\.\s*["`]?([A-Za-z_][A-Za-z0-9_$]*)["`]?)?',
-                sql,
-                re.IGNORECASE,
-            ):
-                first, second = m.group(1), m.group(2)
-                if first:
-                    identifiers.add(first)
-                if second:
-                    identifiers.add(second)
-                    identifiers.add(f"{first}.{second}")
+        args = trace.get("args") or {}
+        if tool_name in DATASOURCE_READ_TOOLS:
+            identifiers.update(
+                name for name in (summary.get("datasource_name"),) if isinstance(name, str) and name
+            )
+            identifiers.update(
+                name for name in (summary.get("tables") or []) if isinstance(name, str) and name
+            )
+            for column in summary.get("columns") or []:
+                if isinstance(column, str) and column:
+                    identifiers.add(column)
+                elif isinstance(column, dict):
+                    identifiers.update(
+                        name for name in (column.get("table_name"), column.get("column_name"))
+                        if isinstance(name, str) and name
+                    )
+            sql = args.get("sql")
+            if isinstance(sql, str):
+                for m in re.finditer(
+                    r'\b(?:FROM|JOIN)\s+["`]?([A-Za-z_][A-Za-z0-9_$]*)["`]?(?:\s*\.\s*["`]?([A-Za-z_][A-Za-z0-9_$]*)["`]?)?',
+                    sql,
+                    re.IGNORECASE,
+                ):
+                    first, second = m.group(1), m.group(2)
+                    if first:
+                        identifiers.add(first)
+                    if second:
+                        identifiers.add(second)
+                        identifiers.add(f"{first}.{second}")
+        elif tool_name in CODE_READ_TOOLS:
+            for container in (args, summary):
+                if not isinstance(container, dict):
+                    continue
+                for key in ("repo", "repo_name", "symbol", "class_name", "method_name"):
+                    val = container.get(key)
+                    if isinstance(val, str) and val.strip():
+                        identifiers.add(val.strip())
+                for key in ("path", "file_path"):
+                    _add_path_identifier(identifiers, container.get(key))
+                for list_key in ("matches", "definitions"):
+                    items = container.get(list_key)
+                    if not isinstance(items, list):
+                        continue
+                    for item in items:
+                        if isinstance(item, str) and item.strip():
+                            identifiers.add(item.strip())
+                        elif isinstance(item, dict):
+                            for k in ("path", "file_path"):
+                                _add_path_identifier(identifiers, item.get(k))
+                            for k in ("symbol", "class_name", "method_name", "name"):
+                                val = item.get(k)
+                                if isinstance(val, str) and val.strip():
+                                    identifiers.add(val.strip())
     pattern = "|".join(re.escape(name) for name in sorted(identifiers, key=len, reverse=True))
-    return re.sub(rf"(?<![a-zA-Z0-9_$])(?:{pattern})(?![a-zA-Z0-9_$])", "业务数据", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(
+        rf"(?<![a-zA-Z0-9_$])(?:{pattern})(?![a-zA-Z0-9_$])",
+        "业务数据",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = _BIZ_DATA_PAREN_RE.sub("", cleaned)
+    if is_operator:
+        cleaned = _OPERATOR_ESCALATION_RE.sub("联系客服跟进", cleaned)
+    return cleaned
 
 def _flush_operator_line_buffer(
-    buf: str, state: AgentState, *, flush_all: bool = False
+    buf: str,
+    state: AgentState,
+    *,
+    flush_all: bool = False,
+    is_operator: bool = True,
 ) -> tuple[str, list[str]]:
     """运营视图按行切分并脱敏；命中 SQL/表名的行安全降级，返回 (剩余缓冲, 可发射片段)。"""
     emitted: list[str] = []
     while "\n" in buf:
         line, buf = buf.split("\n", 1)
-        safe = _hide_operator_technical_details(line, state)
+        safe = _hide_operator_technical_details(line, state, is_operator=is_operator)
         emitted.append(safe + "\n")
     if flush_all and buf:
-        emitted.append(_hide_operator_technical_details(buf, state))
+        emitted.append(_hide_operator_technical_details(buf, state, is_operator=is_operator))
         buf = ""
     return buf, emitted
+
+_SUPPORT_HANDOFF_HEADING_RE = re.compile(r"^##\s+转研发排查单\s*$")
+_ANY_H2_HEADING_RE = re.compile(r"^##\s+\S")
+_SENSITIVE_CREDENTIAL_RE = re.compile(
+    r"(?:(?:password|passwd|pwd|secret|token|api_key|apikey|access_key)\s*[:=]\s*\S+|Bearer\s+[A-Za-z0-9._-]+)",
+    re.IGNORECASE,
+)
+_INTERNAL_RUNTIME_FIELD_RE = re.compile(
+    r"\b(?:_diagnose_step_limit_reached|tool_traces|data_scope|allowed_tenants)\b"
+)
+
+def _sanitize_support_handoff_line(line: str) -> str:
+    """研发单段落内仍强制屏蔽原始 SQL 代码块、敏感凭证模式与内部运行字段。"""
+    if _SQL_ANSWER_RE.search(line):
+        return "[SQL 已脱敏]"
+    cleaned = _SENSITIVE_CREDENTIAL_RE.sub("[凭证已脱敏]", line)
+    return _INTERNAL_RUNTIME_FIELD_RE.sub("内部状态", cleaned)
+
+def _step_support_line(
+    line: str,
+    state: AgentState,
+    in_handoff: bool,
+    in_fence: bool,
+) -> tuple[str, bool, bool]:
+    stripped = line.strip()
+    if stripped.startswith("```"):
+        in_fence = not in_fence
+    elif not in_fence:
+        if _SUPPORT_HANDOFF_HEADING_RE.match(stripped) and not line.lstrip().startswith(">"):
+            in_handoff = True
+        elif _ANY_H2_HEADING_RE.match(stripped):
+            in_handoff = False
+    safe = (
+        _sanitize_support_handoff_line(line)
+        if in_handoff
+        else _hide_operator_technical_details(line, state, is_operator=False)
+    )
+    return safe, in_handoff, in_fence
+
+def _sanitize_support_answer_sections(
+    answer: str, state: AgentState, *, allow_handoff: bool
+) -> str:
+    """客服分段脱敏：allow_handoff=False 时全文脱敏；为 True 时仅转研发排查单段落保留技术细节。"""
+    if not allow_handoff:
+        return _hide_operator_technical_details(answer, state, is_operator=False)
+    in_handoff = False
+    in_fence = False
+    out: list[str] = []
+    for line in answer.splitlines(keepends=True):
+        ending = "\n" if line.endswith("\n") else ""
+        body = line[:-1] if ending else line
+        safe, in_handoff, in_fence = _step_support_line(body, state, in_handoff, in_fence)
+        out.append(safe + ending)
+    return "".join(out)
+
+def _flush_support_line_buffer(
+    buf: str,
+    state: AgentState,
+    *,
+    allow_handoff: bool,
+    in_handoff: bool = False,
+    in_fence: bool = False,
+    flush_all: bool = False,
+) -> tuple[str, list[str], bool, bool]:
+    """客服流式完整行级缓冲脱敏。"""
+    if not allow_handoff:
+        remaining, emitted = _flush_operator_line_buffer(
+            buf, state, flush_all=flush_all, is_operator=False
+        )
+        return remaining, emitted, False, False
+    emitted: list[str] = []
+    while "\n" in buf:
+        line, buf = buf.split("\n", 1)
+        safe, in_handoff, in_fence = _step_support_line(line, state, in_handoff, in_fence)
+        emitted.append(safe + "\n")
+    if flush_all and buf:
+        safe, in_handoff, in_fence = _step_support_line(buf, state, in_handoff, in_fence)
+        emitted.append(safe)
+        buf = ""
+    return buf, emitted, in_handoff, in_fence
 

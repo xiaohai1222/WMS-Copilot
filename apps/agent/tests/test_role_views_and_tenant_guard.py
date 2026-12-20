@@ -64,7 +64,7 @@ def test_user_role_literal_and_sse_masking() -> None:
         "duration_ms": 12,
         "summary": {"ok": True, "matches": [{"symbol": "OrderService"}]},
     }
-    for role in ("admin", "developer", "support"):
+    for role in ("admin", "developer"):
         assert _chat_event_data("tool_start", raw_start, role) == {
             **raw_start,
             "display_label": "正在检索代码符号",
@@ -75,6 +75,15 @@ def test_user_role_literal_and_sse_masking() -> None:
             "display_label": "已检索代码符号",
             "hidden_details": False,
         }
+
+    support_start = _chat_event_data("tool_start", raw_start, "support")
+    assert support_start["hidden_details"] is True
+    assert support_start["args"] == {}
+    assert support_start["display_label"] == "正在核查系统业务规则"
+    support_end = _chat_event_data("tool_end", raw_end, "support")
+    assert support_end["hidden_details"] is True
+    assert support_end["args"] == {}
+    assert support_end["display_label"] == "已核查系统业务规则"
 
     failed_end = _chat_event_data(
         "tool_end",
@@ -98,7 +107,7 @@ def test_user_role_literal_and_sse_masking() -> None:
     masked_start = _chat_event_data("tool_start", raw_start, "operator")
     assert masked_start["hidden_details"] is True
     assert masked_start["args"] == {}
-    assert masked_start["display_label"] == "正在检索代码符号"
+    assert masked_start["display_label"] == "正在核查系统业务规则"
 
     masked_timeline = _chat_event_data(
         "tool_end",
@@ -181,6 +190,14 @@ def test_missing_tenant_prompt_rules() -> None:
 
     tech_prompt = _check_missing_tenant_prompt("查下 订单 SO202612110001", "support", None, [], "ops_diagnose")
     assert tech_prompt is not None and "服务商/租户 ID" in tech_prompt
+
+    # 无 bound_tenants 的研发/客服查仓库配置/按月日志表放行；有 bound_tenants 时不绕过
+    assert _check_missing_tenant_prompt("查一下 tb_warehouse 仓库时区和 tb_apilog", "support", None, [], "ops_diagnose") is None
+    assert _check_missing_tenant_prompt("查一下 tb_warehouse 仓库时区和 tb_apilog", "developer", None, [], "ops_diagnose") is None
+    bound_support_prompt = _check_missing_tenant_prompt(
+        "查一下 tb_warehouse 仓库时区和 tb_apilog", "support", {"tenant_ids": ["1008"]}, [], "ops_diagnose"
+    )
+    assert bound_support_prompt is not None and "服务商/租户 ID" in bound_support_prompt
 
 
 @pytest.mark.asyncio
@@ -1128,3 +1145,92 @@ async def test_multi_turn_resets_clarify_prompt_and_code_only_mode(monkeypatch) 
     assert "1008" in turn2["missing_tenant_prompt"]
     assert "1009" in turn2["missing_tenant_prompt"]
     assert _route_after_router(turn2) == "__end__"
+
+
+def test_hide_operator_technical_details_code_tools_paths_and_error_codes() -> None:
+    from wms_agent.graph.guards import _hide_operator_technical_details
+
+    state = {
+        "tool_traces": [
+            {
+                "tool": "read_code_slice",
+                "args": {"file": "src/service/OrderSyncService.java", "symbol": "syncOrder"},
+                "summary": {"ok": True, "file": "src/service/OrderSyncService.java"},
+            }
+        ]
+    }
+    raw = (
+        "排查发现 OrderSyncService.java 与 wms_agent/graph/nodes.py 中的 "
+        "read_code_slice 触发了 LLM_TIMEOUT 错误。"
+    )
+    cleaned = _hide_operator_technical_details(raw, state)
+    assert "OrderSyncService.java" not in cleaned
+    assert "nodes.py" not in cleaned
+    assert "LLM_TIMEOUT" not in cleaned
+    assert "业务规则" in cleaned
+    assert "系统处理受限" in cleaned
+
+
+def test_support_dev_handoff_whitelist_and_section_state_machine() -> None:
+    from wms_agent.api.app import _sanitize_dev_handoff_for_role
+    from wms_agent.graph.guards import _flush_support_line_buffer, _sanitize_support_answer_sections
+
+    raw_handoff = {
+        "handoff_mode": "auto",
+        "summary": "orders_archive 表 SELECT 超时",
+        "sql_evidences": [{"sql": "SELECT * FROM orders_archive"}],
+        "code_locations": [
+            {"repo": "wms-api", "path": "OrderService.java", "line": 42, "symbol": "sync", "secret": "drop"}
+        ],
+        "call_chain": ["OrderController -> OrderService"],
+        "next_checks": ["检查慢查询"],
+        "markdown": "```sql\nSELECT * FROM orders_archive\n```",
+    }
+    assert _sanitize_dev_handoff_for_role(raw_handoff, "operator") is None
+    sup_handoff = _sanitize_dev_handoff_for_role(raw_handoff, "support")
+    assert sup_handoff["sql_evidences"] == []
+    assert "secret" not in sup_handoff["code_locations"][0]
+    assert "```sql" not in sup_handoff["markdown"]
+    assert "orders_archive" not in sup_handoff["markdown"]
+    assert "### 转研发排查单" in sup_handoff["markdown"]
+
+    # allow_handoff=False 全文脱敏
+    full_masked = _sanitize_support_answer_sections(
+        "## 结论\norders_archive\n## 转研发排查单\nOrderService.java\n",
+        {},
+        allow_handoff=False,
+    )
+    assert "orders_archive" not in full_masked
+    assert "OrderService.java" not in full_masked
+
+    # allow_handoff=True：代码块内标题不进入、倒序/其他 H2 标题退出
+    text = (
+        "## 结论\norders_archive 异常\n"
+        "```\n## 转研发排查单\n```\n"
+        "OrderService.java\n"
+        "## 转研发排查单\n"
+        "OrderService.java\n"
+        "SELECT * FROM orders_archive\n"
+        "## 附录\n"
+        "OrderService.java\n"
+    )
+    buf, emitted, in_handoff, in_fence = _flush_support_line_buffer(
+        text, {}, allow_handoff=True, flush_all=True
+    )
+    assert buf == ""
+    assert not in_handoff
+    assert not in_fence
+    joined = "".join(emitted)
+    assert "[SQL 已脱敏]" in joined
+    # 仅在 ## 转研发排查单 段落内保留 OrderService.java（出现 1 次）
+    assert joined.count("OrderService.java") == 1
+
+
+def test_estimate_diagnose_max_steps_dynamic() -> None:
+    from wms_agent.graph.nodes import _estimate_diagnose_max_steps
+
+    assert _estimate_diagnose_max_steps("订单为什么卡住", "developer", has_datasources=False, has_repos=False, is_demo_query=False) == 4
+    assert _estimate_diagnose_max_steps("订单为什么卡住", "developer", has_datasources=True, has_repos=True, is_demo_query=True) == 4
+    assert _estimate_diagnose_max_steps("订单为什么卡住", "operator", has_datasources=True, has_repos=True, is_demo_query=False) == 7
+    assert _estimate_diagnose_max_steps("订单为什么卡住", "support", has_datasources=True, has_repos=True, is_demo_query=False) == 8
+    assert _estimate_diagnose_max_steps("订单为什么卡住", "developer", has_datasources=True, has_repos=True, is_demo_query=False) == 12

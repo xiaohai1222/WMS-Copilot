@@ -25,6 +25,51 @@ _INJECTION_PATTERNS_RE = re.compile(
     r"(?i)(ignore\s+(all\s+)?previous\s+instructions?|system\s*:|<\|[^|]+\|>|</?(?:system|assistant|user)>)"
 )
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]+")
+_CHINESE_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])")
+_CORE_COLUMN_EXACT_ROOTS = frozenset(
+    {
+        "id",
+        "no",
+        "code",
+        "status",
+        "state",
+        "time",
+        "date",
+        "zone",
+        "warehouse",
+        "supplier",
+        "company",
+        "order",
+        "sku",
+        "fee",
+        "amount",
+        "cost",
+        "track",
+        "log",
+        "type",
+    }
+)
+_CORE_COLUMN_SUBSTR_ROOTS = (
+    "code",
+    "status",
+    "state",
+    "time",
+    "date",
+    "zone",
+    "warehouse",
+    "supplier",
+    "company",
+    "order",
+    "sku",
+    "fee",
+    "amount",
+    "cost",
+    "track",
+    "log",
+    "type",
+)
+_EMBEDDING_TEXT_MAX_CHARS = 900
 
 
 def _get_sync_lock(datasource_id: int) -> asyncio.Lock:
@@ -53,26 +98,107 @@ def _sanitize_text(value: Any, max_len: int = 200) -> str:
     return text
 
 
+def _is_core_column(name: str) -> bool:
+    if not name:
+        return False
+    snake = _CAMEL_SPLIT_RE.sub(r"\1_\2", name).lower()
+    tokens = [tok for tok in snake.split("_") if tok]
+    if any(tok in _CORE_COLUMN_EXACT_ROOTS for tok in tokens):
+        return True
+    lower_name = name.lower()
+    return any(root in lower_name for root in _CORE_COLUMN_SUBSTR_ROOTS)
+
+
+def _normalize_columns_summary(raw_cols: Any) -> list[dict[str, str]]:
+    """清洗并标准化全量非敏感列元数据，仅保留 name/type/comment。"""
+    if not isinstance(raw_cols, list):
+        return []
+    normalized: list[dict[str, str]] = []
+    for col in raw_cols:
+        if isinstance(col, dict):
+            name = _sanitize_text(col.get("name") or col.get("column_name") or "", 80)
+            if not name:
+                continue
+            col_type = _sanitize_text(col.get("type") or col.get("data_type") or "", 64)
+            comment = _sanitize_text(col.get("comment"), 80)
+            normalized.append({"name": name, "type": col_type, "comment": comment})
+        elif isinstance(col, str):
+            name = _sanitize_text(col, 80)
+            if name:
+                normalized.append({"name": name, "type": "", "comment": ""})
+    return normalized
+
+
+def _select_priority_columns(raw_cols: Any, limit: int) -> list[dict[str, str]]:
+    """按中文注释与核心业务词根分层挑选列，组内保持原序。"""
+    if limit <= 0:
+        return []
+    cols = _normalize_columns_summary(raw_cols)
+    if not cols:
+        return []
+
+    tiers: tuple[list[dict[str, str]], ...] = ([], [], [], [], [])
+    for col in cols:
+        comment = col["comment"]
+        has_cn = bool(_CHINESE_CHAR_RE.search(comment))
+        is_core = _is_core_column(col["name"])
+        if has_cn and is_core:
+            tiers[0].append(col)
+        elif has_cn:
+            tiers[1].append(col)
+        elif is_core:
+            tiers[2].append(col)
+        elif comment:
+            tiers[3].append(col)
+        else:
+            tiers[4].append(col)
+
+    selected: list[dict[str, str]] = []
+    for bucket in tiers:
+        for col in bucket:
+            selected.append(col)
+            if len(selected) >= limit:
+                return selected
+    return selected
+
+
+def _format_column_label(col: dict[str, str], comment_max_len: int = 80) -> str:
+    name = col["name"]
+    comment = _sanitize_text(col.get("comment"), comment_max_len) if col.get("comment") else ""
+    if comment and comment != name:
+        return f"{name}({comment})"
+    return name
+
+
 def _build_embedding_text(item: dict[str, Any]) -> str:
-    table_schema = str(item.get("table_schema") or "public")
-    logical_table = str(item.get("logical_table") or "")
+    table_schema = _sanitize_text(item.get("table_schema") or "public", 40) or "public"
+    logical_table = _sanitize_text(item.get("logical_table") or "", 80)
     table_comment = _sanitize_text(item.get("table_comment"), 200)
     cols = item.get("columns_summary") or item.get("columns_summary_json") or []
-    col_names: list[str] = []
-    if isinstance(cols, list):
-        for col in cols[:20]:
-            if isinstance(col, dict):
-                name = col.get("name") or col.get("column_name") or ""
-                if name:
-                    col_names.append(str(name))
-            elif isinstance(col, str):
-                col_names.append(col)
+    selected_cols = _select_priority_columns(cols, limit=30)
+
     parts = [f"{table_schema}.{logical_table}"]
     if table_comment:
         parts.append(table_comment)
-    if col_names:
-        parts.append("columns: " + ", ".join(col_names))
-    return " | ".join(parts)
+    base_text = " | ".join(parts)
+
+    if selected_cols:
+        prefix = f"{base_text} | columns: "
+        budget = _EMBEDDING_TEXT_MAX_CHARS - len(prefix)
+        if budget > 0:
+            col_labels: list[str] = []
+            used = 0
+            for col in selected_cols:
+                label = _format_column_label(col, comment_max_len=80)
+                sep_len = 2 if col_labels else 0
+                if used + sep_len + len(label) > budget:
+                    break
+                col_labels.append(label)
+                used += sep_len + len(label)
+            if col_labels:
+                return prefix + ", ".join(col_labels)
+
+    return base_text[:_EMBEDDING_TEXT_MAX_CHARS]
 
 
 async def sync_datasource_catalog(workspace_id: int, datasource_id: int) -> dict[str, Any]:
@@ -159,18 +285,23 @@ async def sync_datasource_catalog(workspace_id: int, datasource_id: int) -> dict
                     sample_table,
                     shard_count,
                     shard_pattern_candidate,
+                    shard_rule_hint,
                     table_comment,
                     columns_summary_json,
                     embedding,
                     updated_at
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector, NOW())
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector, NOW())
                 ON CONFLICT (datasource_id, table_schema, logical_table)
                 DO UPDATE SET
                     workspace_id = EXCLUDED.workspace_id,
                     sample_table = EXCLUDED.sample_table,
                     shard_count = EXCLUDED.shard_count,
                     shard_pattern_candidate = EXCLUDED.shard_pattern_candidate,
+                    shard_rule_hint = COALESCE(
+                        NULLIF(datasource_table_catalog.shard_rule_hint, ''),
+                        EXCLUDED.shard_rule_hint
+                    ),
                     table_comment = EXCLUDED.table_comment,
                     columns_summary_json = EXCLUDED.columns_summary_json,
                     embedding = COALESCE(EXCLUDED.embedding, datasource_table_catalog.embedding),
@@ -184,8 +315,16 @@ async def sync_datasource_catalog(workspace_id: int, datasource_id: int) -> dict
                     sample_table = str(item.get("sample_table") or logical_table).strip()
                     shard_count = max(1, int(item.get("shard_count") or 1))
                     shard_pattern = item.get("shard_pattern_candidate")
+                    raw_shard_rule_hint = item.get("shard_rule_hint")
+                    shard_rule_hint = (
+                        (_sanitize_text(raw_shard_rule_hint, 200) or None)
+                        if raw_shard_rule_hint is not None
+                        else None
+                    )
                     table_comment = item.get("table_comment")
-                    cols_summary = item.get("columns_summary") or item.get("columns_summary_json") or []
+                    cols_summary = _normalize_columns_summary(
+                        item.get("columns_summary") or item.get("columns_summary_json") or []
+                    )
                     vec = embeddings[idx]
                     vec_literal = to_pgvector_literal(vec) if vec is not None else None
 
@@ -199,6 +338,7 @@ async def sync_datasource_catalog(workspace_id: int, datasource_id: int) -> dict
                             sample_table,
                             shard_count,
                             shard_pattern,
+                            shard_rule_hint,
                             table_comment,
                             Jsonb(cols_summary),
                             vec_literal,
@@ -378,15 +518,10 @@ def format_schema_hints_for_prompt(items: list[dict[str, Any]], max_chars: int =
         if shard_hint:
             desc = f"{desc} (分片提示: {shard_hint})" if desc else f"分片提示: {shard_hint}"
 
-        cols = item.get("columns_summary_json") or []
-        col_names: list[str] = []
-        if isinstance(cols, list):
-            for col in cols[:8]:
-                if isinstance(col, dict) and col.get("name"):
-                    col_names.append(_sanitize_text(col.get("name"), 40))
-                elif isinstance(col, str):
-                    col_names.append(_sanitize_text(col, 40))
-        col_str = f" 字段: {', '.join(col_names)}" if col_names else ""
+        cols = item.get("columns_summary_json") or item.get("columns_summary") or []
+        selected_cols = _select_priority_columns(cols, limit=12)
+        col_labels = [_format_column_label(col, comment_max_len=24) for col in selected_cols]
+        col_str = f" 字段: {', '.join(col_labels)}" if col_labels else ""
 
         line = f"- {schema_name}.{logical_table}{core_part}{shard_part}"
         if desc:

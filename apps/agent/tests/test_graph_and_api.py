@@ -155,11 +155,10 @@ def test_query_timeline(query_trace: dict[str, Any]) -> None:
     [("tool_start", "正在查询订单与操作记录"), ("tool_end", "已查询订单与操作记录")],
 )
 def test_support_tool_details(event: str, expected_label: str, query_trace: dict[str, Any]) -> None:
-    assert _chat_event_data(event, query_trace, "support") == {
-        **query_trace,
-        "display_label": expected_label,
-        "hidden_details": False,
-    }
+    res = _chat_event_data(event, query_trace, "support")
+    assert res["display_label"] == expected_label
+    assert res["hidden_details"] is True
+    assert res["args"] == {}
 
 
 @pytest.mark.asyncio
@@ -687,8 +686,8 @@ def test_a11_trace_cross_repo_flow_label() -> None:
         {"call_id": "c1", "tool": "trace_cross_repo_flow", "summary": {"ok": True}},
         "operator",
     )
-    assert start_ev["display_label"] == "正在追踪跨仓调用链"
-    assert end_ev["display_label"] == "已追踪跨仓调用链"
+    assert start_ev["display_label"] == "正在核对业务处理流程"
+    assert end_ev["display_label"] == "已核对业务处理流程"
 
 
 def test_a11_evaluate_auto_check_strict_gate() -> None:
@@ -1217,7 +1216,7 @@ async def test_a2_playbook_verified_empty_and_budget_guard() -> None:
 
     thread_id = f"thr_{uuid.uuid4().hex}"
     turn_id = f"turn_{uuid.uuid4().hex}"
-    for _ in range(6):
+    for _ in range(8):
         _charge_turn(9901, thread_id, turn_id)
 
     with pytest.raises(GuardrailError) as exc_info:

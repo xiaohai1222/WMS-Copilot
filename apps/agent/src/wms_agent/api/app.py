@@ -42,7 +42,10 @@ from wms_agent.config import settings
 from wms_agent.db import db
 from wms_agent.graph.builder import get_compiled_graph
 from wms_agent.graph.checkpointer import checkpointer_manager
-from wms_agent.graph.guards import _hide_operator_technical_details
+from wms_agent.graph.guards import (
+    _hide_operator_technical_details,
+    _sanitize_support_answer_sections,
+)
 from wms_agent.graph.nodes import close_llm_http_client
 from wms_agent.mcp_client import mcp_client
 from wms_agent.migrations import run_pending_migrations
@@ -90,7 +93,29 @@ _TOOL_DISPLAY_LABELS: dict[str, str] = {
     "trace_table_code_lineage": "追踪库表代码血缘",
     "query_call_graph": "查询方法调用图",
 }
-_OPERATOR_TOOL_LABELS = _TOOL_DISPLAY_LABELS
+_BUSINESS_TOOL_DISPLAY_LABELS: dict[str, str] = {
+    "inspect_datasource_schema": "核对业务数据结构",
+    "safe_readonly_query": "查询订单与操作记录",
+    "get_order_detail": "查询订单详情",
+    "get_operation_logs": "查询操作轨迹",
+    "get_billing_diff": "核对账单费用",
+    "get_logistics_tracking": "查询物流轨迹",
+    "get_inventory_ledger": "核对库存流水",
+    "list_related_tickets": "查询关联工单",
+    "create_compensation_ticket": "提交处理工单",
+    "trigger_track_resync": "同步物流轨迹",
+    "list_datasources": "核查可用业务数据",
+    "search_code_symbol": "核查系统业务规则",
+    "locate_symbol_definition": "核查系统业务规则",
+    "extract_sql_tables": "核对业务数据关联",
+    "trace_code_clues": "核对业务处理流程",
+    "trace_cross_repo_flow": "核对业务处理流程",
+    "list_workspace_repos": "核查系统业务模块",
+    "read_code_slice": "核查系统业务规则",
+    "trace_table_code_lineage": "核对业务数据关联",
+    "query_call_graph": "核对业务处理流程",
+}
+_OPERATOR_TOOL_LABELS = _BUSINESS_TOOL_DISPLAY_LABELS
 
 _OPERATOR_SQL_RE = re.compile(
     r"```(?:sql|mysql|postgresql|tsql)(?![A-Za-z0-9_])"
@@ -130,9 +155,12 @@ def _sanitize_operator_text(text: str | None) -> str | None:
     return cleaned
 
 
-def _build_tool_display_label(event: str, tool_name: str, data: dict[str, Any]) -> str:
+def _build_tool_display_label(
+    event: str, tool_name: str, data: dict[str, Any], role: str = "operator"
+) -> str:
     """根据事件类型与工具返回摘要构建面向前端展示的状态标签。"""
-    action = _TOOL_DISPLAY_LABELS.get(tool_name, "核查业务信息")
+    labels = _TOOL_DISPLAY_LABELS if role in ("admin", "developer") else _BUSINESS_TOOL_DISPLAY_LABELS
+    action = labels.get(tool_name, "核查业务信息")
     if event == "tool_start":
         return f"正在{action}"
     summary = data.get("summary")
@@ -210,17 +238,62 @@ def _tool_display_label(event: str, tool_name: str, summary: dict[str, Any], rol
 _DEV_HANDOFF_ROLES = ("support", "developer", "admin")
 
 
+def _sanitize_dev_handoff_for_role(handoff: Any, role: str) -> Any:
+    """按角色脱敏研发排查单：operator 返回 None，support 仅保留白名单字段并重生成无源码/SQL 的 markdown。"""
+    if role in ("admin", "developer"):
+        return handoff
+    if role != "support" or not isinstance(handoff, dict):
+        return None
+    summary = _sanitize_operator_text(handoff.get("summary")) if isinstance(handoff.get("summary"), str) else handoff.get("summary")
+    raw_locs = handoff.get("code_locations") or []
+    code_locations = [
+        {k: loc[k] for k in ("repo", "path", "line", "symbol") if k in loc}
+        for loc in raw_locs
+        if isinstance(loc, dict)
+    ]
+    call_chain = list(handoff.get("call_chain") or []) if isinstance(handoff.get("call_chain"), list) else []
+    next_checks = list(handoff.get("next_checks") or []) if isinstance(handoff.get("next_checks"), list) else []
+    md_lines: list[str] = ["### 转研发排查单"]
+    if summary:
+        md_lines.append(f"\n**问题摘要**：{summary}")
+    if code_locations:
+        md_lines.append("\n**相关位置**：")
+        for loc in code_locations:
+            repo = loc.get("repo") or "-"
+            path = loc.get("path") or "-"
+            line = loc.get("line")
+            symbol = loc.get("symbol") or ""
+            loc_str = f"`{repo}:{path}`" + (f":{line}" if line is not None else "") + (f" ({symbol})" if symbol else "")
+            md_lines.append(f"- {loc_str}")
+    if call_chain:
+        md_lines.append("\n**调用链路**：")
+        for step in call_chain:
+            md_lines.append(f"- {step}")
+    if next_checks:
+        md_lines.append("\n**建议核查**：")
+        for item in next_checks:
+            md_lines.append(f"- {item}")
+    return {
+        "handoff_mode": handoff.get("handoff_mode"),
+        "summary": summary,
+        "sql_evidences": [],
+        "code_locations": code_locations,
+        "call_chain": call_chain,
+        "next_checks": next_checks,
+        "markdown": "\n".join(md_lines),
+    }
+
+
 def _chat_event_data(event: str, data: dict[str, Any], role: str) -> dict[str, Any]:
     if event not in ("tool_start", "tool_end"):
         return data
     tool_name = str(data.get("tool") or "")
     source = data.get("summary") if isinstance(data.get("summary"), dict) else {}
-    label = _build_tool_display_label(event, tool_name, data)
+    label = _build_tool_display_label(event, tool_name, data, role=role)
     if role in ("admin", "developer"):
         datasource_name = source.get("datasource_name")
         if isinstance(datasource_name, str) and datasource_name:
             label = f"{label} · {datasource_name}"
-    if role in ("admin", "developer", "support"):
         return {**data, "display_label": label, "hidden_details": False}
 
     # operator：严格脱敏，不暴露库名 / SQL / 代码路径
@@ -266,7 +339,7 @@ def _sanitize_execution_result_for_role(
     tool_traces: list[Any] | None = None,
 ) -> Any:
     """按角色脱敏审批/执行结果，避免向运营角色透出原始技术异常或内部字段。"""
-    if role in ("admin", "developer", "support") or not isinstance(execution_result, dict):
+    if role in ("admin", "developer") or not isinstance(execution_result, dict):
         return execution_result
     ok = execution_result.get("ok") is True
     if not ok:
@@ -641,6 +714,17 @@ def create_app() -> FastAPI:
 
         dialog_messages = _extract_dialog_messages(values.get("messages"))
         role = current_user.role if current_user else "operator"
+        if role not in ("admin", "developer"):
+            trace_state = {"tool_traces": values.get("tool_traces") or []}
+            allow_handoff = values.get("route_intent") == "ops_diagnose" and bool(values.get("tool_traces"))
+            for msg in dialog_messages:
+                if msg.get("role") == "assistant" and isinstance(msg.get("content"), str):
+                    if role == "support":
+                        msg["content"] = _sanitize_support_answer_sections(
+                            msg["content"], trace_state, allow_handoff=allow_handoff
+                        )
+                    else:
+                        msg["content"] = _hide_operator_technical_details(msg["content"], trace_state)
         citation_keys = ("index", "chunk_id", "doc_title", "section", "snippet", "highlight")
         trace_keys = ("call_id", "tool", "args", "duration_ms", "summary")
         return {
@@ -660,7 +744,7 @@ def create_app() -> FastAPI:
                 role,
                 values.get("tool_traces"),
             ),
-            "dev_handoff": values.get("dev_handoff") if role in _DEV_HANDOFF_ROLES else None,
+            "dev_handoff": _sanitize_dev_handoff_for_role(values.get("dev_handoff"), role),
             "citations_count": len(values.get("citations") or []),
             "citations": [
                 {key: citation.get(key) for key in citation_keys}
@@ -783,9 +867,13 @@ def create_app() -> FastAPI:
                     ):
                         if mode_name == "custom" and isinstance(payload, dict):
                             ev = payload.get("event")
-                            if ev == "dev_handoff" and operator.role not in _DEV_HANDOFF_ROLES:
-                                continue
                             dt = payload.get("data")
+                            if ev == "dev_handoff":
+                                if operator.role not in _DEV_HANDOFF_ROLES:
+                                    continue
+                                dt = _sanitize_dev_handoff_for_role(dt, operator.role)
+                                if dt is None:
+                                    continue
                             if isinstance(ev, str) and isinstance(dt, dict):
                                 yield _format_sse(ev, _chat_event_data(ev, dt, operator.role))
                         elif mode_name == "updates" and isinstance(payload, dict):
@@ -868,11 +956,16 @@ def create_app() -> FastAPI:
                     error=str(exc),
                     duration_ms=int(round((perf_counter() - started) * 1000)),
                 )
+                err_msg = (
+                    f"编排执行异常：{type(exc).__name__}: {exc}"
+                    if operator.role in ("admin", "developer")
+                    else "系统处理异常，请稍后重试或联系管理员核对。"
+                )
                 yield _format_sse(
                     "error",
                     {
                         "code": "AGENT_EXECUTION_ERROR",
-                        "message": f"编排执行异常：{type(exc).__name__}: {exc}",
+                        "message": err_msg,
                         "thread_id": thread_id,
                     },
                 )
@@ -1031,9 +1124,13 @@ def create_app() -> FastAPI:
                     ):
                         if mode_name == "custom" and isinstance(payload, dict):
                             ev = payload.get("event")
-                            if ev == "dev_handoff" and operator.role not in _DEV_HANDOFF_ROLES:
-                                continue
                             dt = payload.get("data")
+                            if ev == "dev_handoff":
+                                if operator.role not in _DEV_HANDOFF_ROLES:
+                                    continue
+                                dt = _sanitize_dev_handoff_for_role(dt, operator.role)
+                                if dt is None:
+                                    continue
                             if isinstance(ev, str) and isinstance(dt, dict):
                                 yield _format_sse(ev, _chat_event_data(ev, dt, operator.role))
 
@@ -1093,11 +1190,16 @@ def create_app() -> FastAPI:
                     error_type=type(exc).__name__,
                     error=str(exc),
                 )
+                err_msg = (
+                    f"审批恢复执行异常：{type(exc).__name__}: {exc}"
+                    if operator.role in ("admin", "developer")
+                    else "审批恢复异常，请刷新工单状态或联系管理员核对。"
+                )
                 yield _format_sse(
                     "error",
                     {
                         "code": "RESUME_EXECUTION_ERROR",
-                        "message": f"审批恢复执行异常：{type(exc).__name__}: {exc}",
+                        "message": err_msg,
                     },
                 )
             finally:

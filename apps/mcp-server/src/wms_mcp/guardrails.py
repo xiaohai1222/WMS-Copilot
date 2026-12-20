@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterable
 from urllib.parse import urlsplit
 
 import sqlglot
@@ -19,15 +19,28 @@ from wms_mcp.config import _find_env_file, settings
 
 ENV_REF = re.compile(r"env:([A-Za-z_][A-Za-z0-9_]*)\Z")
 DIALECTS = {"postgresql": "postgres", "mysql": "mysql"}
+# 凭证类列：任何位置引用都直接拒绝，不走投影脱敏。
+CREDENTIAL_SENSITIVE_COLUMNS = frozenset({
+    "password", "password_hash", "passwd", "pwd", "secret", "token", "api_key", "apikey",
+    "appkey", "appsecret", "accesskey", "secretkey", "privatekey", "credential", "dsn_ref",
+    "ftp", "videoftp", "mes_token",
+})
+CREDENTIAL_ROOTS = frozenset({
+    "password", "passwd", "pwd", "secret", "token", "apikey", "appkey", "appsecret", "accesskey",
+    "secretkey", "privatekey", "credential", "credentials", "ftp", "videoftp", "mestoken",
+})
+CREDENTIAL_COMPOUNDS = frozenset({
+    ("api", "key"), ("private", "key"), ("app", "key"), ("app", "secret"), ("access", "key"),
+    ("secret", "key"), ("video", "ftp"), ("mes", "token"), ("ftp", "host"), ("ftp", "user"),
+    ("ftp", "pwd"), ("ftp", "password"), ("dsn", "ref"),
+})
 SENSITIVE_COLUMNS = frozenset({
-    "phone", "mobile", "tel", "recipient_name", "customer_name", "address",
-    "id_card", "password", "password_hash", "api_key", "secret", "token", "dsn_ref",
-})
+    "phone", "mobile", "tel", "recipient_name", "customer_name", "address", "id_card",
+}) | CREDENTIAL_SENSITIVE_COLUMNS
 SENSITIVE_ROOTS = frozenset({
-    "phone", "mobile", "tel", "telephone", "address", "email", "password", "passwd", "pwd",
-    "secret", "token", "apikey", "idcard", "bankcard", "credential", "privatekey", "recipient", "consignee",
-})
-SENSITIVE_COMPOUNDS = {("api", "key"), ("id", "card"), ("bank", "card"), ("private", "key")}
+    "phone", "mobile", "tel", "telephone", "address", "email", "idcard", "bankcard", "recipient", "consignee",
+}) | CREDENTIAL_ROOTS
+SENSITIVE_COMPOUNDS = frozenset({("id", "card"), ("bank", "card")}) | CREDENTIAL_COMPOUNDS
 COLUMN_WORD_BOUNDARIES = re.compile(
     r"[_\s\d]+|(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])"
 )
@@ -143,12 +156,36 @@ def normalize_col_name(col: str) -> str:
     return re.sub(r'[_\s]+', '', col.strip()).lower()
 
 
-def _is_sensitive_column(name: str, sensitive_columns: set[str]) -> bool:
-    if normalize_col_name(name) in sensitive_columns:
+_NORMALIZED_CREDENTIAL_COLUMNS = frozenset(normalize_col_name(name) for name in CREDENTIAL_SENSITIVE_COLUMNS)
+_NORMALIZED_SENSITIVE_COLUMNS = frozenset(normalize_col_name(name) for name in SENSITIVE_COLUMNS)
+
+
+def _column_words(name: str) -> list[str]:
+    return [word.casefold() for word in COLUMN_WORD_BOUNDARIES.split(name) if word]
+
+
+def _matches_words(name: str, roots: frozenset[str], compounds: frozenset[tuple[str, str]]) -> bool:
+    words = _column_words(name)
+    return not roots.isdisjoint(words) or not compounds.isdisjoint(zip(words, words[1:]))
+
+
+def is_credential_column(name: str) -> bool:
+    if normalize_col_name(name) in _NORMALIZED_CREDENTIAL_COLUMNS:
         return True
-    words = COLUMN_WORD_BOUNDARIES.split(name)
-    words = [word.casefold() for word in words if word]
-    return not SENSITIVE_ROOTS.isdisjoint(words) or not SENSITIVE_COMPOUNDS.isdisjoint(zip(words, words[1:]))
+    return _matches_words(name, CREDENTIAL_ROOTS, CREDENTIAL_COMPOUNDS)
+
+
+def is_sensitive_column(name: str, extra_sensitive: Iterable[str] = ()) -> bool:
+    normalized = normalize_col_name(name)
+    if normalized in _NORMALIZED_SENSITIVE_COLUMNS or any(
+        normalized == normalize_col_name(extra) for extra in extra_sensitive
+    ):
+        return True
+    return _matches_words(name, SENSITIVE_ROOTS, SENSITIVE_COMPOUNDS)
+
+
+def _is_sensitive_column(name: str, sensitive_columns: Iterable[str]) -> bool:
+    return is_sensitive_column(name, sensitive_columns)
 
 
 def scope_selects(sql: str, dialect: str | None = None):
@@ -402,12 +439,18 @@ def check_query(sql: str, engine: str, max_rows: int, rules: dict, sensitive_col
                 where = node.args.get("where")
                 if where is None or not _effective_filter(simplify(where.this.copy())):
                     raise GuardrailError("G2_MISSING_OR_TRIVIAL_WHERE", "WHERE 需要包含有效的列过滤条件")
+        using_columns = (
+            identifier for join in tree.find_all(exp.Join) for identifier in join.args.get("using") or []
+        )
+        for column in (*tree.find_all(exp.Column), *using_columns):
+            if is_credential_column(column.name):
+                raise GuardrailError("G2_SENSITIVE_COLUMN_FORBIDDEN", f"禁止访问敏感凭证列: {column.name}")
         limit = tree.args.get("limit")
         value = limit.expression if isinstance(limit, exp.Limit) else None
         if not isinstance(value, exp.Literal) or not value.is_int or not 1 <= int(value.this) <= min(max_rows, 50):
             raise GuardrailError("G2_LIMIT_EXCEEDED", "LIMIT 缺失或超出数据源行数上限")
         _check_shards(tree, rules)
-        sensitive = {normalize_col_name(name) for name in SENSITIVE_COLUMNS.union(sensitive_columns)}
+        sensitive = {normalize_col_name(name) for name in sensitive_columns}
         positions = {
             idx for idx, projection in enumerate(tree.expressions)
             if _is_sensitive_column(projection.alias_or_name, sensitive)

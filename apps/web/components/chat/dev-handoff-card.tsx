@@ -59,6 +59,44 @@ export function DevHandoffCard({
   const hasChain = (handoff.call_chain?.length ?? 0) > 0;
   const hasChecks = (handoff.next_checks?.length ?? 0) > 0;
 
+  const isSupportView = userRole === "support";
+
+  const copyButton = (
+    <button
+      type="button"
+      onClick={handleCopy}
+      className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-line bg-surface px-2.5 text-[12px] text-ink-2 transition-colors hover:border-line-strong hover:text-ink"
+    >
+      {copied ? (
+        <>
+          <Check className="size-3.5" aria-hidden />
+          已复制
+        </>
+      ) : (
+        <>
+          <Copy className="size-3.5" aria-hidden />
+          复制研发单
+        </>
+      )}
+    </button>
+  );
+
+  if (isSupportView) {
+    return (
+      <div className="mt-3 rounded-[10px] border border-line bg-canvas">
+        <div className="flex items-center gap-2 px-3 py-2.5">
+          <Badge tone={tone} className="shrink-0 border border-line bg-fill/60">
+            {modeLabel}
+          </Badge>
+          <span className="min-w-0 flex-1 truncate text-[12.5px] leading-5 text-ink-2">
+            {handoff.summary || "暂无摘要"}
+          </span>
+          {copyButton}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <Collapsible.Root className="mt-3 rounded-[10px] border border-line bg-canvas">
       <div className="flex items-center gap-2 px-3 py-2.5">
@@ -74,23 +112,7 @@ export function DevHandoffCard({
             aria-hidden
           />
         </Collapsible.Trigger>
-        <button
-          type="button"
-          onClick={handleCopy}
-          className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-line bg-surface px-2.5 text-[12px] text-ink-2 transition-colors hover:border-line-strong hover:text-ink"
-        >
-          {copied ? (
-            <>
-              <Check className="size-3.5" aria-hidden />
-              已复制
-            </>
-          ) : (
-            <>
-              <Copy className="size-3.5" aria-hidden />
-              复制研发单
-            </>
-          )}
-        </button>
+        {copyButton}
       </div>
 
       <Collapsible.Panel>
