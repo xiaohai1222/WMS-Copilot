@@ -1160,7 +1160,7 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     if should_nudge:
         lines.append(_format_quota_summary(compact=True))
         lines.append(
-            "出方案先按需精读核查且代码/架构方案自动过Codex红队，给用户只讲人话(精确行号/函数/命令只写进Worker派单)；小改直改优先，进入拆单后单路<=3文件、>300行核心文件独占1路且前后端不混路，按水位混排并发；改代码开工报5列派单表、完工报结算表(未知实测项填未知禁估算)；交付必走主控初审->Codex终审串行并核实实际运行结果(1~2行纯文案豁免，超时降级须显式标注)；禁加无用测试。"
+            "红线锚点：未获授权主控与子任务一律禁写，已批范围内执行，越界或返工重确认；方案与交付双审按主规则执行；按需重启并真机实测，严禁虚报；给用户只讲中文人话。"
         )
     if should_warn_ctx:
         compactions = _count_conversation_compactions(conv_id)
