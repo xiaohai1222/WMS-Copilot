@@ -136,6 +136,7 @@ export function AppShell({ children }: { children: ReactNode }) {
     onNewChat: newChat,
     onSelect: selectSession,
     onDelete: (id: string) => void desk.deleteSession(id),
+    onBatchDelete: (ids: string[]) => desk.deleteSessions(ids),
     onRename: (id: string, title: string) => void desk.renameSession(id, title),
     onTogglePin: (id: string) => void desk.togglePinSession(id),
     onToggleArchive: (id: string) => void desk.toggleArchiveSession(id),

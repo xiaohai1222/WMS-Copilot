@@ -230,6 +230,20 @@ export async function deleteThread(threadId: string): Promise<void> {
   }
 }
 
+export async function batchDeleteThreads(
+  threadIds: string[],
+): Promise<{ deleted_ids: string[]; deleted_count: number }> {
+  const response = await authFetch(`${AGENT_API_URL}/api/threads/batch-delete`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ thread_ids: threadIds }),
+  });
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, "批量删除会话失败"));
+  }
+  return (await response.json()) as { deleted_ids: string[]; deleted_count: number };
+}
+
 export async function fetchWorkspaces(signal?: AbortSignal): Promise<WorkspaceOut[]> {
   const response = await authFetch(`${AGENT_API_URL}/api/workspaces`, { method: "GET", signal });
   if (!response.ok) {

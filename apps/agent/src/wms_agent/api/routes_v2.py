@@ -11,6 +11,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from psycopg import Connection
 from psycopg.errors import UniqueViolation
+from pydantic import BaseModel, Field, field_validator
 
 from wms_agent.api.auth import (
     ACCESS_TOKEN_COOKIE_NAME,
@@ -878,6 +879,53 @@ async def update_thread_meta(
         status_code=404,
         detail={"code": "THREAD_DELETED", "message": f"会话 [{thread_id}] 已删除。"},
     )
+
+
+class ThreadBatchDeleteIn(BaseModel):
+    thread_ids: list[str] = Field(..., min_length=1, max_length=100)
+
+    @field_validator("thread_ids")
+    @classmethod
+    def validate_thread_ids(cls, values: list[str]) -> list[str]:
+        seen: set[str] = set()
+        deduped: list[str] = []
+        for raw in values:
+            tid = raw.strip()
+            if not tid or len(tid) > 128:
+                raise ValueError("thread_id 不能为空且长度不能超过 128 个字符。")
+            if tid not in seen:
+                seen.add(tid)
+                deduped.append(tid)
+        if not deduped:
+            raise ValueError("thread_ids 不能为空。")
+        return deduped
+
+
+@router.post("/api/threads/batch-delete")
+async def batch_delete_threads(
+    payload: ThreadBatchDeleteIn,
+    user: AuthenticatedUser = Depends(require_chat_user),
+) -> dict[str, Any]:
+    def _batch_delete_tx(conn: Connection[Any]) -> list[str]:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE chat_threads
+                SET is_deleted = TRUE, updated_at = NOW()
+                WHERE thread_id = ANY(%s) AND user_id = %s AND is_deleted = FALSE
+                RETURNING thread_id
+                """,
+                (payload.thread_ids, user.id),
+            )
+            rows = cur.fetchall()
+            return [str(r["thread_id"]) for r in rows]
+
+    deleted_ids = await db.run_in_transaction(_batch_delete_tx)
+    return {
+        "ok": True,
+        "deleted_ids": deleted_ids,
+        "deleted_count": len(deleted_ids),
+    }
 
 
 @router.delete("/api/threads/{thread_id}")

@@ -13,6 +13,7 @@ import {
   Folder,
   FolderGit2,
   FolderInput,
+  ListChecks,
   LogOut,
   MoreHorizontal,
   PanelLeftClose,
@@ -51,6 +52,9 @@ const ADMIN_TABS = [
   { id: "cases", label: "案例管理", href: "/admin?tab=cases", icon: BookMarked },
   { id: "settings", label: "模型与策略", href: "/admin?tab=settings", icon: Settings2 },
 ] as const;
+
+/** 单次批量删除最多勾选的会话数。 */
+const MAX_BATCH_SELECT = 100;
 
 const ORDER_NO_RE = /(CB\d{12}|SKU-WH-\d+|YT\d+|YW\d+)/;
 
@@ -107,6 +111,7 @@ export function SessionSidebar({
   onRenameGroup,
   onDeleteGroup,
   onMoveToGroup,
+  onBatchDelete,
 }: {
   sessions: Session[];
   groups: SessionGroupOut[];
@@ -124,6 +129,7 @@ export function SessionSidebar({
   onRenameGroup: (groupId: number, name: string) => Promise<boolean>;
   onDeleteGroup: (groupId: number) => Promise<boolean>;
   onMoveToGroup: (sessionId: string, groupId: number | null) => void;
+  onBatchDelete?: (sessionIds: string[]) => Promise<boolean>;
 }) {
   const pathname = usePathname();
   const searchParams = useSearchParams();
@@ -147,6 +153,35 @@ export function SessionSidebar({
   const [renamingGroupId, setRenamingGroupId] = useState<number | null>(null);
   const [renameGroupValue, setRenameGroupValue] = useState("");
   const [renamingGroupSubmitting, setRenamingGroupSubmitting] = useState(false);
+  const [batchMode, setBatchMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [batchDeleting, setBatchDeleting] = useState(false);
+  const batchDeletingRef = useRef(false);
+  const [prevWorkspaceId, setPrevWorkspaceId] = useState(workspaceId);
+  const [prevCollapsed, setPrevCollapsed] = useState(Boolean(collapsed));
+  const [prevSessions, setPrevSessions] = useState(sessions);
+
+  // 切换工作区或收起侧栏时退出批量模式；会话列表变化时剔除已不存在的勾选项。
+  if (prevWorkspaceId !== workspaceId || prevCollapsed !== Boolean(collapsed)) {
+    const shouldExit = prevWorkspaceId !== workspaceId || Boolean(collapsed);
+    setPrevWorkspaceId(workspaceId);
+    setPrevCollapsed(Boolean(collapsed));
+    if (shouldExit && (batchMode || selectedIds.length > 0)) {
+      setBatchMode(false);
+      setSelectedIds([]);
+    }
+  }
+  if (prevSessions !== sessions) {
+    setPrevSessions(sessions);
+    if (sessions.length === 0 && batchMode) {
+      setBatchMode(false);
+      setSelectedIds([]);
+    } else if (selectedIds.length > 0) {
+      const existing = new Set(sessions.map((session) => session.id));
+      const next = selectedIds.filter((id) => existing.has(id));
+      if (next.length !== selectedIds.length) setSelectedIds(next);
+    }
+  }
 
   const pinned = useMemo(
     () => sessions.filter((session) => session.isPinned && !session.isArchived).sort(byUpdatedDesc),
@@ -179,6 +214,80 @@ export function SessionSidebar({
   }, [groups, sessions]);
 
   const atGroupLimit = groups.length >= MAX_SESSION_GROUPS_PER_WORKSPACE;
+
+  /** 批量「全选」范围：置顶 + 已展开分组 + 最近 + 已展开的归档，按界面顺序截取前 100 条。 */
+  const visibleSessionIds = useMemo(() => {
+    const ids: string[] = pinned.map((session) => session.id);
+    for (const group of groups) {
+      if (!(openGroupIds[group.id] ?? true)) continue;
+      for (const session of sessionsByGroup.get(group.id) ?? []) ids.push(session.id);
+    }
+    for (const session of recent) ids.push(session.id);
+    if (archivedOpen) for (const session of archived) ids.push(session.id);
+    return ids.slice(0, MAX_BATCH_SELECT);
+  }, [pinned, groups, openGroupIds, sessionsByGroup, recent, archivedOpen, archived]);
+
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const allVisibleSelected =
+    visibleSessionIds.length > 0 && visibleSessionIds.every((id) => selectedSet.has(id));
+  const canBatchManage = !isAdmin && !collapsed && sessions.length > 0 && Boolean(onBatchDelete);
+  const showBatchBar = batchMode && !isAdmin && Boolean(onBatchDelete);
+
+  function enterBatchMode() {
+    setMenuSessionId(null);
+    setMoveMenuSessionId(null);
+    setGroupMenuId(null);
+    setRenamingId(null);
+    setRenameValue("");
+    if (!renamingGroupSubmitting) {
+      setRenamingGroupId(null);
+      setRenameGroupValue("");
+    }
+    if (!creatingGroupSubmitting) {
+      setCreatingGroup(false);
+      setNewGroupName("");
+    }
+    setSelectedIds([]);
+    setBatchMode(true);
+  }
+
+  function exitBatchMode() {
+    if (batchDeletingRef.current) return;
+    setBatchMode(false);
+    setSelectedIds([]);
+  }
+
+  function toggleSelect(sessionId: string) {
+    if (batchDeletingRef.current) return;
+    setSelectedIds((prev) => {
+      if (prev.includes(sessionId)) return prev.filter((id) => id !== sessionId);
+      if (prev.length >= MAX_BATCH_SELECT) return prev;
+      return [...prev, sessionId];
+    });
+  }
+
+  function toggleSelectAll() {
+    if (batchDeletingRef.current) return;
+    setSelectedIds(allVisibleSelected ? [] : visibleSessionIds);
+  }
+
+  async function confirmBatchDelete() {
+    if (!onBatchDelete || batchDeletingRef.current || selectedIds.length === 0) return;
+    const ids = selectedIds.slice(0, MAX_BATCH_SELECT);
+    if (!window.confirm(`确认删除选中的 ${ids.length} 个会话？删除后不可恢复。`)) return;
+    batchDeletingRef.current = true;
+    setBatchDeleting(true);
+    try {
+      const ok = await onBatchDelete(ids);
+      if (ok) {
+        setBatchMode(false);
+        setSelectedIds([]);
+      }
+    } finally {
+      batchDeletingRef.current = false;
+      setBatchDeleting(false);
+    }
+  }
 
   function beginRename(session: Session) {
     setMenuSessionId(null);
@@ -364,6 +473,9 @@ export function SessionSidebar({
       setMoveMenuSessionId(null);
       onMoveToGroup(sessionId, groupId);
     },
+    batchMode: showBatchBar,
+    selectedIds: selectedSet,
+    onToggleSelect: toggleSelect,
   };
 
   return (
@@ -471,6 +583,53 @@ export function SessionSidebar({
           </nav>
 
           <div className="thin-scroll mt-2.5 min-h-0 flex-1 overflow-y-auto">
+            {showBatchBar ? (
+              <div className="sticky top-0 z-10 bg-surface pb-1">
+                <div className="flex h-9 items-center gap-0.5 rounded-lg border border-line bg-canvas px-1">
+                  <button
+                    type="button"
+                    disabled={batchDeleting || visibleSessionIds.length === 0}
+                    className="inline-flex h-7 shrink-0 items-center rounded-md px-1.5 text-[12px] text-ink-2 hover:bg-fill hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
+                    title={`范围为当前展开可见的会话，最多 ${MAX_BATCH_SELECT} 条`}
+                    onClick={toggleSelectAll}
+                  >
+                    {allVisibleSelected ? "取消全选" : "全选"}
+                  </button>
+                  <span className="min-w-0 flex-1 truncate px-1 text-[12px] text-muted">
+                    已选 {selectedIds.length}
+                    {selectedIds.length >= MAX_BATCH_SELECT ? "（已达上限）" : ""}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={batchDeleting || selectedIds.length === 0}
+                    className="inline-flex h-7 shrink-0 items-center rounded-md px-1.5 text-[12px] text-over hover:bg-fill disabled:cursor-not-allowed disabled:opacity-40"
+                    onClick={() => void confirmBatchDelete()}
+                  >
+                    {batchDeleting ? "删除中" : `删除(${selectedIds.length})`}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={batchDeleting}
+                    className="inline-flex h-7 shrink-0 items-center rounded-md px-1.5 text-[12px] text-ink-2 hover:bg-fill hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
+                    onClick={exitBatchMode}
+                  >
+                    取消
+                  </button>
+                </div>
+              </div>
+            ) : canBatchManage ? (
+              <div className="flex justify-end px-1">
+                <button
+                  type="button"
+                  className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[12px] text-muted hover:bg-fill hover:text-ink"
+                  onClick={enterBatchMode}
+                >
+                  <ListChecks className="size-3.5" />
+                  批量管理
+                </button>
+              </div>
+            ) : null}
+
             <SessionSection label="置顶" sessions={pinned} activeId={activeId} {...rowProps} />
 
             <div className="mb-2.5">
@@ -484,10 +643,11 @@ export function SessionSidebar({
                       ? `每个工作区最多 ${MAX_SESSION_GROUPS_PER_WORKSPACE} 个分组`
                       : "新建分组"
                   }
-                  disabled={atGroupLimit || creatingGroup}
+                  disabled={atGroupLimit || creatingGroup || showBatchBar}
                   className={cn(
                     "ml-auto inline-flex size-5 items-center justify-center rounded text-muted hover:bg-fill hover:text-ink",
-                    (atGroupLimit || creatingGroup) && "cursor-not-allowed opacity-40 hover:bg-transparent hover:text-muted",
+                    (atGroupLimit || creatingGroup || showBatchBar) &&
+                      "cursor-not-allowed opacity-40 hover:bg-transparent hover:text-muted",
                   )}
                   onClick={() => {
                     setCreatingGroup(true);
@@ -596,29 +756,31 @@ export function SessionSidebar({
                             <span
                               className={cn(
                                 "text-[11px] text-faint transition-opacity",
-                                "group-hover/folder:opacity-0",
+                                !showBatchBar && "group-hover/folder:opacity-0",
                                 groupMenuId === group.id && "opacity-0",
                               )}
                             >
                               {groupSessions.length}
                             </span>
                           </button>
-                          <button
-                            type="button"
-                            aria-label="分组操作"
-                            className={cn(
-                              "absolute top-1/2 right-1 inline-flex size-6 -translate-y-1/2 items-center justify-center rounded-md text-muted opacity-0 hover:bg-canvas hover:text-ink group-hover/folder:opacity-100",
-                              groupMenuId === group.id && "bg-canvas opacity-100",
-                            )}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              setGroupMenuId(groupMenuId === group.id ? null : group.id);
-                              setMenuSessionId(null);
-                            }}
-                          >
-                            <MoreHorizontal className="size-3.5" />
-                          </button>
-                          {groupMenuId === group.id ? (
+                          {showBatchBar ? null : (
+                            <button
+                              type="button"
+                              aria-label="分组操作"
+                              className={cn(
+                                "absolute top-1/2 right-1 inline-flex size-6 -translate-y-1/2 items-center justify-center rounded-md text-muted opacity-0 hover:bg-canvas hover:text-ink group-hover/folder:opacity-100",
+                                groupMenuId === group.id && "bg-canvas opacity-100",
+                              )}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                setGroupMenuId(groupMenuId === group.id ? null : group.id);
+                                setMenuSessionId(null);
+                              }}
+                            >
+                              <MoreHorizontal className="size-3.5" />
+                            </button>
+                          )}
+                          {groupMenuId === group.id && !showBatchBar ? (
                             <GroupMenu
                               onClose={() => setGroupMenuId(null)}
                               onRename={() => {
@@ -654,6 +816,9 @@ export function SessionSidebar({
                               onToggleArchive={onToggleArchive}
                               onDelete={confirmDelete}
                               onMoveToGroup={rowProps.onMoveToGroup}
+                              batchMode={showBatchBar}
+                              selected={selectedSet.has(session.id)}
+                              onToggleSelect={toggleSelect}
                             />
                           ))}
                         </div>
@@ -702,6 +867,9 @@ export function SessionSidebar({
                         onToggleArchive={onToggleArchive}
                         onDelete={confirmDelete}
                         onMoveToGroup={rowProps.onMoveToGroup}
+                        batchMode={showBatchBar}
+                        selected={selectedSet.has(session.id)}
+                        onToggleSelect={toggleSelect}
                       />
                     ))}
                   </div>
@@ -785,6 +953,9 @@ function SessionSection({
   onToggleArchive,
   onDelete,
   onMoveToGroup,
+  batchMode,
+  selectedIds,
+  onToggleSelect,
 }: {
   label: string;
   sessions: Session[];
@@ -805,6 +976,9 @@ function SessionSection({
   onToggleArchive: (sessionId: string) => void;
   onDelete: (sessionId: string) => void;
   onMoveToGroup: (sessionId: string, groupId: number | null) => void;
+  batchMode: boolean;
+  selectedIds: ReadonlySet<string>;
+  onToggleSelect: (sessionId: string) => void;
 }) {
   if (sessions.length === 0) return null;
   return (
@@ -832,6 +1006,9 @@ function SessionSection({
             onToggleArchive={onToggleArchive}
             onDelete={onDelete}
             onMoveToGroup={onMoveToGroup}
+            batchMode={batchMode}
+            selected={selectedIds.has(session.id)}
+            onToggleSelect={onToggleSelect}
           />
         ))}
       </div>
@@ -858,6 +1035,9 @@ function SessionRow({
   onToggleArchive,
   onDelete,
   onMoveToGroup,
+  batchMode = false,
+  selected = false,
+  onToggleSelect,
 }: {
   session: Session;
   active: boolean;
@@ -877,17 +1057,54 @@ function SessionRow({
   onToggleArchive: (sessionId: string) => void;
   onDelete: (sessionId: string) => void;
   onMoveToGroup: (sessionId: string, groupId: number | null) => void;
+  batchMode?: boolean;
+  selected?: boolean;
+  onToggleSelect?: (sessionId: string) => void;
 }) {
   const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!menuOpen || batchMode) return;
     function onDocClick(event: MouseEvent) {
       if (!menuRef.current?.contains(event.target as Node)) onMenuToggle(null);
     }
     document.addEventListener("mousedown", onDocClick);
     return () => document.removeEventListener("mousedown", onDocClick);
-  }, [menuOpen, onMenuToggle]);
+  }, [menuOpen, batchMode, onMenuToggle]);
+
+  if (batchMode) {
+    return (
+      <button
+        type="button"
+        role="checkbox"
+        aria-checked={selected}
+        onClick={() => onToggleSelect?.(session.id)}
+        className={cn(
+          "flex w-full items-center gap-2 rounded-lg border border-transparent px-2.5 py-2 text-left leading-[1.45] hover:bg-fill",
+          selected && "border-line bg-fill",
+        )}
+      >
+        <span
+          aria-hidden
+          className={cn(
+            "inline-flex size-3.5 shrink-0 items-center justify-center rounded-[4px] border border-line-strong bg-canvas text-canvas",
+            selected && "border-ink bg-ink",
+          )}
+        >
+          {selected ? <Check className="size-2.5" strokeWidth={3} /> : null}
+        </span>
+        <span
+          className={cn(
+            "flex min-w-0 flex-1 items-center gap-1 truncate text-[14px] text-ink-2",
+            selected && "text-ink",
+          )}
+        >
+          {session.isPinned ? <Pin className="size-3 shrink-0 text-muted" /> : null}
+          <span className="truncate">{session.title}</span>
+        </span>
+      </button>
+    );
+  }
 
   if (renaming) {
     return (

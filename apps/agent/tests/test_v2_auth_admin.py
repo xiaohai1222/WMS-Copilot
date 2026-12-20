@@ -313,6 +313,80 @@ async def test_ab_thread_isolation_and_idor_403_protection() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "thread_ids",
+    [[], [f"test-batch-{i}" for i in range(101)], ["x" * 129]],
+    ids=["empty", "over-100", "id-over-128"],
+)
+async def test_batch_delete_threads_invalid_ids(thread_ids: list[str]) -> None:
+    run_pending_migrations()
+    transport = httpx.ASGITransport(app=create_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        token = (await _login(client, "ops_alice"))["access_token"]
+        resp = await client.post(
+            "/api/threads/batch-delete",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"thread_ids": thread_ids},
+        )
+        assert resp.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_batch_delete_threads_soft_delete_isolation_and_retry() -> None:
+    run_pending_migrations()
+    transport = httpx.ASGITransport(app=create_app())
+    prefix = f"test-batch-{uuid.uuid4().hex}"
+    own_ids = [f"{prefix}-1", f"{prefix}-2"]
+    mixed_id, bob_id, missing_id = f"{prefix}-3", f"{prefix}-bob", f"{prefix}-missing"
+    created_ids = [*own_ids, mixed_id, bob_id]
+
+    try:
+        with patch("wms_agent.api.app.get_compiled_graph", return_value=_FakeGraph()):
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                alice = {"Authorization": f"Bearer {(await _login(client, 'ops_alice'))['access_token']}"}
+                bob = {"Authorization": f"Bearer {(await _login(client, 'ops_bob'))['access_token']}"}
+                client.cookies.clear()
+                for tid in created_ids:
+                    resp = await client.post(
+                        "/api/chat/stream",
+                        headers=bob if tid == bob_id else alice,
+                        json={"thread_id": tid, "message": "批量删除测试"},
+                    )
+                    assert resp.status_code == 200
+                    assert "event: done" in resp.text
+
+                async def delete_as_alice(ids: list[str]) -> dict[str, Any]:
+                    resp = await client.post(
+                        "/api/threads/batch-delete", headers=alice, json={"thread_ids": ids}
+                    )
+                    assert resp.status_code == 200
+                    return resp.json()
+
+                result = await delete_as_alice(own_ids)
+                assert result["deleted_count"] == 2
+                assert sorted(result["deleted_ids"]) == sorted(own_ids)
+                assert await delete_as_alice(own_ids) == {"ok": True, "deleted_ids": [], "deleted_count": 0}
+
+                # 响应只包含本人的删除结果，不能区分他人会话和不存在的会话。
+                assert await delete_as_alice([bob_id, mixed_id, missing_id]) == {
+                    "ok": True, "deleted_ids": [mixed_id], "deleted_count": 1,
+                }
+                rows = await db.fetch_all(
+                    "SELECT thread_id, is_deleted FROM chat_threads WHERE thread_id = ANY(%s)",
+                    ([*created_ids, missing_id],),
+                )
+                assert {row["thread_id"]: row["is_deleted"] for row in rows} == {
+                    **dict.fromkeys(own_ids, True), mixed_id: True, bob_id: False,
+                }
+    finally:
+        def _cleanup(conn: Any) -> None:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM chat_threads WHERE thread_id = ANY(%s)", ([*created_ids, missing_id],))
+
+        await db.run_in_transaction(_cleanup)
+
+
+@pytest.mark.asyncio
 async def test_admin_rbac_users_workspaces_settings_and_kb_security() -> None:
     """4~6. 验证非 admin 403 拦截、admin 用户/工作区防误删保护、热配置不泄露 Key 且持久生效、KB 路径穿越拦截。"""
     run_pending_migrations()

@@ -11,6 +11,7 @@ import {
 import { SCENARIOS } from "@/lib/mock/scenarios";
 import { openEventStream } from "@/lib/sse/client";
 import {
+  batchDeleteThreads,
   createGroup,
   deleteGroup,
   deleteThread,
@@ -1197,6 +1198,64 @@ export function useWorkbench() {
     [activeId, reportThreadsError, user],
   );
 
+  const deleteSessions = useCallback(
+    async (sessionIds: string[]): Promise<boolean> => {
+      const uniqueIds = Array.from(new Set(sessionIds));
+      if (uniqueIds.length === 0) return true;
+      const requestedIdSet = new Set(uniqueIds);
+      const targets = sessions.filter((s) => requestedIdSet.has(s.id));
+      if (targets.length === 0) return true;
+
+      const idSet = new Set(targets.map((s) => s.id));
+      const workspaceSnapshot = workspaceId;
+      const prevActiveId = activeIdRef.current;
+      const wasActive = prevActiveId !== null && idSet.has(prevActiveId);
+
+      if (wasActive) {
+        abortRef.current?.abort();
+        abortRef.current = null;
+        historyAbortRef.current?.abort();
+        historyAbortRef.current = null;
+        setActiveId(null);
+        activeIdRef.current = null;
+      }
+
+      setSessions((current) => current.filter((s) => !idSet.has(s.id)));
+
+      const remoteIds = targets.filter((s) => !isEmptyLocalDraft(s)).map((s) => s.id);
+      if (modeRef.current === "real" && remoteIds.length > 0) {
+        try {
+          for (let i = 0; i < remoteIds.length; i += 100) {
+            await batchDeleteThreads(remoteIds.slice(i, i + 100));
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "批量删除失败";
+          if (workspaceRef.current === workspaceSnapshot) {
+            setSessions((current) => {
+              const existingIds = new Set(current.map((s) => s.id));
+              const missingTargets = targets.filter((t) => !existingIds.has(t.id));
+              return missingTargets.length > 0
+                ? sortSessions([...missingTargets, ...current])
+                : current;
+            });
+            if (wasActive && activeIdRef.current === null) {
+              setActiveId(prevActiveId);
+              activeIdRef.current = prevActiveId;
+            }
+          }
+          reportThreadsError(message);
+          return false;
+        }
+      }
+
+      for (const target of targets) {
+        removeCachedTurns(user?.id, target.id);
+      }
+      return true;
+    },
+    [reportThreadsError, sessions, user, workspaceId],
+  );
+
   const createSessionGroup = useCallback(
     async (name: string): Promise<boolean> => {
       const nextName = normalizeGroupName(name);
@@ -1341,6 +1400,7 @@ export function useWorkbench() {
     requireAuth,
     selectSession,
     deleteSession,
+    deleteSessions,
     renameSession,
     togglePinSession,
     toggleArchiveSession,
