@@ -2,15 +2,15 @@
 description: WMS-Copilot 多智能体协作与前端开发规范（对齐 .agent-hub/PROTOCOL.md）
 globs:
   - "apps/web/**"
-alwaysApply: true
+alwaysApply: false
 ---
 
 # Cursor 在 WMS-Copilot 项目中的协作规范
 
-本项目采用 **`.agent-hub/` 去中心化多智能体调度机制**，请先读取根目录 `AGENTS.md` 与 `.agent-hub/PROTOCOL.md`：
+本项目采用 **`.agent-hub/` 去中心化多智能体调度机制**，项目级规则以根目录 `AGENTS.md` 为唯一权威（上级遵守全局 `GEMINI.md`），前端去 AI 味验收细则按需查 `docs/agent_playbook.md`：
 
 1. **按运行模式遵守目录边界**：
-   - **被派单 Worker 模式（默认 `frontend` 角色）**：严格只在派单指定的目录边界（默认 `apps/web/**`）内修改代码，禁止越界修改后端、评测或 `docs/02_AI执行大纲与阶段任务清单.md`。
+   - **被派单 Worker 模式（默认 `frontend` 角色）**：严格只在派单指定的目录边界（默认 `apps/web/**`）内修改代码，禁止越界修改后端、评测或 `docs/04_V2_AI执行大纲与阶段任务清单.md`。
    - **总控 Commander 模式（当用户直接将 Cursor 作为唯一总控对话时）**：先运行 `python .agent-hub/bin/hub.py plan --host cursor`，按 `.agent-hub/routing.json` 动态派单或兜底执行，验收后统一回写进度大纲。
 2. **前端协议契约（`apps/web/**`）**：开工前必须核对 `docs/architecture.md`，严格遵守 **SSE 流式事件协议**（`node_status`、`tool_start`、`tool_end`、`citations`、`token`、`interrupt_approval`、`done`、`error`）与端口规范（前端 `3001`，后端网关 `8100`）。
 3. **Mock / Real 一键切换**：保留前端 Mock 模式与直连 FastAPI `http://127.0.0.1:8100` 的切换能力。

@@ -79,11 +79,46 @@ class TestAgyHook(unittest.TestCase):
         steps = res.get("injectSteps") or []
         self.assertEqual(len(steps), 1)
         msg = steps[0]["systemMessage"]["systemMessage"]
-        self.assertIn("TEST-PC", msg)
-        self.assertIn("cursor", msg)
-        self.assertIn("codex", msg)
-        self.assertIn("派单明细表", msg)
-        self.assertIn("收官结算表", msg)
+        for expected in ("TEST-PC", "cursor", "codex", "AGENTS.md", "GEMINI.md", "agent_playbook.md", "水位"):
+            self.assertIn(expected, msg)
+        for forbidden in ("派单明细表", "收官结算表", "6–14 字", "待办补位池"):
+            self.assertNotIn(forbidden, msg)
+        self.assertLessEqual(len(msg), 260)
+
+    def test_session_start_handles_offline_cli_and_empty_pool(self) -> None:
+        plan = {"machine_label": "OFFLINE-PC", "online_cli_workers": [], "assignments": {}, "concurrency_pool": {}}
+        with mock.patch.object(agy_hook, "get_cached_plan", return_value=plan):
+            res = agy_hook.handle_session_start({"hookEventName": "SessionStart"})
+        msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("OFFLINE-PC", msg)
+        self.assertIn("在线工具: 无", msg)
+        self.assertNotIn("并发池:", msg)
+        self.assertLessEqual(len(msg), 260)
+
+    def test_session_start_full_pool_stays_compact(self) -> None:
+        plan = {
+            "machine_label": "WIN-FULL-PC",
+            "online_cli_workers": ["codex", "cursor"],
+            "assignments": {
+                "backend": {"assigned_to": "cursor", "execution_mode": "dispatch_cli"},
+                "frontend": {"assigned_to": "cursor", "execution_mode": "dispatch_cli"},
+                "reviewer": {"assigned_to": "cursor", "execution_mode": "dispatch_cli"},
+                "tooling": {"assigned_to": "cursor", "execution_mode": "dispatch_cli"},
+            },
+            "concurrency_pool": {"antigravity": 2, "codex": 1, "cursor": 2},
+        }
+        with mock.patch.object(agy_hook, "get_cached_plan", return_value=plan):
+            res = agy_hook.handle_session_start({"hookEventName": "SessionStart"})
+        msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertLessEqual(len(msg.splitlines()), 5)
+        self.assertLessEqual(len(msg), 400)
+
+    def test_pre_tool_use_warns_on_destructive_git(self) -> None:
+        result = agy_hook.handle_pre_tool_use(self._run_cmd_payload("git reset --hard origin/main"))
+        self.assertEqual(result.get("decision"), "allow")
+        reason = result.get("reason", "")
+        self.assertIn("未提交文件清单", reason)
+        self.assertIn("git stash -u", reason)
 
     def test_subagent_title_prefers_short_chinese_prompt(self) -> None:
         prompt = (

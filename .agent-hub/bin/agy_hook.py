@@ -53,34 +53,13 @@ WRITE_TOOL_NAMES = {
     "create_file",
 }
 RUN_COMMAND_TOOL_NAMES = {"run_command", "run_shell_command", "execute_command", "bash", "shell"}
-REPORTING_TABLES_RULE = (
-    "派单与收官铁律：发车前必先输出简短「拆单思路（拆分逻辑、依赖/瓶颈与预计耗时）」，"
-    "再报 5 列「派单明细表」（编号/执行体/具体模型/预估耗时/独占文件与单一职责）；"
-    "派单明细表与收官结算表必须同时覆盖外部 CLI 与反重力内置子 Agent，逐路写明具体执行体与具体模型"
-    "（如 codex + gpt-6.3-astra、antigravity_subagent + flash/flash_lite/inherit(主控同模型)，禁止笼统写“默认”或漏掉内置子 Agent）；"
-    "派单 `hub.py dispatch` 时必传中文 `--title` 与 `--eta-seconds`；"
-    "收工必跑 `python .agent-hub/bin/hub.py summary --last <N>` 输出「收官结算表」（编号/执行体/具体模型/耗时/Token/结果/说明）。"
-)
-SUBAGENT_TITLE_RULE = (
-    "调用 `invoke_subagent` 时，Role 必须是 6–14 字的中文动宾任务标题，"
-    "例如「新增卡片预计耗时」「复核预计耗时与残留过滤改动」。"
-    "禁止使用「变更复核」「测试与变更复核」「修复单测」「后端开发」「前端开发」「子任务执行中」等泛化角色名。"
-)
-ROLLING_BACKFILL_RULE = (
-    "空闲槽位补位：发车前维护待办补位池（超出槽位的独立分片或仅依赖单路的局部核验/单测/文档）；"
-    "先收工的路立即触发局部复核或校验，与慢路并行，无需等全部收齐。"
-    "任意一路先收工时，若待办池存在前置已完且与在跑路 --owned-files 无冲突的任务，立即补派给空闲槽位，严禁半路抢占在跑路文件。"
-    ".agent-hub/bin 单测统一使用 `python .agent-hub/bin/run_tests.py`，传具体测试文件名可局部跑，默认并发跑全量。"
-)
-POST_WAVE_REVIEW_RULE = (
-    "收口轻量二次审核：全部开发收齐并跑完基础测试后，按复杂度派只读子 Agent 复核 git diff"
-    "（微小改动 0 路跳过；常规 2-4 文件 1 路 flash_lite/flash；复杂或跨栈大 Wave 2-3 路并行分盯契约/逻辑安全/前端去AI味）。"
-    "审核员严禁改代码、禁通读全仓、只输出 <=5 条精简结论；与已有 reviewer 不重复审同切面；仅发现 P0/P1 阻断项才定向派修，无阻断直接对齐用户。"
-    "小改动（单文件/轻量修改）优先派内置 flash 子 Agent，Worker 完工前仅跑局部单测。"
-)
 _HUB_DISPATCH_RE = re.compile(
     r"""^\s*&?\s*["']?(?:python[\d.]*|py)(?:\.exe)?["']?\s+(?:-[\w-]+\s+)*"""
     r"""(?:"[^"]*hub\.py"|'[^']*hub\.py'|[^"'\s]*hub\.py)\s+dispatch(?=\s|$)""",
+    re.IGNORECASE,
+)
+_DESTRUCTIVE_GIT_RE = re.compile(
+    r"\bgit\s+(?:reset\s+--hard|clean\s+-[a-zA-Z]*f|checkout\s+--\s+\.|restore\s+(?:--worktree\s+)?\.)",
     re.IGNORECASE,
 )
 _POWERSHELL_HERE_STRING_RE = re.compile(
@@ -114,11 +93,6 @@ CONTEXT_WARN_TIERS = (150_000, 220_000, 300_000)
 CONTEXT_WARN_TOKENS = CONTEXT_WARN_TIERS[0]
 CONTEXT_MAX_COMPACTIONS = 2
 CTX_WARN_STATE_FILE = hub.REPO_ROOT / ".agent-hub" / "runs" / ".hook_ctx_warn_state.json"
-MODEL_TIER_RULE = (
-    "子 Agent 模型建议："
-    "读文件/文档/小脚本可用 flash_lite，常规开发可用 flash，"
-    "核心架构/深排障/审计可用 inherit 或 pro。"
-)
 CONFIG_FILES = (
     hub.REPO_ROOT / ".agent-hub" / "registry.json",
     hub.REPO_ROOT / ".agent-hub" / "routing.json",
@@ -572,52 +546,28 @@ def _format_concurrency_pool_rule(plan: dict[str, Any], external_first: bool) ->
 
 
 def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
-    """Handle SessionStart: refresh routing plan and inject orchestration context."""
+    """Handle SessionStart: refresh routing plan and inject compact orchestration context."""
     if _is_subagent(payload):
         _bind_subagent_on_session_start(payload)
 
     plan = get_cached_plan(host="antigravity", force_refresh=True)
     machine = plan.get("machine_label", "unknown")
     online_cli = plan.get("online_cli_workers") or []
-    cli_text = ", ".join(online_cli) if online_cli else "无（全部由总控子Agent兜底）"
+    cli_text = ", ".join(online_cli) if online_cli else "无"
     external_first = bool(_read_local_override().get("external_first", True))
 
     lines = [
-        f"[.agent-hub 自动调度已激活 | 机器: {machine} | 主体: antigravity]",
-        f"在线外部 CLI Workers: {cli_text}",
-        _format_external_first(external_first),
-        "本机角色分工与目录锁:",
+        f"[.agent-hub 状态 | 机器: {machine} | 在线工具: {cli_text} | 省主控: {'ON' if external_first else 'OFF'}]",
+        f"角色路由: {_format_assignment_summary(plan) or '无'}",
+        _format_quota_summary(compact=True),
     ]
-    for role_id, info in (plan.get("assignments") or {}).items():
-        scope = ", ".join(info.get("scope") or [])
-        assigned = info.get("assigned_to")
-        mode = info.get("execution_mode")
-        if mode == "dispatch_cli":
-            how = f"大模块/多文件优先通过 `hub.py dispatch --role {role_id}` 派给 `{assigned}`（≥3文件或跨栈大模块并发派单）"
-        elif mode == "unavailable":
-            how = "当前无可用执行者，请检查职责、水位和启用状态"
-        else:
-            how = f"≤2文件小改/微调直接修改不套娃；复杂子任务由 `{assigned}` 拉起 `invoke_subagent` 协同执行"
-        lines.append(f"- [{role_id}] ({scope}) -> {how}")
-
-    if external_first and online_cli:
-        lines.append("多模块任务按体量、实时水位与连通性灵活混排外部 CLI 与内置子 Agent，不死板押注单一来源。")
-    else:
-        lines.append("多模块任务同回合并发派发给可用 CLI 或内置子 Agent。")
-    lines.append(
-        "方案输出前强制二次复核（新会话永久生效）: 每次给出技术方案、排障结论或执行计划前，必须先内部完成两遍评审（拆解根因后主动挑刺查漏），确认无明显坑点后再输出。"
-    )
-    lines.append(
-        "产品与视觉铁律: 前端 UI 与业务回复严守「去 AI 味」红线（克制企业级 B 端质感，禁用紫蓝渐变/Emoji 堆砌/AI 套话），派单给 Cursor 时必须附带此约束。"
-    )
-    lines.append(MODEL_TIER_RULE)
-    lines.append(_format_quota_summary())
-    lines.append(REPORTING_TABLES_RULE)
-    lines.append(SUBAGENT_TITLE_RULE)
-    lines.extend([ROLLING_BACKFILL_RULE, POST_WAVE_REVIEW_RULE])
-    concurrency_rule = _format_concurrency_pool_rule(plan, external_first)
-    if concurrency_rule:
-        lines.append(concurrency_rule)
+    pool = plan.get("concurrency_pool")
+    if isinstance(pool, dict) and pool:
+        details = [f"{aid}×{slots}" for aid, slots in pool.items() if slots]
+        total_slots = sum(int(s) for s in pool.values() if isinstance(s, (int, float)) and s > 0)
+        if total_slots > 0:
+            lines.append(f"并发池: 共 {total_slots} 槽位（{', '.join(details)}），并发派单必传 --owned-files")
+    lines.append("权威入口: 流程与红线以全局 GEMINI.md 与项目 AGENTS.md 为准，细则按需查 docs/agent_playbook.md")
     return {
         "injectSteps": [
             {
@@ -977,6 +927,10 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                 "reason": f"[.agent-hub 安全红线] 主会话禁止执行「{violation}」。",
             }
         reminders = _dispatch_reminders(cmd)
+        if not _is_subagent(payload) and _DESTRUCTIVE_GIT_RE.search(cmd):
+            reminders.append(
+                "破坏性 Git 操作提醒：执行前请确认已向用户列出全部受影响的未提交文件清单，并优先做可恢复备份（如 git stash -u）。"
+            )
         if reminders:
             return {"decision": "allow", "reason": " ".join(reminders)}
         return {"decision": "allow"}
