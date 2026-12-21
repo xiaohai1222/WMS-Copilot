@@ -862,6 +862,99 @@ def _classify_commander_command_violation(command_line: str) -> str | None:
     return None
 
 
+def _load_registry_agents() -> dict[str, Any] | None:
+    """Load agent definitions from registry.json, returning None on read/parse failure."""
+    try:
+        path = hub.REPO_ROOT / ".agent-hub" / "registry.json"
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict):
+            return None
+        agents = data.get("agents") or {}
+        return agents if isinstance(agents, dict) else {}
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _resolve_dispatch_agent(agent: str, role: str, plan: dict[str, Any]) -> str:
+    """Normalize explicit agent or resolve assigned agent for role from cached plan."""
+    norm_agent = str(agent or "").strip().lower()
+    if norm_agent:
+        return norm_agent
+    norm_role = str(role or "").strip().lower()
+    if not norm_role or not isinstance(plan, dict):
+        return ""
+    assignments = plan.get("assignments")
+    if not isinstance(assignments, dict):
+        return ""
+    entry = assignments.get(norm_role)
+    if entry is None:
+        for key, val in assignments.items():
+            if str(key or "").strip().lower() == norm_role:
+                entry = val
+                break
+    if isinstance(entry, dict):
+        return str(entry.get("assigned_to") or "").strip().lower()
+    return ""
+
+
+def _available_peers(agent: str, role: str, plan: dict[str, Any] | None = None) -> list[str]:
+    norm_role = str(role or "").strip().lower()
+    if not norm_role:
+        return []
+    try:
+        override = _read_local_override()
+        if plan is None:
+            plan = get_cached_plan()
+        norm_agent = _resolve_dispatch_agent(agent, norm_role, plan)
+        if not norm_agent:
+            return []
+        online_workers = plan.get("online_cli_workers") or []
+        pool = plan.get("concurrency_pool") if isinstance(plan.get("concurrency_pool"), dict) else {}
+        cooldowns = override.get("cooldowns") or {}
+        now = time.time()
+        running_counts: dict[str, int] = {}
+        for run in hub._read_active_runs_raw().get("runs") or []:
+            worker = str(run.get("agent") or "").strip().lower()
+            if (worker and worker != "antigravity" and run.get("status") == "running"
+                    and hub._lease_is_live(run, now)):
+                running_counts[worker] = running_counts.get(worker, 0) + 1
+        if not isinstance(online_workers, (list, tuple, set)):
+            return []
+    except Exception:
+        return []
+
+    registry = _load_registry_agents()
+    if registry is None:
+        return []
+
+    disabled_set = {str(x).strip().lower() for x in (override.get("disabled_agents") or []) if x}
+    peers = []
+    for other in online_workers:
+        try:
+            other_norm = str(other or "").strip().lower()
+            if not other_norm or other_norm in (norm_agent, "antigravity") or other_norm in disabled_set:
+                continue
+            if hub.get_quota_level(other_norm, override) != "green" or _parse_cooldown_until(cooldowns.get(other_norm)) > now:
+                continue
+            raw_limit = pool.get(other_norm)
+            if raw_limit is None:
+                continue
+            limit = int(raw_limit)
+            if limit <= 0 or running_counts.get(other_norm, 0) >= limit:
+                continue
+            capabilities = (override.get("agent_capabilities_overrides") or {}).get(other_norm)
+            if capabilities is None:
+                capabilities = (registry.get(other_norm) or {}).get("capabilities")
+            if not isinstance(capabilities, (list, tuple, set)):
+                continue
+            if norm_role not in {str(c).strip().lower() for c in capabilities}:
+                continue
+            peers.append(other_norm)
+        except Exception:
+            continue
+    return peers
+
+
 def _dispatch_reminders(command: str) -> list[str]:
     reminders: list[str] = []
     for segment in _split_unquoted_segments(command):
@@ -871,33 +964,33 @@ def _dispatch_reminders(command: str) -> list[str]:
         # Keep quoted paths and option values together without interpreting Windows backslashes.
         tokens = re.findall(r"""(?:[^\s"']|"[^"]*"|'[^']*')+""", segment[match.end():])
         files: set[str] = set()
-        agent = ""
+        agent = role = ""
         for index, token in enumerate(tokens):
             flag, equals, value = token.partition("=")
-            if flag not in {"--owned-files", "--agent"}:
+            if flag not in {"--owned-files", "--agent", "--role"}:
                 continue
             if not equals:
                 value = tokens[index + 1] if index + 1 < len(tokens) else ""
                 if value.startswith("--"):
                     continue
-            value = value.strip("\"'")
+            value = re.sub(r"""(["'])(.*?)\1""", r"\2", value).strip()
             if flag == "--owned-files":
                 files.update(path.strip().replace("\\", "/") for path in value.split(",") if path.strip())
-            else:
+            elif flag == "--agent":
                 agent = value
+            else:
+                role = value
+        if not files:
+            reminders.append("并发派单缺少 --owned-files，请补齐独占文件清单以防撞车。")
         if len(files) > 3:
             reminders.append("单路负责超过 3 个文件，建议按文件边界拆细并行。")
-        if agent == "cursor":
-            override = _read_local_override()
-            cooldowns = override.get("cooldowns")
-            cooldown = cooldowns.get("codex") if isinstance(cooldowns, dict) else None
-            if (
-                "codex" not in (override.get("disabled_agents") or [])
-                and hub.get_quota_level("codex", override) == "green"
-                and _parse_cooldown_until(cooldown) <= time.time()
-                and "codex" in (get_cached_plan().get("online_cli_workers") or [])
-            ):
-                reminders.append("Codex 在线且可用，可与 Cursor 混派，避免槽位空置。")
+        try:
+            plan = get_cached_plan()
+        except Exception:
+            plan = {}
+        effective_agent = _resolve_dispatch_agent(agent, role, plan)
+        for other in _available_peers(effective_agent, role, plan=plan):
+            reminders.append(f'{other} 在线且有可用槽位，独立任务可与 {effective_agent or "当前执行体"} 混派，避免槽位空置。')
     return list(dict.fromkeys(reminders))
 
 
@@ -1114,7 +1207,7 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     if should_nudge:
         lines.append(_format_quota_summary(compact=True))
         lines.append(
-            "红线锚点：未获授权主控与子任务一律禁写，已批范围内执行，越界或返工重确认；方案与交付双审按主规则执行；按需重启并真机实测，严禁虚报；给用户只讲中文人话。"
+            "红线锚点：未获授权主控与子任务一律禁写，已批范围内执行，越界或返工重确认；方案与交付双审按主规则执行；实际模型据实填，结算耗时实测，未知注明原因；按需重启并真机实测，严禁虚报；给用户只讲中文人话。"
         )
     if should_warn_ctx:
         compactions = _count_conversation_compactions(conv_id)

@@ -257,6 +257,252 @@ class TestAgyHook(unittest.TestCase):
             res = agy_hook.handle_pre_tool_use(payload)
         self.assertEqual(res, {"decision": "allow"})
 
+    def test_dispatch_reminders_warns_missing_or_empty_owned_files(self) -> None:
+        plan = {"online_cli_workers": [], "concurrency_pool": {}}
+        missing_or_empty_cmds = (
+            "python .agent-hub/bin/hub.py dispatch --role backend --agent cursor",
+            "python .agent-hub/bin/hub.py dispatch --role backend --agent cursor --owned-files=",
+            'python .agent-hub/bin/hub.py dispatch --role backend --agent cursor --owned-files ""',
+            "python .agent-hub/bin/hub.py dispatch --role backend --owned-files --agent codex",
+        )
+        valid_cmd = "python .agent-hub/bin/hub.py dispatch --role backend --agent cursor --owned-files apps/a.py,apps/b.py"
+        with (
+            mock.patch.object(agy_hook, "get_cached_plan", return_value=plan),
+            mock.patch.object(agy_hook, "_read_local_override", return_value={}),
+        ):
+            for cmd in missing_or_empty_cmds:
+                with self.subTest(cmd=cmd):
+                    reminders = agy_hook._dispatch_reminders(cmd)
+                    self.assertTrue(
+                        any("缺少 --owned-files" in r for r in reminders),
+                        f"expected missing --owned-files reminder, got: {reminders}",
+                    )
+            reminders = agy_hook._dispatch_reminders(valid_cmd)
+            self.assertFalse(
+                any("缺少 --owned-files" in r for r in reminders),
+                f"unexpected missing --owned-files reminder: {reminders}",
+            )
+
+    def test_dispatch_reminders_symmetric_mix_and_capacity_check(self) -> None:
+        import time
+
+        plan = {
+            "online_cli_workers": ["codex", "cursor"],
+            "concurrency_pool": {"codex": 1, "cursor": 2},
+        }
+        cursor_cmd = "python .agent-hub/bin/hub.py dispatch --role backend --agent cursor --owned-files a.py"
+        codex_cmd = "python .agent-hub/bin/hub.py dispatch --role reviewer --agent codex --owned-files a.py"
+        frontend_cmd = "python .agent-hub/bin/hub.py dispatch --role frontend --agent cursor --owned-files a.py"
+        now = time.time()
+
+        fake_registry = {
+            "codex": {"capabilities": ["backend", "reviewer"]},
+            "cursor": {"capabilities": ["backend", "frontend", "reviewer"]},
+        }
+
+        with (
+            mock.patch.object(agy_hook, "get_cached_plan", return_value=plan),
+            mock.patch.object(agy_hook, "_load_registry_agents", return_value=fake_registry),
+            mock.patch.object(agy_hook.hub, "get_quota_level", return_value="green"),
+            mock.patch.object(agy_hook.hub, "_read_active_runs_raw", return_value={"runs": []}),
+        ):
+            with mock.patch.object(agy_hook, "_read_local_override", return_value={}):
+                cursor_reminders = agy_hook._dispatch_reminders(cursor_cmd)
+                self.assertTrue(
+                    any("codex" in r.lower() and "混派" in r for r in cursor_reminders),
+                    f"expected codex mix reminder, got: {cursor_reminders}",
+                )
+
+                codex_reminders = agy_hook._dispatch_reminders(codex_cmd)
+                self.assertTrue(
+                    any("cursor" in r.lower() and "混派" in r for r in codex_reminders),
+                    f"expected cursor mix reminder, got: {codex_reminders}",
+                )
+
+                role_mismatch_reminders = agy_hook._dispatch_reminders(frontend_cmd)
+                self.assertFalse(
+                    any("codex" in r.lower() and "混派" in r for r in role_mismatch_reminders),
+                    f"unexpected codex reminder for frontend role, got: {role_mismatch_reminders}",
+                )
+
+        no_cap_plan = {"online_cli_workers": ["codex", "cursor"], "concurrency_pool": {"cursor": 2}}
+        with (
+            mock.patch.object(agy_hook, "get_cached_plan", return_value=no_cap_plan),
+            mock.patch.object(agy_hook, "_load_registry_agents", return_value=fake_registry),
+            mock.patch.object(agy_hook.hub, "get_quota_level", return_value="green"),
+            mock.patch.object(agy_hook.hub, "_read_active_runs_raw", return_value={"runs": []}),
+            mock.patch.object(agy_hook, "_read_local_override", return_value={}),
+        ):
+            self.assertFalse(any("codex" in r.lower() and "混派" in r for r in agy_hook._dispatch_reminders(cursor_cmd)))
+
+        with (
+            mock.patch.object(agy_hook, "get_cached_plan", return_value=plan),
+            mock.patch.object(agy_hook, "_load_registry_agents", return_value=fake_registry),
+            mock.patch.object(agy_hook.hub, "get_quota_level", return_value="green"),
+            mock.patch.object(agy_hook.hub, "_read_active_runs_raw", return_value={"runs": []}),
+        ):
+            with mock.patch.object(agy_hook, "_read_local_override", return_value={}):
+
+                active_codex_runs = {
+                    "runs": [
+                        {
+                            "run_id": "codex-live-1",
+                            "agent": "codex",
+                            "status": "running",
+                            "started_ts": now,
+                            "owned_files": ["apps/other.py"],
+                        }
+                    ]
+                }
+                with (
+                    mock.patch.object(agy_hook.hub, "_read_active_runs_raw", return_value=active_codex_runs),
+                    mock.patch.object(agy_hook.hub, "_lease_is_live", return_value=True),
+                ):
+                    full_reminders = agy_hook._dispatch_reminders(cursor_cmd)
+                self.assertFalse(
+                    any("混派" in r for r in full_reminders),
+                    f"unexpected mix reminder when codex pool is full: {full_reminders}",
+                )
+
+            with mock.patch.object(agy_hook, "_read_local_override", return_value={"disabled_agents": ["codex"]}):
+                disabled_reminders = agy_hook._dispatch_reminders(cursor_cmd)
+            self.assertFalse(
+                any("混派" in r for r in disabled_reminders),
+                f"unexpected mix reminder when codex is disabled: {disabled_reminders}",
+            )
+
+            with mock.patch.object(
+                agy_hook, "_read_local_override", return_value={"cooldowns": {"codex": now + 600}}
+            ):
+                cooldown_reminders = agy_hook._dispatch_reminders(cursor_cmd)
+            self.assertFalse(
+                any("混派" in r for r in cooldown_reminders),
+                f"unexpected mix reminder when codex is cooling down: {cooldown_reminders}",
+            )
+
+    def test_dispatch_reminders_normalization_and_missing_flags(self) -> None:
+        fake_registry = {
+            "codex": {"capabilities": ["backend", "reviewer"]},
+            "cursor": {"capabilities": ["backend", "frontend", "reviewer"]},
+        }
+        plan_with_assignments = {
+            "online_cli_workers": ["codex", "cursor"],
+            "concurrency_pool": {"codex": 1, "cursor": 2},
+            "assignments": {"backend": {"assigned_to": "codex"}},
+        }
+        plan_no_assignments = {
+            "online_cli_workers": ["codex", "cursor"],
+            "concurrency_pool": {"codex": 1, "cursor": 2},
+        }
+        no_agent_cmd = "python .agent-hub/bin/hub.py dispatch --role backend --owned-files a.py"
+        upper_agent_cmd = "python .agent-hub/bin/hub.py dispatch --role backend --agent CODEX --owned-files a.py"
+        no_role_cmd = "python .agent-hub/bin/hub.py dispatch --agent cursor --owned-files a.py"
+
+        with (
+            mock.patch.object(agy_hook, "_load_registry_agents", return_value=fake_registry),
+            mock.patch.object(agy_hook.hub, "get_quota_level", return_value="green"),
+            mock.patch.object(agy_hook.hub, "_read_active_runs_raw", return_value={"runs": []}),
+            mock.patch.object(agy_hook, "_read_local_override", return_value={}),
+        ):
+            with mock.patch.object(agy_hook, "get_cached_plan", return_value=plan_with_assignments):
+                r_no_agent = agy_hook._dispatch_reminders(no_agent_cmd)
+                self.assertEqual(len(r_no_agent), 1)
+                self.assertTrue(r_no_agent[0].startswith("cursor "))
+                self.assertIn("codex", r_no_agent[0])
+
+                r_upper = agy_hook._dispatch_reminders(upper_agent_cmd)
+                self.assertEqual(len(r_upper), 1)
+                self.assertTrue(r_upper[0].startswith("cursor "))
+                self.assertIn("codex", r_upper[0])
+
+                self.assertEqual(agy_hook._dispatch_reminders(no_role_cmd), [])
+
+            with mock.patch.object(agy_hook, "get_cached_plan", return_value=plan_no_assignments):
+                self.assertEqual(agy_hook._dispatch_reminders(no_agent_cmd), [])
+
+    def test_dispatch_reminders_additional_boundaries(self) -> None:
+        import time
+
+        fake_registry = {
+            "codex": {"capabilities": ["backend", "reviewer"]},
+            "cursor": {"capabilities": ["backend", "frontend", "reviewer"]},
+        }
+        plan = {
+            "online_cli_workers": ["codex", "cursor"],
+            "concurrency_pool": {"codex": 1, "cursor": 2},
+        }
+        cursor_cmd = "python .agent-hub/bin/hub.py dispatch --role backend --agent cursor --owned-files a.py"
+        frontend_cmd = "python .agent-hub/bin/hub.py dispatch --role frontend --agent cursor --owned-files a.py"
+        now = time.time()
+
+        with (
+            mock.patch.object(agy_hook, "get_cached_plan", return_value=plan),
+            mock.patch.object(agy_hook, "_load_registry_agents", return_value=fake_registry),
+            mock.patch.object(agy_hook, "_read_local_override", return_value={}),
+            mock.patch.object(agy_hook.hub, "get_quota_level", return_value="green"),
+        ):
+            expired_runs = {
+                "runs": [
+                    {
+                        "run_id": "codex-expired-1",
+                        "agent": "codex",
+                        "status": "running",
+                        "started_ts": now - 7200,
+                        "owned_files": ["apps/other.py"],
+                    }
+                ]
+            }
+            with (
+                mock.patch.object(agy_hook.hub, "_read_active_runs_raw", return_value=expired_runs),
+                mock.patch.object(agy_hook.hub, "_lease_is_live", return_value=False),
+            ):
+                expired_reminders = agy_hook._dispatch_reminders(cursor_cmd)
+                self.assertTrue(
+                    any("codex" in r.lower() and "混派" in r for r in expired_reminders),
+                    f"expected codex mix reminder when lease is expired, got: {expired_reminders}",
+                )
+
+        with (
+            mock.patch.object(agy_hook, "get_cached_plan", return_value=plan),
+            mock.patch.object(agy_hook, "_load_registry_agents", return_value=fake_registry),
+            mock.patch.object(agy_hook, "_read_local_override", return_value={}),
+            mock.patch.object(agy_hook.hub, "_read_active_runs_raw", return_value={"runs": []}),
+            mock.patch.object(agy_hook.hub, "get_quota_level", return_value="yellow"),
+        ):
+            self.assertEqual(agy_hook._dispatch_reminders(cursor_cmd), [])
+
+        with (
+            mock.patch.object(agy_hook, "get_cached_plan", return_value=plan),
+            mock.patch.object(agy_hook, "_load_registry_agents", return_value=fake_registry),
+            mock.patch.object(
+                agy_hook,
+                "_read_local_override",
+                return_value={"agent_capabilities_overrides": {"codex": ["frontend"]}},
+            ),
+            mock.patch.object(agy_hook.hub, "_read_active_runs_raw", return_value={"runs": []}),
+            mock.patch.object(agy_hook.hub, "get_quota_level", return_value="green"),
+        ):
+            override_reminders = agy_hook._dispatch_reminders(frontend_cmd)
+            self.assertTrue(
+                any("codex" in r.lower() and "混派" in r for r in override_reminders),
+                f"expected codex mix reminder via capability override, got: {override_reminders}",
+            )
+
+        with (
+            mock.patch.object(agy_hook, "get_cached_plan", return_value=plan),
+            mock.patch.object(agy_hook, "_load_registry_agents", return_value=None),
+            mock.patch.object(agy_hook, "_read_local_override", return_value={}),
+            mock.patch.object(agy_hook.hub, "_read_active_runs_raw", return_value={"runs": []}),
+            mock.patch.object(agy_hook.hub, "get_quota_level", return_value="green"),
+        ):
+            self.assertEqual(agy_hook._dispatch_reminders(cursor_cmd), [])
+
+    def test_pre_invocation_heartbeat_contains_model_and_timing_anchor(self) -> None:
+        with mock.patch.object(agy_hook, "_get_conversation_context_usage", return_value=(0, 0)):
+            res = agy_hook.handle_pre_invocation({"invocationNum": 12, "conversationId": "root-hb"})
+        msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("实际模型据实填，结算耗时实测，未知注明原因", msg)
+
 
 if __name__ == "__main__":
     unittest.main()
