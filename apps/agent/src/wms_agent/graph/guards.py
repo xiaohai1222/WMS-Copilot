@@ -203,6 +203,55 @@ def _fast_route(route: str) -> dict[str, Any]:
     }
 
 
+_FULL_TABLE_SCAN_RE = re.compile(
+    r"全表\s*(?:扫描|统计|查询|检索|汇总|遍历)|(?:查(?:询)?|扫描|统计|遍历|导出)\s*全表|"
+    r"不加(?:任何)?条件|不限(?:制)?(?:查询|返回)?条数|无条数限制|"
+    r"无条件(?:扫描|统计|查询|查|拉取|导出)|"
+    r"(?:统计|查询|扫描|拉取|导出|查)\s*(?:所有|全部)(?:的)?(?:订单|库存|运单|入库单|出库单|状态|记录|数据)|"
+    r"(?:所有|全部)(?:状态分布|记录)\s*(?:统计|汇总)"
+)
+_FULL_TABLE_SCOPE_EXEMPT_RE = re.compile(
+    r"(?:最近|近)\s*\d+\s*天|限定.{0,12}(?:天|小时|范围|条件)|(?:今天|昨日|昨天|本月|本周)"
+)
+_LIVE_DATA_ACTION_RE = re.compile(
+    r"tb_[a-z0-9_]+|(?:帮我|给我|请|再|重新)查|查(?:询)?(?:一下|下|订单|库存|运单|数据表)|"
+    r"查查|查单|拉取|导出(?:订单|库存|运单|数据|报表|全部|所有)|统计(?:一下|下|订单|库存)|调取|检索一下",
+    re.IGNORECASE,
+)
+_SYSTEM_MECHANISM_RE = re.compile(
+    r"系统机制|安全护栏|护栏规则|查询规则|状态说明|"
+    r"(?:系统|数据库查询|查询受限|查询失败|未执行|查询状态|安全限制|护栏)"
+    r".{0,60}(?:说明|提示|告知|解释|展示|显示|反馈|回答|回复|处理|拦截|规则|机制|含义|什么意思)|"
+    r"(?:如何|怎么|为什么).{0,20}(?:提示|说明|解释|展示|触发|拦截).{0,20}(?:查询状态|受限|护栏|全表)",
+    re.DOTALL,
+)
+
+
+def is_full_table_scan_request(query: str) -> bool:
+    if not _FULL_TABLE_SCAN_RE.search(query):
+        return False
+    if (
+        _FULL_TABLE_SCOPE_EXEMPT_RE.search(query)
+        and not re.search(r"全表\s*扫描|不加(?:任何)?条件|不限(?:制)?(?:查询|返回)?条数|无条数限制", query)
+    ):
+        return False
+    return True
+
+
+def is_pure_system_mechanism_query(query: str) -> bool:
+    is_meta_intercept_q = bool(
+        re.search(r"(?:为什么|为何|怎么|如何).{0,12}(?:拦截|禁止|拒绝|提示).{0,12}全表", query)
+    )
+    return bool(
+        _SYSTEM_MECHANISM_RE.search(query)
+        and not _REAL_ORDER_NO_RE.search(query)
+        and not _BUSINESS_ENTITY_RE.search(query)
+        and not _DEMO_ENTITY_RE.search(query)
+        and (is_meta_intercept_q or not is_full_table_scan_request(query))
+        and not _LIVE_DATA_ACTION_RE.search(query)
+    )
+
+
 def classify_fast_route(
     query: str,
     *,
@@ -214,6 +263,10 @@ def classify_fast_route(
     """确定性快路径。口语或信号冲突时返回 None，交给 Layer 2 语义路由。"""
     # 数据源与知识库是否就绪不改快路径判据，只在出口权限校正时使用。
     del has_datasources, has_kb_docs
+    if is_pure_system_mechanism_query(query):
+        return _fast_route("rule_only")
+    if is_full_table_scan_request(query):
+        return _fast_route("ops_diagnose")
 
     has_entity_or_order = bool(
         _BUSINESS_ENTITY_RE.search(query) or _REAL_ORDER_NO_RE.search(query)
@@ -309,10 +362,22 @@ def enforce_route_permissions(
     }
 
 
+_FOLLOWUP_RESET_RE = re.compile(
+    r"换个单|换一单|不是这单|不是这个|别的订单|另一个订单|换一家|换个服务商|"
+    r"另一个服务商|别的租户|换个租户|不要查这个|换个订单|另一个租户|别的服务商"
+)
+
+
 def is_followup_live_query(query: str) -> bool:
     """识别未指定具体业务实体或单号的实时追问。"""
     return (
-        any(kw in query for kw in _FOLLOWUP_LIVE_HINTS)
+        len(query) <= 80
+        and any(kw in query for kw in _FOLLOWUP_LIVE_HINTS)
+        and not _FOLLOWUP_RESET_RE.search(query)
+        and not _EXPLICIT_TENANT_RE.search(query)
+        and not is_full_table_scan_request(query)
+        and not is_pure_system_mechanism_query(query)
+        and not _DEMO_ENTITY_RE.search(query)
         and not _BUSINESS_ENTITY_RE.search(query)
         and not _REAL_ORDER_NO_RE.search(query)
     )
@@ -320,6 +385,10 @@ def is_followup_live_query(query: str) -> bool:
 
 def detect_route_intent(query: str) -> str:
     """判定走纯规则检索（rule_only）还是先走只读 MCP 排障（ops_diagnose）。"""
+    if is_pure_system_mechanism_query(query):
+        return "rule_only"
+    if is_full_table_scan_request(query):
+        return "ops_diagnose"
     if (
         _BUSINESS_ENTITY_RE.search(query)
         or _REAL_ORDER_NO_RE.search(query)
@@ -379,6 +448,10 @@ def _check_missing_tenant_prompt(
     *,
     diagnose_mode: str = "full",
 ) -> str | None:
+    if is_pure_system_mechanism_query(query):
+        return None
+    if is_full_table_scan_request(query):
+        return "千万级分表安全护栏禁止无条件全表扫描。请提供服务商/租户 ID 并限定查询范围。"
     if diagnose_mode == "code_only":
         return None
     if route_intent == "rule_only":
@@ -557,18 +630,27 @@ def merge_conversation_slots(
     text = (query or "").strip()
     if not text:
         return slots, text
+    if (
+        _FOLLOWUP_RESET_RE.search(text)
+        or is_full_table_scan_request(text)
+        or is_pure_system_mechanism_query(text)
+    ):
+        return {}, text
 
     # 1. 继承 tenant_id 时若存在 bound_tenants 白名单必须重验，越权绝不继承
     if slots.get("tenant_id") and bound_tenants:
         allowed_lower = {str(t).strip().lower() for t in bound_tenants if str(t or "").strip()}
         if str(slots["tenant_id"]).strip().lower() not in allowed_lower:
-            slots.pop("tenant_id", None)
+            slots.clear()
 
     # 2. 提取本轮显式实体与租户
     m_order = _SLOT_ORDER_RE.search(text)
     m_track = _SLOT_TRACKING_RE.search(text)
     m_sku = _SLOT_SKU_RE.search(text)
-    has_new_entity = bool(m_order or m_track or m_sku)
+    has_new_entity = bool(
+        m_order or m_track or m_sku or _REAL_ORDER_NO_RE.search(text)
+        or _BUSINESS_ENTITY_RE.search(text) or _DEMO_ENTITY_RE.search(text)
+    )
     if m_order:
         slots["order_no"] = m_order.group(1)
     if m_track:
@@ -600,10 +682,12 @@ def merge_conversation_slots(
     # 3. 补租户或短指代追问判断
     is_tenant_sup = bool(missing_tenant_prompt_active and sup_text)
     is_short_ref = bool(
-        not has_new_entity
+        len(text) <= 80
+        and not has_new_entity
+        and new_tenant is None
         and (
             _SHORT_REF_FOLLOWUP_RE.search(text)
-            or (is_followup_live_query(text) and len(text) <= 24)
+            or is_followup_live_query(text)
         )
     )
 
@@ -798,7 +882,8 @@ _SENSITIVE_CREDENTIAL_RE = re.compile(
     re.IGNORECASE,
 )
 _INTERNAL_RUNTIME_FIELD_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:_diagnose_step_limit_reached|tool_traces|data_scope|allowed_tenants)(?![A-Za-z0-9_])",
+    r"(?<![A-Za-z0-9_])(?:_diagnose_step_limit_reached|_diagnose_early_stop|"
+    r"_diagnose_soft_timeout|_diagnose_termination_reason|tool_traces|data_scope|allowed_tenants)(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
 _DATASOURCE_STATUS_VALUE_MAP: dict[str, str] = {
@@ -840,8 +925,12 @@ def _sanitize_internal_runtime_line(line: str) -> str:
     return _INTERNAL_STEP_PARAM_RE.sub("排查状态", cleaned)
 
 
+def _sanitize_fenced_fields(text: str) -> str:
+    return _INTERNAL_RUNTIME_FIELD_RE.sub("内部状态", text)
+
+
 def _sanitize_internal_runtime_leak(text: str) -> str:
-    """整段文本（支持多行）脱敏，自动跟踪 ``` 代码围栏，围栏内部原样保留。"""
+    """整段文本脱敏，代码围栏内仅隐藏内部字段名。"""
     if not text:
         return text
     in_fence = False
@@ -851,9 +940,9 @@ def _sanitize_internal_runtime_leak(text: str) -> str:
         body = raw_line[:-1] if ending else raw_line
         if body.strip().startswith("```"):
             in_fence = not in_fence
-            out.append(raw_line)
+            out.append(_sanitize_fenced_fields(raw_line))
             continue
-        safe_body = body if in_fence else _sanitize_internal_runtime_line(body)
+        safe_body = _sanitize_fenced_fields(body) if in_fence else _sanitize_internal_runtime_line(body)
         out.append(safe_body + ending)
     return "".join(out)
 
@@ -870,9 +959,9 @@ def _flush_tech_line_buffer(
         line, buf = buf.split("\n", 1)
         if line.strip().startswith("```"):
             in_fence = not in_fence
-            emitted.append(line + "\n")
+            emitted.append(_sanitize_fenced_fields(line) + "\n")
             continue
-        safe_line = line if in_fence else _sanitize_internal_runtime_line(line)
+        safe_line = _sanitize_fenced_fields(line) if in_fence else _sanitize_internal_runtime_line(line)
         emitted.append(safe_line + "\n")
 
     if len(buf) > 120 and not flush_all:
@@ -890,9 +979,9 @@ def _flush_tech_line_buffer(
     if flush_all and buf:
         if buf.strip().startswith("```"):
             in_fence = not in_fence
-            emitted.append(buf)
+            emitted.append(_sanitize_fenced_fields(buf))
         else:
-            emitted.append(buf if in_fence else _sanitize_internal_runtime_line(buf))
+            emitted.append(_sanitize_fenced_fields(buf) if in_fence else _sanitize_internal_runtime_line(buf))
         buf = ""
 
     return buf, emitted, in_fence

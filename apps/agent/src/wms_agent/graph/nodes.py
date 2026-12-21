@@ -935,6 +935,13 @@ async def diagnose_agent_node(
 
     tool_traces: list[dict[str, Any]] = []
     order_context: dict[str, Any] = dict(state.get("order_context") or {})
+    for _stale_key in (
+        "_diagnose_soft_timeout",
+        "_diagnose_early_stop",
+        "_diagnose_step_limit_reached",
+        "_diagnose_termination_reason",
+    ):
+        order_context.pop(_stale_key, None)
     if "code_evidences" in order_context:
         order_context["code_evidences"] = list(order_context["code_evidences"])
     if order_context.get("datasource_evidences") is not None:
@@ -1070,7 +1077,8 @@ async def diagnose_agent_node(
     sql_repair_count = 0
     consecutive_empty_code_searches = 0
     consecutive_schema_only_rounds = 0
-    schema_stop_reminded = False
+    schema_steer_reminded = False
+    last_had_tool_calls = False
     for _step in range(max_steps):
         remaining = soft_deadline - time.monotonic()
         if remaining <= 1.0:
@@ -1184,7 +1192,6 @@ async def diagnose_agent_node(
 
         # 3. 严格按原始 tool_calls 顺序回发 tool_end、记录轨迹并追加 ToolMessage
         round_has_schema = False
-        round_has_non_schema = False
         round_has_progress = False
         for (call_id, tool_name, tool_args), (summary, duration_ms) in zip(
             prepared_calls, results, strict=True
@@ -1228,7 +1235,6 @@ async def diagnose_agent_node(
             if tool_name == "inspect_datasource_schema":
                 round_has_schema = True
             else:
-                round_has_non_schema = True
                 if tool_name == "safe_readonly_query":
                     if isinstance(summary, dict) and summary.get("ok") is True:
                         round_has_progress = True
@@ -1306,19 +1312,38 @@ async def diagnose_agent_node(
 
         if round_has_progress:
             consecutive_schema_only_rounds = 0
-        elif round_has_schema and not round_has_non_schema:
+            schema_steer_reminded = False
+        elif round_has_schema and not round_has_progress:
             consecutive_schema_only_rounds += 1
+        else:
+            consecutive_schema_only_rounds = 0
+            schema_steer_reminded = False
 
-        if consecutive_schema_only_rounds >= 3 and not schema_stop_reminded:
-            schema_stop_reminded = True
+        if consecutive_schema_only_rounds == 2 and not schema_steer_reminded:
+            schema_steer_reminded = True
             convo.append(
                 HumanMessage(
                     content=(
-                        "【系统收口提醒】已连续探查多次表结构仍未定位到目标列，"
-                        "请勿继续枚举表结构，请直接回复 `DONE` 进入结果汇总。"
+                        "【系统转向引导】已连续 2 轮探查表结构且未取得有效业务数据或代码命中。"
+                        "若当前已有服务商编号、单号或表线索，请立即改查合规业务数据或读代码定位，勿继续枚举表结构；"
+                        "若系统未提供对应配置或确认无法定位，请直接回复 `DONE` 收口。"
                     )
                 )
             )
+
+        if consecutive_schema_only_rounds >= 4:
+            order_context["_diagnose_early_stop"] = {
+                "reached": True,
+                "reason": "consecutive_schema_only",
+                "rounds": consecutive_schema_only_rounds,
+                "collected_tools": len(tool_traces),
+            }
+            if soft_timed_out:
+                order_context["_diagnose_soft_timeout"] = {
+                    "reached": True,
+                    "collected_tools": len(tool_traces),
+                }
+            break
 
         if soft_timed_out:
             order_context["_diagnose_soft_timeout"] = {
@@ -1346,6 +1371,19 @@ async def diagnose_agent_node(
                 "max_steps": max_steps,
                 "collected_tools": len(tool_traces),
             }
+
+    if (order_context.get("_diagnose_soft_timeout") or {}).get("reached"):
+        termination_reason = "soft_timeout"
+    elif (order_context.get("_diagnose_early_stop") or {}).get("reached"):
+        termination_reason = "early_stop"
+    elif (order_context.get("_diagnose_step_limit_reached") or {}).get("reached"):
+        termination_reason = "step_limit"
+    else:
+        termination_reason = "normal"
+
+    if termination_reason in ("soft_timeout", "early_stop"):
+        order_context.pop("_diagnose_step_limit_reached", None)
+    order_context["_diagnose_termination_reason"] = termination_reason
 
     _emit(
         "node_status",
@@ -2055,6 +2093,8 @@ async def synthesize_node(
                 "code_evidences",
                 "_diagnose_step_limit_reached",
                 "_diagnose_soft_timeout",
+                "_diagnose_early_stop",
+                "_diagnose_termination_reason",
                 "playbook_result",
             )
         }
@@ -2108,6 +2148,24 @@ async def synthesize_node(
     else:
         datasource_query_status = "ok"
 
+    termination_status_map = {
+        "soft_timeout": "超时收口",
+        "early_stop": "主动提前收口",
+        "step_limit": "步数耗尽",
+        "normal": "正常完成",
+    }
+    raw_termination_reason = order_context.get("_diagnose_termination_reason")
+    if raw_termination_reason in termination_status_map:
+        termination_reason = str(raw_termination_reason)
+    elif (order_context.get("_diagnose_soft_timeout") or {}).get("reached"):
+        termination_reason = "soft_timeout"
+    elif (order_context.get("_diagnose_early_stop") or {}).get("reached"):
+        termination_reason = "early_stop"
+    elif (order_context.get("_diagnose_step_limit_reached") or {}).get("reached"):
+        termination_reason = "step_limit"
+    else:
+        termination_reason = "normal"
+
     evidence_payload: dict[str, Any] = {
         "user_query": state["user_query"],
         "route_intent": state.get("route_intent"),
@@ -2118,6 +2176,7 @@ async def synthesize_node(
             "partial_failed": "部分失败",
             "ok": "正常",
         }.get(datasource_query_status, datasource_query_status),
+        "排查终止状态": termination_status_map[termination_reason],
         "mcp_tool_facts": tool_facts,
         "approval_decision": state.get("approval_decision"),
         "ticket_execution_result": state.get("execution_result"),
@@ -2127,6 +2186,17 @@ async def synthesize_node(
             "本轮数据库查询全部因安全护栏或执行异常未成功，尚未核实单据是否存在，"
             "严禁归因为单号或服务商编号录入有误。"
         )
+    if termination_reason == "early_stop":
+        early_stop_notice = (
+            "本轮因连续探查表结构未定位到目标业务数据而主动提前收口，"
+            "严禁表述为“本轮已查完可用步数”。"
+        )
+        if evidence_payload.get("system_notice"):
+            evidence_payload["system_notice"] = (
+                f"{evidence_payload['system_notice']} {early_stop_notice}"
+            )
+        else:
+            evidence_payload["system_notice"] = early_stop_notice
 
     user_prompt = (
         "## 一、用户问题与系统排查事实（JSON）\n"

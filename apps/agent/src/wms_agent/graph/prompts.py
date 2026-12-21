@@ -99,8 +99,9 @@ _DEVELOPER_SYNTHESIS_RULE = (
     "\n   - `## 关键库表与日志证据`：列出实查数据源、表名、关键字段值与日志/时间线证据；"
     "\n   - `## 代码分支与根因判断`：基于实查代码仓、类名、方法名与分支条件给出根因判断（未命中则如实说明）；"
     "\n   - `## 待人工补查项与建议排查顺序`：按 `1 → 2 → 3` 给出待补查项与建议排查顺序。"
-    "\n3. 严禁在回复中输出 Agent 内部运行字段名或内部状态变量名（如 `_diagnose_step_limit_reached`、`reached=true`、`max_steps=8`、`datasource_query_status` 等）；"
-    "若排查步数达上限，改用自然中文说明「本轮已查完可用步数，以下线索待人工补查」。"
+    "\n3. 严禁在回复中输出 Agent 内部运行字段名或内部状态变量名（如 `_diagnose_step_limit_reached`、`_diagnose_early_stop`、`_diagnose_termination_reason`、`_diagnose_soft_timeout`、`reached=true`、`max_steps=8`、`datasource_query_status` 等）；"
+    "仅当「排查终止状态」为「步数耗尽」时，改用自然中文说明「本轮已查完可用步数，以下线索待人工补查」；"
+    "当「排查终止状态」为「主动提前收口」时，应如实说明「已核查相关表结构但暂未定位到目标业务数据，以下线索待人工补查」，严禁表述为「本轮已查完可用步数」。"
     + _SYNTHESIS_EVIDENCE_RULE
 )
 
