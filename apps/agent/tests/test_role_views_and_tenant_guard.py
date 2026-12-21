@@ -1234,3 +1234,260 @@ def test_estimate_diagnose_max_steps_dynamic() -> None:
     assert _estimate_diagnose_max_steps("订单为什么卡住", "operator", has_datasources=True, has_repos=True, is_demo_query=False) == 7
     assert _estimate_diagnose_max_steps("订单为什么卡住", "support", has_datasources=True, has_repos=True, is_demo_query=False) == 8
     assert _estimate_diagnose_max_steps("订单为什么卡住", "developer", has_datasources=True, has_repos=True, is_demo_query=False) == 12
+
+
+def test_tech_stream_chunking_no_transient_leak() -> None:
+    import random
+    from wms_agent.graph.guards import _flush_tech_line_buffer, _sanitize_internal_runtime_leak
+
+    raw = (
+        "排查结论：datasource_query_status=not_run，\n"
+        "数据库查询状态=not_run，触发 _diagnose_step_limit_reached。\n"
+        "请研发继续核查。"
+    )
+    expected = _sanitize_internal_runtime_leak(raw)
+
+    # 1. 按单字符分片
+    buf = ""
+    in_fence = False
+    emitted_all: list[str] = []
+    for ch in raw:
+        buf += ch
+        buf, emitted, in_fence = _flush_tech_line_buffer(buf, in_fence=in_fence, flush_all=False)
+        for piece in emitted:
+            assert "datasource_query_status" not in piece
+            assert "not_run" not in piece
+            assert "_diagnose_step_limit_reached" not in piece
+        emitted_all.extend(emitted)
+    buf, tail_emitted, in_fence = _flush_tech_line_buffer(buf, in_fence=in_fence, flush_all=True)
+    assert buf == ""
+    emitted_all.extend(tail_emitted)
+    assert "".join(emitted_all) == expected
+
+    # 2. 随机长度分片
+    rng = random.Random(42)
+    idx = 0
+    buf = ""
+    in_fence = False
+    rand_emitted: list[str] = []
+    while idx < len(raw):
+        step = rng.randint(1, 5)
+        buf += raw[idx : idx + step]
+        idx += step
+        buf, emitted, in_fence = _flush_tech_line_buffer(buf, in_fence=in_fence, flush_all=False)
+        for piece in emitted:
+            assert "datasource_query_status" not in piece
+            assert "not_run" not in piece
+            assert "_diagnose_step_limit_reached" not in piece
+        rand_emitted.extend(emitted)
+    buf, tail_emitted, _ = _flush_tech_line_buffer(buf, in_fence=in_fence, flush_all=True)
+    assert buf == ""
+    rand_emitted.extend(tail_emitted)
+    assert "".join(rand_emitted) == expected
+
+
+def test_tech_buffer_long_paragraph_and_unclosed_backtick_pause() -> None:
+    from wms_agent.graph.guards import _flush_tech_line_buffer
+
+    # 超过 120 字无换行长段落：在安全标点处切分，且不误切末尾 64 字关键字
+    prefix = "系统已完成初步日志检索与链路分析，当前正在汇总各节点耗时与异常堆栈信息，请稍候查看详细排查结论。" * 2
+    tail_kw = "末尾状态：datasource_query_status=not_run，等待确认。"
+    assert len(prefix) > 64 and len(tail_kw) < 64
+    long_text = prefix + tail_kw
+    assert len(long_text) > 120
+
+    buf, emitted, in_fence = _flush_tech_line_buffer(long_text, flush_all=False)
+    assert not in_fence
+    assert len(emitted) == 1
+    assert "datasource_query_status" not in emitted[0]
+    assert "not_run" not in emitted[0]
+    assert "datasource_query_status=not_run" in buf
+
+    # 未闭合反引号时暂停切分
+    unclosed_bt = "前文说明。" + ("测试内容，" * 30) + "`unclosed_code"
+    buf_bt, emitted_bt, _ = _flush_tech_line_buffer(unclosed_bt, flush_all=False)
+    assert emitted_bt == []
+    assert buf_bt == unclosed_bt
+
+    # 围栏开头时暂停切分
+    fence_start = "```python " + ("print(1); " * 15)
+    buf_fn, emitted_fn, _ = _flush_tech_line_buffer(fence_start, flush_all=False)
+    assert emitted_fn == []
+    assert buf_fn == fence_start
+
+
+def test_tech_buffer_flush_all_on_interrupt() -> None:
+    from wms_agent.graph.guards import _flush_tech_line_buffer
+
+    tail = "排查中断，当前 datasource_query_status=not_run，触发 _diagnose_step_limit_reached"
+    buf, emitted, in_fence = _flush_tech_line_buffer(tail, flush_all=True)
+    assert buf == ""
+    assert not in_fence
+    joined = "".join(emitted)
+    assert "datasource_query_status" not in joined
+    assert "not_run" not in joined
+    assert "_diagnose_step_limit_reached" not in joined
+
+
+def test_tech_sanitize_preserves_fences_and_isolated_ok() -> None:
+    from wms_agent.graph.guards import _flush_tech_line_buffer, _sanitize_internal_runtime_leak
+
+    text = (
+        "系统检查状态 ok，请继续。\n"
+        "```sql\n"
+        "SELECT * FROM orders WHERE status = 'not_run' AND flag = 'ok';\n"
+        "```\n"
+        "```json\n"
+        '{"datasource_query_status": "not_run", "ok": true}\n'
+        "```\n"
+        "```python\n"
+        "datasource_query_status = 'ok'\n"
+        "```\n"
+    )
+    sanitized = _sanitize_internal_runtime_leak(text)
+    assert "系统检查状态 ok，请继续。" in sanitized
+    assert "status = 'not_run'" in sanitized
+    assert '{"datasource_query_status": "not_run", "ok": true}' in sanitized
+    assert "datasource_query_status = 'ok'" in sanitized
+
+    buf, emitted, in_fence = _flush_tech_line_buffer(text, flush_all=True)
+    assert buf == ""
+    assert not in_fence
+    assert "".join(emitted) == sanitized
+
+
+def test_tech_sanitize_mixed_cn_en_statuses() -> None:
+    from wms_agent.graph.guards import _sanitize_internal_runtime_leak
+
+    raw = (
+        "1. 数据库查询状态=not_run\n"
+        "2. 数据库查询状态（all_failed）\n"
+        '3. datasource_query_status: "partial_failed"\n'
+    )
+    cleaned = _sanitize_internal_runtime_leak(raw)
+    assert "not_run" not in cleaned
+    assert "all_failed" not in cleaned
+    assert "partial_failed" not in cleaned
+    assert "datasource_query_status" not in cleaned
+    assert "数据库查询状态" in cleaned
+
+
+@pytest.mark.asyncio
+async def test_dev_admin_stream_final_and_thread_state_consistency(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from wms_agent.api.app import create_app
+    from wms_agent.graph.guards import _flush_tech_line_buffer, _sanitize_internal_runtime_leak
+
+    raw_answer = "排查结论：datasource_query_status=not_run，触发 _diagnose_step_limit_reached。"
+    expected_clean = _sanitize_internal_runtime_leak(raw_answer)
+
+    # 流式拼装结果
+    buf, emitted, _ = _flush_tech_line_buffer(raw_answer, flush_all=True)
+    assert buf == ""
+    streamed = "".join(emitted)
+    assert streamed == expected_clean
+
+    # 模拟 get_thread_state 对 developer / admin 角色的历史回放
+    snapshot = SimpleNamespace(
+        values={
+            "messages": [HumanMessage(content="查单"), AIMessage(content=raw_answer)],
+            "route_intent": "ops_diagnose",
+            "tool_traces": [],
+        },
+        next=(),
+        tasks=(),
+    )
+    fake_graph = SimpleNamespace(aget_state=AsyncMock(return_value=snapshot))
+    monkeypatch.setattr("wms_agent.api.app.get_compiled_graph", lambda: fake_graph)
+    monkeypatch.setattr("wms_agent.api.app.ensure_thread_access", AsyncMock(return_value={"title": "t", "workspace_id": 1}))
+
+    app = create_app()
+    # 直接通过路由函数验证 developer 与 admin 角色
+    route_fn = next(r.endpoint for r in app.routes if getattr(r, "name", None) == "get_thread_state")
+    for role in ("developer", "admin"):
+        user = SimpleNamespace(id=1, role=role)
+        res = await route_fn(thread_id="t-1", current_user=user)
+        assistant_msgs = [m for m in res["messages"] if m["role"] == "assistant"]
+        assert len(assistant_msgs) == 1
+        assert assistant_msgs[0]["content"] == expected_clean
+        assert "datasource_query_status" not in assistant_msgs[0]["content"]
+        assert "not_run" not in assistant_msgs[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_synthesize_node_evidence_payload_uses_chinese_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured_prompts: list[str] = []
+
+    class _FakeLLM:
+        async def astream(self, messages, config=None):  # noqa: ANN001, ANN201
+            captured_prompts.append(messages[1].content)
+            yield AIMessage(content="排查结论：已完成核查。")
+
+    monkeypatch.setattr("wms_agent.graph.nodes._build_llm", lambda streaming=True: _FakeLLM())
+    monkeypatch.setattr("wms_agent.graph.nodes.get_stream_writer", lambda: (lambda _evt: None))
+
+    state = {
+        "user_query": "订单 O1008 为何卡住？",
+        "route_intent": "ops_diagnose",
+        "user_role": "developer",
+        "tool_traces": [],
+        "rag_hits": [],
+        "messages": [HumanMessage(content="订单 O1008 为何卡住？")],
+    }
+    await synthesize_node(state)
+    assert len(captured_prompts) == 1
+    prompt_text = captured_prompts[0]
+    assert '"数据库查询状态"' in prompt_text
+    assert '"datasource_query_status"' not in prompt_text
+    assert '"not_run"' not in prompt_text
+
+
+def test_sanitize_support_handoff_line_runtime_and_mixed_status() -> None:
+    from wms_agent.graph.guards import _sanitize_support_handoff_line
+
+    raw_lines = [
+        "datasource_query_status=not_run",
+        "数据库查询状态（all_failed）",
+        "触发 _diagnose_step_limit_reached",
+    ]
+    for line in raw_lines:
+        cleaned = _sanitize_support_handoff_line(line)
+        assert "datasource_query_status" not in cleaned
+        assert "not_run" not in cleaned
+        assert "all_failed" not in cleaned
+        assert "_diagnose_step_limit_reached" not in cleaned
+
+
+def test_tech_sanitize_codex_edge_cases() -> None:
+    """覆盖 Codex 终审指出的 3 类边界：空格不断句、带引号键、中文紧邻内部字段。"""
+    from wms_agent.graph.guards import (
+        _flush_tech_line_buffer,
+        _sanitize_internal_runtime_leak,
+    )
+
+    # 1. 长段落中含 `datasource_query_status = not_run`，不得在 `=` 后空格处切分导致后半段泄露 `not_run`
+    long_text = (
+        "排查说明如下" + "a" * 55 + " datasource_query_status = not_run " + "b" * 60
+    )
+    buf, emitted, in_fence = _flush_tech_line_buffer(long_text, in_fence=False, flush_all=False)
+    assert emitted == []
+    buf2, emitted2, _ = _flush_tech_line_buffer(buf, in_fence=in_fence, flush_all=True)
+    full_streamed = "".join(emitted + emitted2)
+    assert "datasource_query_status" not in full_streamed
+    assert "not_run" not in full_streamed
+    assert "未执行" in full_streamed
+
+    # 2. 带引号的键 `"datasource_query_status": "all_failed"` 完整汉化
+    quoted = '当前状态："datasource_query_status": "all_failed"，请核查。'
+    cleaned_quoted = _sanitize_internal_runtime_leak(quoted)
+    assert "datasource_query_status" not in cleaned_quoted
+    assert "all_failed" not in cleaned_quoted
+    assert "全部受限/失败" in cleaned_quoted
+
+    # 3. 中文紧邻内部字段名时仍能正常脱敏
+    cn_adjacent = "触发_diagnose_step_limit_reached，且当前tool_traces为空。"
+    cleaned_cn = _sanitize_internal_runtime_leak(cn_adjacent)
+    assert "_diagnose_step_limit_reached" not in cleaned_cn
+    assert "tool_traces" not in cleaned_cn
+    assert "触发内部状态" in cleaned_cn
+    assert "当前内部状态为空" in cleaned_cn

@@ -2032,3 +2032,125 @@ async def test_mysql_exception_mapping(
         assert expected_hint in res["reason"]
 
 
+def test_normalize_table_name_strips_prefix_and_case():
+    assert safe_db._normalize_table_name("  TB_WAREHOUSE  ") == "warehouse"
+    assert safe_db._normalize_table_name("t_Warehouse") == "warehouse"
+    assert safe_db._normalize_table_name("warehouse") == "warehouse"
+    assert safe_db._normalize_table_name("tb_warehouse_area") == "warehouse_area"
+
+
+def _warehouse_like_tables(main_table: str = "tb_warehouse") -> list[dict[str, str]]:
+    names = [
+        "tb_aaa_warehouse",
+        "tb_baseconfig_warehouse",
+        "tb_bbb_warehouse",
+        "tb_ccc_warehouse",
+        "tb_ddd_warehouse",
+        "tb_eee_warehouse",
+        "tb_fff_warehouse",
+        main_table,
+        "tb_warehouse_area",
+    ]
+    return [{"table_schema": "wms_db", "table_name": name, "table_comment": ""} for name in names]
+
+
+def _install_schema_fakes(monkeypatch, table_rows: list[dict[str, Any]], columns_by_table: dict[str, list[dict[str, Any]]]):
+    source = make_datasource(engine="mysql")
+    monkeypatch.setattr(safe_db, "_lookup", lambda *_a: asyncio.sleep(0, result=source))
+
+    class SchemaCursor:
+        def __init__(self):
+            self._last_sql = ""
+            self._last_params: tuple[Any, ...] = ()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql, params=None):
+            self._last_sql = sql
+            self._last_params = tuple(params or ())
+
+        def fetchall(self):
+            if "information_schema.tables" in self._last_sql:
+                return table_rows
+            sampled = [str(name) for name in self._last_params]
+            rows: list[dict[str, Any]] = []
+            for name in sampled:
+                rows.extend(columns_by_table.get(name, []))
+            return rows
+
+    class SchemaConn:
+        def cursor(self):
+            return SchemaCursor()
+
+    monkeypatch.setattr(safe_db, "_run", lambda _s, op: asyncio.sleep(0, result=op(SchemaConn())))
+
+
+def _warehouse_columns(table_rows: list[dict[str, str]]) -> dict[str, list[dict[str, Any]]]:
+    return {
+        row["table_name"]: [
+            {
+                "table_schema": "wms_db",
+                "table_name": row["table_name"],
+                "column_name": "id",
+                "data_type": "bigint",
+            },
+            {
+                "table_schema": "wms_db",
+                "table_name": row["table_name"],
+                "column_name": "warehouse_code",
+                "data_type": "varchar",
+            },
+        ]
+        for row in table_rows
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("table_pattern", "main_table"),
+    [
+        ("warehouse", "tb_warehouse"),
+        ("WAREHOUSE", "tb_warehouse"),
+        ("warehouse", "TB_WAREHOUSE"),
+        ("TB_WAREHOUSE", "WAREHOUSE"),
+    ],
+)
+async def test_inspect_datasource_schema_ranks_short_main_table_into_sample(
+    monkeypatch, table_pattern, main_table
+):
+    """含 warehouse 的表超过采样上限时，短主表须排首位并返回其列。"""
+    table_rows = _warehouse_like_tables(main_table)
+    _install_schema_fakes(monkeypatch, table_rows, _warehouse_columns(table_rows))
+
+    res = await safe_db.inspect_datasource_schema(1, 7, table_pattern=table_pattern)
+    assert res["ok"] is True
+    assert res["mode"] == "pattern_columns"
+    assert res["table_count"] >= 8
+    logical_names = [g["logical_table"] for g in res["table_groups"]]
+    assert logical_names[0] == main_table
+    assert main_table in res["sampled_tables"][:6]
+    assert res["sampled_tables"][0] == main_table
+    sampled_columns = [c for c in res["columns"] if c["table_name"] == main_table]
+    assert {c["column_name"] for c in sampled_columns} == {"id", "warehouse_code"}
+    # 短主表须排在更长的附属配置表之前
+    assert logical_names.index(main_table) < logical_names.index("tb_baseconfig_warehouse")
+    assert logical_names.index(main_table) < logical_names.index("tb_warehouse_area")
+
+
+@pytest.mark.asyncio
+async def test_inspect_datasource_schema_mixed_case_exact_tb_warehouse(monkeypatch):
+    """大小写混合的 TB_WAREHOUSE 仍能精确命中 tb_warehouse 并返回其列。"""
+    table_rows = _warehouse_like_tables("tb_warehouse")
+    _install_schema_fakes(monkeypatch, table_rows, _warehouse_columns(table_rows))
+
+    res = await safe_db.inspect_datasource_schema(1, 7, table_pattern="TB_WAREHOUSE")
+    assert res["ok"] is True
+    assert res["sampled_tables"] == ["tb_warehouse"]
+    sampled_columns = [c for c in res["columns"] if c["table_name"] == "tb_warehouse"]
+    assert {c["column_name"] for c in sampled_columns} == {"id", "warehouse_code"}
+
+

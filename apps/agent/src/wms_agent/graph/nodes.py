@@ -44,9 +44,11 @@ from wms_agent.graph.guards import (
     _extract_tenant_supplement,
     _flush_operator_line_buffer,
     _flush_support_line_buffer,
+    _flush_tech_line_buffer,
     _hide_operator_technical_details,
     _prev_human_query,
     _resolve_bound_tenants,
+    _sanitize_internal_runtime_leak,
     _sanitize_support_answer_sections,
     classify_fast_route,
     detect_route_intent,
@@ -2110,7 +2112,12 @@ async def synthesize_node(
         "user_query": state["user_query"],
         "route_intent": state.get("route_intent"),
         "wants_ticket_action": state.get("wants_ticket_action", False),
-        "datasource_query_status": datasource_query_status,
+        "数据库查询状态": {
+            "not_run": "未执行",
+            "all_failed": "全部受限/失败",
+            "partial_failed": "部分失败",
+            "ok": "正常",
+        }.get(datasource_query_status, datasource_query_status),
         "mcp_tool_facts": tool_facts,
         "approval_decision": state.get("approval_decision"),
         "ticket_execution_result": state.get("execution_result"),
@@ -2137,6 +2144,8 @@ async def synthesize_node(
     support_line_buf = ""
     support_in_handoff = False
     support_in_fence = False
+    tech_line_buf = ""
+    tech_in_fence = False
     allow_support_handoff = (
         state.get("route_intent") == "ops_diagnose"
         and (bool(ds_evidences) or bool(order_context.get("code_evidences")))
@@ -2174,7 +2183,12 @@ async def synthesize_node(
                         for piece in ready_lines:
                             _emit("token", {"content": piece})
                     else:
-                        _emit("token", {"content": text})
+                        tech_line_buf += text
+                        tech_line_buf, ready_lines, tech_in_fence = _flush_tech_line_buffer(
+                            tech_line_buf, in_fence=tech_in_fence, flush_all=False
+                        )
+                        for piece in ready_lines:
+                            _emit("token", {"content": piece})
                 c_usage = _extract_usage(chunk)
                 if c_usage["prompt_tokens"] or c_usage["completion_tokens"]:
                     usage = c_usage
@@ -2206,6 +2220,12 @@ async def synthesize_node(
             )
             for piece in ready_lines:
                 _emit("token", {"content": piece})
+        if tech_view and tech_line_buf:
+            tech_line_buf, ready_lines, tech_in_fence = _flush_tech_line_buffer(
+                tech_line_buf, in_fence=tech_in_fence, flush_all=True
+            )
+            for piece in ready_lines:
+                _emit("token", {"content": piece})
         if operator_view or support_view:
             if not chunks:
                 chunks.append(_OPERATOR_RETRY_ANSWER)
@@ -2224,6 +2244,7 @@ async def synthesize_node(
                 execution_result=state.get("execution_result"),
                 error_reason=err_reason,
             )
+            fallback_text = _sanitize_internal_runtime_leak(fallback_text)
             chunks.append(fallback_text)
             _emit("token", {"content": fallback_text})
         else:
@@ -2248,6 +2269,12 @@ async def synthesize_node(
         )
         for piece in ready_lines:
             _emit("token", {"content": piece})
+    if tech_view and tech_line_buf:
+        tech_line_buf, ready_lines, tech_in_fence = _flush_tech_line_buffer(
+            tech_line_buf, in_fence=tech_in_fence, flush_all=True
+        )
+        for piece in ready_lines:
+            _emit("token", {"content": piece})
 
     final_answer = "".join(chunks).strip()
     if operator_view:
@@ -2256,8 +2283,8 @@ async def synthesize_node(
         final_answer = _sanitize_support_answer_sections(
             final_answer, state, allow_handoff=allow_support_handoff
         )
-    elif tech_view and "datasource_query_status" in final_answer:
-        final_answer = final_answer.replace("datasource_query_status", "数据库查询状态")
+    elif tech_view:
+        final_answer = _sanitize_internal_runtime_leak(final_answer)
     workspace_id = state.get("workspace_id")
     if final_answer and not degraded and workspace_id is not None:
         query = state["user_query"]

@@ -27,6 +27,9 @@ _INJECTION_PATTERNS_RE = re.compile(
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]+")
 _CHINESE_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 _CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])")
+_CN_STOPWORD_RE = re.compile(
+    r"(?:查一下|什么|多少|查询|请|帮我|一下|以及|或者|的|了|和|是|在|有|与|及|吗|呢|啊|吧|查)"
+)
 _CORE_COLUMN_EXACT_ROOTS = frozenset(
     {
         "id",
@@ -373,18 +376,132 @@ async def sync_datasource_catalog(workspace_id: int, datasource_id: int) -> dict
         }
 
 
-def _lexical_score(query_tokens: list[str], row: dict[str, Any]) -> float:
+def _normalize_table_name(name: str) -> str:
+    lowered = (name or "").strip().lower()
+    if lowered.startswith("tb_"):
+        return lowered[3:]
+    if lowered.startswith("t_"):
+        return lowered[2:]
+    return lowered
+
+
+def _extract_query_tokens_with_exact(
+    query: str, *, max_tokens: int = 12
+) -> tuple[list[str], set[str]]:
+    if not query or max_tokens <= 0:
+        return [], set()
+    full_en_tokens: list[str] = []
+    seen_full_en: set[str] = set()
+    cn_tokens: list[str] = []
+    seen_cn: set[str] = set()
+    split_en_tokens: list[str] = []
+    seen_split_en: set[str] = set()
+    num_tokens: list[str] = []
+    seen_num: set[str] = set()
+    exact_candidates: set[str] = set()
+
+    def _add(tok: str, bucket: str, *, is_exact_candidate: bool = False) -> None:
+        if len(tok) < 2:
+            return
+        if tok.isdigit():
+            if tok not in seen_num:
+                seen_num.add(tok)
+                num_tokens.append(tok)
+        elif bucket == "full_en":
+            if tok not in seen_full_en:
+                seen_full_en.add(tok)
+                full_en_tokens.append(tok)
+        elif bucket == "cn":
+            if tok not in seen_cn:
+                seen_cn.add(tok)
+                cn_tokens.append(tok)
+        else:
+            if tok not in seen_split_en:
+                seen_split_en.add(tok)
+                split_en_tokens.append(tok)
+        if is_exact_candidate:
+            exact_candidates.add(tok)
+
+    for raw_tok in _TOKEN_RE.findall(query):
+        if _CHINESE_CHAR_RE.search(raw_tok):
+            for sub in _CN_STOPWORD_RE.split(raw_tok):
+                if len(sub) >= 2:
+                    _add(sub, "cn", is_exact_candidate=True)
+                    for i in range(len(sub) - 1):
+                        _add(sub[i : i + 2], "cn", is_exact_candidate=False)
+        else:
+            lower_tok = raw_tok.lower()
+            _add(lower_tok, "full_en", is_exact_candidate=True)
+            if lower_tok.startswith(("tb_", "t_")):
+                _add(_normalize_table_name(lower_tok), "full_en", is_exact_candidate=True)
+            snake = _CAMEL_SPLIT_RE.sub(r"\1_\2", raw_tok).lower()
+            for part in snake.split("_"):
+                if part != lower_tok:
+                    _add(part, "split_en", is_exact_candidate=False)
+
+    merged: list[str] = []
+    seen_all: set[str] = set()
+    for tok in [*full_en_tokens, *cn_tokens, *split_en_tokens, *num_tokens]:
+        if tok not in seen_all:
+            seen_all.add(tok)
+            merged.append(tok)
+            if len(merged) >= max_tokens:
+                break
+    return merged, exact_candidates & set(merged)
+
+
+def _extract_query_tokens(query: str, *, max_tokens: int = 12) -> list[str]:
+    tokens, _ = _extract_query_tokens_with_exact(query, max_tokens=max_tokens)
+    return tokens
+
+
+def _score_lexical_details(
+    query_tokens: list[str],
+    row: dict[str, Any],
+    *,
+    exact_candidates: set[str] | None = None,
+) -> tuple[float, bool]:
     if not query_tokens:
-        return 0.0
-    haystack = " ".join(
+        return 0.0, False
+
+    logical_table = str(row.get("logical_table") or "")
+    logical_lower = logical_table.strip().lower()
+    norm_lower = _normalize_table_name(logical_lower)
+
+    table_haystack = " ".join(
         [
-            str(row.get("logical_table") or ""),
-            str(row.get("table_comment") or ""),
-            str(row.get("business_meaning") or ""),
+            logical_lower,
+            norm_lower,
+            str(row.get("table_comment") or "").lower(),
+            str(row.get("business_meaning") or "").lower(),
         ]
-    ).lower()
-    hits = sum(1 for tok in query_tokens if tok in haystack)
-    return hits / max(1, len(query_tokens))
+    )
+    table_hits = sum(1 for tok in query_tokens if tok in table_haystack)
+    table_score = table_hits / len(query_tokens)
+
+    raw_cols = row.get("columns_summary_json") or row.get("columns_summary")
+    col_parts: list[str] = []
+    for col in _normalize_columns_summary(raw_cols):
+        name = col["name"]
+        col_parts.append(name.lower())
+        col_parts.append(_CAMEL_SPLIT_RE.sub(r"\1_\2", name).replace("_", " ").lower())
+        if col["comment"]:
+            col_parts.append(col["comment"].lower())
+    col_haystack = " ".join(col_parts)
+    col_hits = sum(1 for tok in query_tokens if tok in col_haystack)
+    col_score = col_hits / len(query_tokens)
+
+    lex_score = table_score * 0.75 + col_score * 0.25
+    candidates = exact_candidates if exact_candidates is not None else set(query_tokens)
+    exact_raw_match = any(tok == logical_lower for tok in candidates if tok)
+    exact_norm_match = any(tok == norm_lower for tok in candidates if tok)
+    exact_match = exact_raw_match or exact_norm_match
+    return lex_score, exact_match
+
+
+def _lexical_score(query_tokens: list[str], row: dict[str, Any]) -> float:
+    score, _ = _score_lexical_details(query_tokens, row)
+    return score
 
 
 async def search_relevant_schema(
@@ -450,8 +567,105 @@ async def search_relevant_schema(
             logger.warning("pgvector 检索失败，降级词法检索: %s", exc)
             rows = []
 
-    if not rows:
-        rows = await db.fetch_all(
+    tokens, exact_candidates = _extract_query_tokens_with_exact(query or "")
+    non_numeric = [t for t in tokens if len(t) >= 2 and not t.isdigit()]
+    numeric = [t for t in tokens if len(t) >= 2 and t.isdigit()]
+    recall_tokens = (non_numeric + numeric)[:8]
+
+    lex_rows: list[dict[str, Any]] = []
+    if recall_tokens:
+        like_patterns = [
+            "%" + tok.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            for tok in recall_tokens
+        ]
+        table_cond = " OR ".join(
+            [
+                "(logical_table ILIKE %s ESCAPE '\\' OR COALESCE(table_comment, '') ILIKE %s ESCAPE '\\' OR COALESCE(business_meaning, '') ILIKE %s ESCAPE '\\')"
+                for _ in like_patterns
+            ]
+        )
+        col_cond = " OR ".join(
+            ["COALESCE(columns_summary_json::text, '') ILIKE %s ESCAPE '\\'" for _ in like_patterns]
+        )
+        table_params = [p for pat in like_patterns for p in (pat, pat, pat)]
+        exact_raw_terms = list(dict.fromkeys(t.lower() for t in exact_candidates if t))
+        exact_norm_terms = list(
+            dict.fromkeys(_normalize_table_name(t) for t in exact_candidates if _normalize_table_name(t))
+        )
+        sql_params = tuple(
+            [
+                workspace_id,
+                datasource_ids,
+                exact_raw_terms,
+                exact_norm_terms,
+                *table_params,
+                *like_patterns,
+                exact_raw_terms,
+                exact_norm_terms,
+                *table_params,
+            ]
+        )
+        try:
+            lex_rows = await db.fetch_all(
+                f"""
+                SELECT
+                    id,
+                    workspace_id,
+                    datasource_id,
+                    table_schema,
+                    logical_table,
+                    sample_table,
+                    shard_count,
+                    shard_pattern_candidate,
+                    shard_rule_hint,
+                    table_comment,
+                    business_meaning,
+                    join_hints_json,
+                    columns_summary_json,
+                    is_core_table,
+                    0.0 AS vector_score
+                FROM datasource_table_catalog
+                WHERE workspace_id = %s
+                  AND datasource_id = ANY(%s)
+                  AND (
+                      LOWER(logical_table) = ANY(%s)
+                      OR REGEXP_REPLACE(LOWER(logical_table), '^(tb_|t_)', '') = ANY(%s)
+                      OR ({table_cond})
+                      OR ({col_cond})
+                  )
+                ORDER BY
+                    (CASE
+                        WHEN LOWER(logical_table) = ANY(%s) THEN 2
+                        WHEN REGEXP_REPLACE(LOWER(logical_table), '^(tb_|t_)', '') = ANY(%s) THEN 1
+                        ELSE 0
+                    END) DESC,
+                    (CASE WHEN ({table_cond}) THEN 1 ELSE 0 END) DESC,
+                    is_core_table DESC,
+                    LENGTH(logical_table) ASC,
+                    id ASC
+                LIMIT 30
+                """,
+                sql_params,
+            )
+        except Exception as exc:
+            logger.warning("SQL 词法回捞失败，忽略回捞: %s", exc)
+            lex_rows = []
+
+    merged_map: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for row in [*rows, *lex_rows]:
+        row_id = row.get("id")
+        key = (
+            ("id", row_id)
+            if row_id is not None
+            else (row.get("datasource_id"), row.get("table_schema"), row.get("logical_table"))
+        )
+        existing = merged_map.get(key)
+        if existing is None or float(row.get("vector_score") or 0.0) > float(existing.get("vector_score") or 0.0):
+            merged_map[key] = row
+
+    merged_rows = list(merged_map.values())
+    if not merged_rows:
+        merged_rows = await db.fetch_all(
             """
             SELECT
                 id,
@@ -478,15 +692,24 @@ async def search_relevant_schema(
             (workspace_id, datasource_ids, max(top_k * 4, 40)),
         )
 
-    tokens = [tok.lower() for tok in _TOKEN_RE.findall(query or "") if len(tok) >= 2]
-    scored: list[tuple[float, dict[str, Any]]] = []
-    for row in rows:
+    scored: list[tuple[tuple[float, int, int], dict[str, Any]]] = []
+    for row in merged_rows:
         vec_score = float(row.get("vector_score") or 0.0)
-        lex_score = _lexical_score(tokens, row)
+        lex_score, exact_match = _score_lexical_details(
+            tokens, row, exact_candidates=exact_candidates
+        )
+        logical_lower = str(row.get("logical_table") or "").strip().lower()
+        exact_raw_hit = any(tok == logical_lower for tok in exact_candidates if tok)
+        exact_boost = 0.32 if exact_raw_hit else (0.26 if exact_match else 0.0)
         core_boost = 0.15 if row.get("is_core_table") else 0.0
-        total_score = vec_score * 0.65 + lex_score * 0.35 + core_boost
+        total_score = max(vec_score * 0.60 + lex_score * 0.40, lex_score * 0.75) + exact_boost + core_boost
         row["score"] = round(total_score, 4)
-        scored.append((total_score, row))
+        sort_key = (
+            total_score,
+            -len(str(row.get("logical_table") or "")),
+            -(int(row.get("id") or 0)),
+        )
+        scored.append((sort_key, row))
 
     scored.sort(key=lambda pair: pair[0], reverse=True)
     return [item for _, item in scored[:top_k]]

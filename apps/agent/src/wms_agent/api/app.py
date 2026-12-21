@@ -44,6 +44,7 @@ from wms_agent.graph.builder import get_compiled_graph
 from wms_agent.graph.checkpointer import checkpointer_manager
 from wms_agent.graph.guards import (
     _hide_operator_technical_details,
+    _sanitize_internal_runtime_leak,
     _sanitize_support_answer_sections,
 )
 from wms_agent.graph.nodes import close_llm_http_client
@@ -714,7 +715,11 @@ def create_app() -> FastAPI:
 
         dialog_messages = _extract_dialog_messages(values.get("messages"))
         role = current_user.role if current_user else "operator"
-        if role not in ("admin", "developer"):
+        if role in ("admin", "developer"):
+            for msg in dialog_messages:
+                if msg.get("role") == "assistant" and isinstance(msg.get("content"), str):
+                    msg["content"] = _sanitize_internal_runtime_leak(msg["content"])
+        else:
             trace_state = {"tool_traces": values.get("tool_traces") or []}
             allow_handoff = values.get("route_intent") == "ops_diagnose" and bool(values.get("tool_traces"))
             for msg in dialog_messages:

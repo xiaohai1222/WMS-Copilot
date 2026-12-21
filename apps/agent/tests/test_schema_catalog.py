@@ -388,3 +388,244 @@ def test_format_schema_hints_for_prompt_column_comments_limit_and_sanitization()
     assert "timeZone(仓库时区)" in rendered_cols
     assert "extra_9" not in rendered_cols
 
+
+def test_extract_query_tokens_chinese_and_camel_case() -> None:
+    cn_tokens = schema_catalog._extract_query_tokens("仓库10180（巴西仓）和10008（义乌仓）的时区是多少")
+    assert "仓库" in cn_tokens
+    assert "时区" in cn_tokens
+
+    en_tokens = schema_catalog._extract_query_tokens("tb_warehouse timeZone")
+    assert "tb_warehouse" in en_tokens
+    assert "warehouse" in en_tokens
+    assert "timezone" in en_tokens
+    assert "time" in en_tokens
+    assert "zone" in en_tokens
+
+
+@pytest.mark.asyncio
+async def test_search_relevant_schema_column_recall_and_sql_escaping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _EmptyEmbedClient:
+        async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+            raise RuntimeError("skip embed")
+
+        async def aclose(self) -> None:
+            return None
+
+    captured_calls: list[tuple[str, tuple]] = []
+
+    async def _fake_fetch_all(sql: str, params: tuple) -> list[dict]:
+        captured_calls.append((sql, params))
+        return [
+            {
+                "id": 10,
+                "workspace_id": 7,
+                "datasource_id": 101,
+                "table_schema": "public",
+                "logical_table": "sys_log",
+                "table_comment": "系统日志",
+                "business_meaning": "",
+                "columns_summary_json": [{"name": "id", "comment": "主键"}],
+                "is_core_table": True,
+                "vector_score": 0.0,
+            },
+            {
+                "id": 11,
+                "workspace_id": 7,
+                "datasource_id": 101,
+                "table_schema": "public",
+                "logical_table": "tb_warehouse",
+                "table_comment": "",
+                "business_meaning": "",
+                "columns_summary_json": [{"name": "timeZone", "comment": "时区"}],
+                "is_core_table": False,
+                "vector_score": 0.0,
+            },
+        ]
+
+    monkeypatch.setattr(schema_catalog, "EmbeddingClient", _EmptyEmbedClient)
+    monkeypatch.setattr(schema_catalog.db, "fetch_all", _fake_fetch_all)
+
+    items = await schema_catalog.search_relevant_schema(
+        workspace_id=7,
+        query="tb_warehouse% _timeZone 时区",
+        datasource_ids=[101],
+        top_k=5,
+    )
+    assert len(captured_calls) == 1
+    sql, params = captured_calls[0]
+    assert "WHERE workspace_id = %s" in sql
+    assert "AND datasource_id = ANY(%s)" in sql
+    assert "ESCAPE '\\'" in sql
+    assert 7 in params
+    assert [101] in params
+    assert any("\\_" in str(p) for p in params)
+    assert items[0]["logical_table"] == "tb_warehouse"
+    assert items[0]["score"] > items[1]["score"]
+
+
+@pytest.mark.asyncio
+async def test_search_relevant_schema_cross_source_and_empty_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert await schema_catalog.search_relevant_schema(1, "warehouse", [], top_k=5) == []
+    assert await schema_catalog.search_relevant_schema(1, "warehouse", [10], top_k=0) == []
+
+    class _EmptyEmbedClient:
+        async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+            raise RuntimeError("skip embed")
+
+        async def aclose(self) -> None:
+            return None
+
+    async def _fake_fetch_all(sql: str, params: tuple) -> list[dict]:
+        return [
+            {
+                "workspace_id": 1,
+                "datasource_id": 10,
+                "table_schema": "public",
+                "logical_table": "tb_warehouse",
+                "table_comment": "仓库表",
+                "business_meaning": "",
+                "columns_summary_json": [],
+                "is_core_table": True,
+                "vector_score": 0.0,
+            },
+            {
+                "workspace_id": 1,
+                "datasource_id": 20,
+                "table_schema": "public",
+                "logical_table": "tb_warehouse",
+                "table_comment": "仓库表",
+                "business_meaning": "",
+                "columns_summary_json": [],
+                "is_core_table": True,
+                "vector_score": 0.0,
+            },
+        ]
+
+    monkeypatch.setattr(schema_catalog, "EmbeddingClient", _EmptyEmbedClient)
+    monkeypatch.setattr(schema_catalog.db, "fetch_all", _fake_fetch_all)
+
+    items = await schema_catalog.search_relevant_schema(
+        workspace_id=1,
+        query="",
+        datasource_ids=[10, 20],
+        top_k=5,
+    )
+    assert len(items) == 2
+    assert {item["datasource_id"] for item in items} == {10, 20}
+
+
+@pytest.mark.asyncio
+async def test_search_relevant_schema_pure_chinese_dual_warehouse_timezone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    query = "仓库10180（巴西仓）和10008（义乌仓）的时区是多少"
+    tokens = schema_catalog._extract_query_tokens(query)
+    assert "仓库" in tokens
+    assert "时区" in tokens
+
+    class _EmptyEmbedClient:
+        async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+            raise RuntimeError("skip embed")
+
+        async def aclose(self) -> None:
+            return None
+
+    captured_sql: list[str] = []
+
+    async def _fake_fetch_all(sql: str, params: tuple) -> list[dict]:
+        captured_sql.append(sql)
+        return [
+            {
+                "id": 21,
+                "workspace_id": 1,
+                "datasource_id": 10,
+                "table_schema": "public",
+                "logical_table": "outbound_order",
+                "table_comment": "出库单",
+                "business_meaning": "",
+                "columns_summary_json": [{"name": "order_no", "comment": "单号"}],
+                "is_core_table": True,
+                "vector_score": 0.0,
+            },
+            {
+                "id": 22,
+                "workspace_id": 1,
+                "datasource_id": 10,
+                "table_schema": "public",
+                "logical_table": "tb_warehouse",
+                "table_comment": "仓库主表",
+                "business_meaning": "仓库配置",
+                "columns_summary_json": [{"name": "timeZone", "comment": "仓库时区"}],
+                "is_core_table": True,
+                "vector_score": 0.0,
+            },
+        ]
+
+    monkeypatch.setattr(schema_catalog, "EmbeddingClient", _EmptyEmbedClient)
+    monkeypatch.setattr(schema_catalog.db, "fetch_all", _fake_fetch_all)
+
+    items = await schema_catalog.search_relevant_schema(
+        workspace_id=1,
+        query=query,
+        datasource_ids=[10],
+        top_k=5,
+    )
+    assert "LENGTH(logical_table) ASC" in captured_sql[0]
+    assert items[0]["logical_table"] == "tb_warehouse"
+    assert items[0]["score"] > items[1]["score"]
+
+
+def test_extract_tokens_prioritizes_explicit_table_and_excludes_split_exact() -> None:
+    tokens, exact = schema_catalog._extract_query_tokens_with_exact(
+        "请帮我排查巴西仓与义乌仓发货延迟时为什么没有命中 tb_warehouse",
+        max_tokens=8,
+    )
+    assert "tb_warehouse" in tokens
+    assert "warehouse" in tokens
+    assert "tb_warehouse" in exact
+    assert "warehouse" in exact
+
+    split_tokens, split_exact = schema_catalog._extract_query_tokens_with_exact(
+        "warehouseTimeZone"
+    )
+    assert "warehousetimezone" in split_tokens
+    assert "warehouse" in split_tokens
+    assert "warehouse" not in split_exact
+
+
+@pytest.mark.asyncio
+async def test_sql_recall_orders_exact_table_before_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_sql: list[str] = []
+
+    class _EmptyEmbedClient:
+        async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+            return []
+
+        async def aclose(self) -> None:
+            return None
+
+    async def _fake_fetch_all(sql: str, params: tuple | None = None):
+        captured_sql.append(sql)
+        return []
+
+    monkeypatch.setattr(schema_catalog, "EmbeddingClient", _EmptyEmbedClient)
+    monkeypatch.setattr(schema_catalog.db, "fetch_all", _fake_fetch_all)
+
+    await schema_catalog.search_relevant_schema(
+        workspace_id=1,
+        query="查询 tb_warehouse",
+        datasource_ids=[10],
+        top_k=5,
+    )
+    assert "LOWER(logical_table) = ANY" in captured_sql[0]
+    assert "REGEXP_REPLACE(LOWER(logical_table)" in captured_sql[0]
+
+
+
+

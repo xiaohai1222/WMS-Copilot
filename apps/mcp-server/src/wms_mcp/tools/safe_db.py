@@ -822,6 +822,16 @@ def _filter_visible_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
+def _normalize_table_name(name: str) -> str:
+    """去首尾空白并转小写，再去掉常见表前缀 tb_ 或 t_。"""
+    text = str(name or "").strip().lower()
+    if text.startswith("tb_"):
+        return text[3:]
+    if text.startswith("t_"):
+        return text[2:]
+    return text
+
+
 def _group_physical_tables(table_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """按 (table_schema, base_name) 归并尾部数字后缀分表，仅 >= 3 张时折叠。"""
     candidates: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -1017,7 +1027,25 @@ async def inspect_datasource_schema(
             table_groups = _group_physical_tables(single_hits)
             sampled_tables = list(dict.fromkeys(r["table_name"] for r in single_hits))
         else:
-            table_groups.sort(key=lambda g: g["logical_table"].casefold() != exact_target)
+            # 模糊匹配：精确同名 > 去前缀同名 > 前缀匹配 > 其余包含；同级短名优先。
+            norm_target = _normalize_table_name(exact_target)
+
+            def _fuzzy_table_rank(group: dict[str, Any]) -> tuple[int, int, str]:
+                logical_lower = str(group["logical_table"] or "").casefold()
+                norm_logical = _normalize_table_name(group["logical_table"])
+                if logical_lower == exact_target:
+                    tier = 0
+                elif norm_logical == norm_target and norm_target != "":
+                    tier = 1
+                elif logical_lower.startswith(exact_target) or (
+                    norm_target != "" and norm_logical.startswith(norm_target)
+                ):
+                    tier = 2
+                else:
+                    tier = 3
+                return (tier, len(logical_lower), logical_lower)
+
+            table_groups.sort(key=_fuzzy_table_rank)
             sampled_tables = list(dict.fromkeys(g["sample_table"] for g in table_groups))[:6]
 
         col_rows: list[dict[str, Any]] = []

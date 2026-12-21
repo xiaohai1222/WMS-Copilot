@@ -798,15 +798,112 @@ _SENSITIVE_CREDENTIAL_RE = re.compile(
     re.IGNORECASE,
 )
 _INTERNAL_RUNTIME_FIELD_RE = re.compile(
-    r"\b(?:_diagnose_step_limit_reached|tool_traces|data_scope|allowed_tenants)\b"
+    r"(?<![A-Za-z0-9_])(?:_diagnose_step_limit_reached|tool_traces|data_scope|allowed_tenants)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
 )
+_DATASOURCE_STATUS_VALUE_MAP: dict[str, str] = {
+    "not_run": "未执行",
+    "all_failed": "全部受限/失败",
+    "partial_failed": "部分失败",
+    "ok": "正常",
+}
+_DATASOURCE_STATUS_CTX_RE = re.compile(
+    r"(?P<key>[`\"'“”‘’]?(?:datasource_query_status|数据库查询状态)[`\"'“”‘’]?)"
+    r"(?P<sep>\s*(?:==|=|:|：|\(|（)\s*)"
+    r"(?P<open>[`\"'“”‘’]?)"
+    r"(?P<val>not_run|all_failed|partial_failed|ok)"
+    r"(?P<close>[`\"'“”‘’]?)"
+    r"(?P<end>\s*(?:\)|）)?)",
+    re.IGNORECASE,
+)
+_DATASOURCE_STATUS_KEY_RE = re.compile(r"`?datasource_query_status`?", re.IGNORECASE)
+_INTERNAL_STEP_PARAM_RE = re.compile(
+    r"`?\b(?:reached\s*(?:==|=|:|：)\s*(?:true|false)|max_steps\s*(?:==|=|:|：)\s*\d+)\b`?",
+    re.IGNORECASE,
+)
+_TECH_SAFE_BREAK_CHARS = frozenset("。！？；，、.!?;,")
+
+
+def _replace_datasource_status_ctx(match: re.Match[str]) -> str:
+    val = _DATASOURCE_STATUS_VALUE_MAP.get(match.group("val").lower(), match.group("val"))
+    return (
+        f"数据库查询状态{match.group('sep')}"
+        f"{match.group('open')}{val}{match.group('close')}{match.group('end')}"
+    )
+
+
+def _sanitize_internal_runtime_line(line: str) -> str:
+    """对单行非围栏正文执行内部运行态字段与状态值脱敏。"""
+    cleaned = _DATASOURCE_STATUS_CTX_RE.sub(_replace_datasource_status_ctx, line)
+    cleaned = _DATASOURCE_STATUS_KEY_RE.sub("数据库查询状态", cleaned)
+    cleaned = _INTERNAL_RUNTIME_FIELD_RE.sub("内部状态", cleaned)
+    return _INTERNAL_STEP_PARAM_RE.sub("排查状态", cleaned)
+
+
+def _sanitize_internal_runtime_leak(text: str) -> str:
+    """整段文本（支持多行）脱敏，自动跟踪 ``` 代码围栏，围栏内部原样保留。"""
+    if not text:
+        return text
+    in_fence = False
+    out: list[str] = []
+    for raw_line in text.splitlines(keepends=True):
+        ending = "\n" if raw_line.endswith("\n") else ""
+        body = raw_line[:-1] if ending else raw_line
+        if body.strip().startswith("```"):
+            in_fence = not in_fence
+            out.append(raw_line)
+            continue
+        safe_body = body if in_fence else _sanitize_internal_runtime_line(body)
+        out.append(safe_body + ending)
+    return "".join(out)
+
+
+def _flush_tech_line_buffer(
+    buf: str,
+    *,
+    in_fence: bool = False,
+    flush_all: bool = False,
+) -> tuple[str, list[str], bool]:
+    """研发视图流式行级缓冲器，返回 (remaining_buf, emitted_pieces, in_fence)。"""
+    emitted: list[str] = []
+    while "\n" in buf:
+        line, buf = buf.split("\n", 1)
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            emitted.append(line + "\n")
+            continue
+        safe_line = line if in_fence else _sanitize_internal_runtime_line(line)
+        emitted.append(safe_line + "\n")
+
+    if len(buf) > 120 and not flush_all:
+        if not (in_fence or buf.count("`") % 2 == 1 or buf.lstrip().startswith("`")):
+            search_end = len(buf) - 64
+            split_idx = -1
+            for idx in range(search_end - 1, -1, -1):
+                if buf[idx] in _TECH_SAFE_BREAK_CHARS:
+                    split_idx = idx
+                    break
+            if split_idx >= 0:
+                head, buf = buf[: split_idx + 1], buf[split_idx + 1 :]
+                emitted.append(_sanitize_internal_runtime_line(head))
+
+    if flush_all and buf:
+        if buf.strip().startswith("```"):
+            in_fence = not in_fence
+            emitted.append(buf)
+        else:
+            emitted.append(buf if in_fence else _sanitize_internal_runtime_line(buf))
+        buf = ""
+
+    return buf, emitted, in_fence
+
 
 def _sanitize_support_handoff_line(line: str) -> str:
     """研发单段落内仍强制屏蔽原始 SQL 代码块、敏感凭证模式与内部运行字段。"""
     if _SQL_ANSWER_RE.search(line):
         return "[SQL 已脱敏]"
     cleaned = _SENSITIVE_CREDENTIAL_RE.sub("[凭证已脱敏]", line)
-    return _INTERNAL_RUNTIME_FIELD_RE.sub("内部状态", cleaned)
+    return _sanitize_internal_runtime_line(cleaned)
 
 def _step_support_line(
     line: str,
