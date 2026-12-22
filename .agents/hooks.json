@@ -10,11 +10,23 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "edit_file|write_file|replace_file_content|multi_replace_file_content|run_command|invoke_subagent",
+        "matcher": "*",
         "hooks": [
           {
             "type": "command",
             "command": "python ../.agent-hub/bin/agy_hook.py --event PreToolUse",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|create_file|run_command|run_shell_command|execute_command|bash|shell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ../.agent-hub/bin/agy_hook.py --event PostToolUse",
             "timeout": 10
           }
         ]

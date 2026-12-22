@@ -21,6 +21,8 @@ BIN_DIR = Path(__file__).resolve().parent
 if str(BIN_DIR) not in sys.path:
     sys.path.insert(0, str(BIN_DIR))
 
+import grant_engine  # noqa: E402
+import hook_policy  # noqa: E402
 import hub  # noqa: E402
 
 CACHE_TTL_SECONDS = 60.0
@@ -103,6 +105,8 @@ _COMMANDER_VIOLATION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 LOCAL_OVERRIDE_FILE = hub.REPO_ROOT / ".agent-hub" / "local.override.json"
 DEFAULT_QUOTA_TOOLS = ("antigravity", "cursor", "codex", "claude")
 VALID_QUOTA_LEVELS = {"green", "yellow", "red"}
+CONTEXT_WARN_PCT_TIERS = (70, 85, 95)
+CONTEXT_WARN_HYSTERESIS_PCT = 5
 CONTEXT_WARN_TIERS = (150_000, 220_000, 300_000)
 CONTEXT_WARN_TOKENS = CONTEXT_WARN_TIERS[0]
 CONTEXT_MAX_COMPACTIONS = 2
@@ -339,26 +343,39 @@ def _count_conversation_compactions(conv_id: str, brain_dir: Path | None = None)
         return 0
 
 
-def _get_conversation_context_usage(conv_id: str, brain_dir: Path | None = None) -> tuple[int, int]:
-    """Return (total_ctx_tokens, new_input_tokens) from conversation transcript.
-    total_ctx_tokens = input_tokens + cache_read_tokens, new_input_tokens = input_tokens.
-    """
+def _infer_model_context_window(model_name: str) -> int | None:
+    """Infer model context window size in tokens, or None if unknown."""
+    low = str(model_name or "").strip().lower()
+    if not low:
+        return None
+    if any(k in low for k in ("gemini-4", "gemini-3", "gemini-2", "gemini-1.5")):
+        return 1_000_000
+    if "claude" in low:
+        return 200_000
+    if low.startswith(("gpt-", "o1", "o3", "o4")) or "codex" in low:
+        return 200_000
+    return None
+
+
+def _get_conversation_context_info(conv_id: str, brain_dir: Path | None = None) -> tuple[int, int, str]:
+    """Return (total_ctx_tokens, new_input_tokens, model_name) from conversation transcript."""
     try:
         transcript_path = _resolve_transcript_path(conv_id, brain_dir)
         if transcript_path is None:
-            return (0, 0)
+            return (0, 0, "")
 
         with transcript_path.open("rb") as fh:
             fh.seek(0, os.SEEK_END)
             file_size = fh.tell()
             if file_size <= 0:
-                return (0, 0)
-            start = max(0, file_size - 65536)
+                return (0, 0, "")
+            start = max(0, file_size - 262144)
             fh.seek(start)
             if start > 0:
                 fh.readline()
             tail_bytes = fh.read()
 
+        last_model = ""
         for raw_line in reversed(tail_bytes.decode("utf-8", errors="replace").splitlines()):
             line = raw_line.strip()
             if not line:
@@ -370,13 +387,15 @@ def _get_conversation_context_usage(conv_id: str, brain_dir: Path | None = None)
             if not isinstance(rec, dict):
                 continue
 
-            usage = rec.get("usage") or {}
-            if not isinstance(usage, dict):
-                msg = rec.get("message") or {}
-                if isinstance(msg, dict):
-                    usage = msg.get("usage") or {}
-                else:
-                    usage = {}
+            msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
+            if not last_model:
+                m_raw = rec.get("model") or msg.get("model")
+                if isinstance(m_raw, str) and m_raw.strip():
+                    last_model = m_raw.strip()
+
+            usage = rec.get("usage") if isinstance(rec.get("usage"), dict) else (
+                msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
+            )
 
             inp = _parse_nonneg_int(
                 usage.get("input_tokens")
@@ -391,10 +410,16 @@ def _get_conversation_context_usage(conv_id: str, brain_dir: Path | None = None)
                 or 0
             )
             if inp > 0 or cache > 0:
-                return (inp + cache, inp)
-        return (0, 0)
+                return (inp + cache, inp, last_model)
+        return (0, 0, last_model)
     except Exception:
-        return (0, 0)
+        return (0, 0, "")
+
+
+def _get_conversation_context_usage(conv_id: str, brain_dir: Path | None = None) -> tuple[int, int]:
+    """Return (total_ctx_tokens, new_input_tokens) from conversation transcript."""
+    total_ctx, inp, _ = _get_conversation_context_info(conv_id, brain_dir)
+    return (total_ctx, inp)
 
 
 def _get_conversation_context_tokens(conv_id: str, brain_dir: Path | None = None) -> int:
@@ -1037,43 +1062,55 @@ def _dispatch_reminders(command: str) -> list[str]:
     return list(dict.fromkeys(reminders))
 
 
+def _get_grant_engine() -> grant_engine.GrantEngine:
+    """Return GrantEngine bound to current repository root."""
+    return grant_engine.GrantEngine(hub.REPO_ROOT)
+
+
 def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
-    """Handle PreToolUse: guard database writes and track subagent activity."""
+    """Handle PreToolUse: enforce default-readonly grant lock, path/command policy, and leases."""
     tool_call = payload.get("toolCall") or {}
     tool_name = str(tool_call.get("name") or "").strip().lower()
+    args = tool_call.get("args") or {}
+    if not isinstance(args, dict):
+        args = {}
+
+    is_subagent = _is_subagent(payload)
+    root_conv_id = str(payload.get("rootConversationId") or payload.get("conversationId") or "").strip() or None
+    engine = _get_grant_engine()
+    policy_res = hook_policy.evaluate_pre_tool_use(
+        tool_name,
+        args,
+        engine=engine,
+        conversation_id=root_conv_id,
+        is_subagent=is_subagent,
+    )
+    decision = str(policy_res.get("decision") or "deny")
+
+    if decision in {"deny", "force_ask"}:
+        _append_audit(
+            "PreToolUse",
+            {
+                "tool": tool_name or "unknown",
+                "code": policy_res.get("code", ""),
+                "is_subagent": is_subagent,
+                "decision": decision,
+            },
+        )
+        return {"decision": decision, "reason": str(policy_res.get("reason") or "[.agent-hub 硬门禁] 操作被拦截。")}
+
     if tool_name in RUN_COMMAND_TOOL_NAMES:
-        cmd_args = tool_call.get("args") or {}
-        if not isinstance(cmd_args, dict):
-            cmd_args = {}
-        cmd = str(cmd_args.get("CommandLine") or cmd_args.get("command") or cmd_args.get("cmd") or "")
-        violation = None if _is_subagent(payload) else _classify_commander_command_violation(cmd)
-        if violation:
-            _append_audit(
-                "PreToolUse",
-                {
-                    "tool": tool_name,
-                    "category": violation,
-                    "is_subagent": False,
-                    "decision": "deny",
-                    "command_preview": cmd[:120],
-                },
-            )
-            return {
-                "decision": "deny",
-                "reason": f"[.agent-hub 安全红线] 主会话禁止执行「{violation}」。",
-            }
+        cmd = str(args.get("CommandLine") or args.get("command") or args.get("cmd") or "")
         reminders = _dispatch_reminders(cmd)
-        if not _is_subagent(payload) and _DESTRUCTIVE_GIT_RE.search(cmd):
+        if not is_subagent and _DESTRUCTIVE_GIT_RE.search(cmd):
             reminders.append(
                 "破坏性 Git 操作提醒：执行前请确认已向用户列出全部受影响的未提交文件清单，并优先做可恢复备份（如 git stash -u）。"
             )
         if reminders:
             return {"decision": "allow", "reason": " ".join(reminders)}
         return {"decision": "allow"}
-    if tool_name == "invoke_subagent":
-        args = tool_call.get("args") or {}
-        if not isinstance(args, dict):
-            args = {}
+
+    if decision == "delegate_subagent" or tool_name == "invoke_subagent":
         role = str(args.get("Role") or args.get("role") or "subagent").strip() or "subagent"
         type_name = str(args.get("TypeName") or args.get("typeName") or "").strip().lower()
         if type_name in ("research", "browser"):
@@ -1106,31 +1143,19 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
 
         _record_invoke_subagent(payload, tool_call)
         return {"decision": "allow"}
-    if tool_name and tool_name not in WRITE_TOOL_NAMES:
+
+    if tool_name not in WRITE_TOOL_NAMES:
         return {"decision": "allow"}
 
-    args = tool_call.get("args") or {}
-    if not isinstance(args, dict):
-        return {"decision": "allow"}
+    rel_path = str(policy_res.get("rel_path") or "")
+    if not rel_path:
+        raw_path = hook_policy.extract_write_path(args)
+        rel_path = _to_repo_relative_posix(str(raw_path)) or ""
 
-    raw_path = (
-        args.get("Path")
-        or args.get("path")
-        or args.get("TargetFile")
-        or args.get("target_file")
-    )
-    if not raw_path:
-        return {"decision": "allow"}
-
-    rel_path = _to_repo_relative_posix(str(raw_path))
-    if not rel_path or rel_path == ".":
-        return {"decision": "allow"}
-
-    is_subagent = _is_subagent(payload)
     conv_id = str(payload.get("conversationId") or "").strip()
     self_run_id = _lookup_subagent_run_id(conv_id) if is_subagent and conv_id else ""
 
-    if tool_name in WRITE_TOOL_NAMES:
+    if rel_path:
         now = time.time()
         with hub._active_runs_file_lock():
             runs = hub._read_active_runs_raw()["runs"]
@@ -1152,9 +1177,8 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                     "reason": f"[.agent-hub 文件租约] `{rel_path}` 被任务 {run_id} 占用，请查看 8200 看板。",
                 }
 
-    if is_subagent:
-        if self_run_id:
-            _call_hub_recorder("record_subagent_file", self_run_id, rel_path)
+    if is_subagent and self_run_id and rel_path:
+        _call_hub_recorder("record_subagent_file", self_run_id, rel_path)
 
     _append_audit(
         "PreToolUse",
@@ -1166,6 +1190,92 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
         },
     )
     return {"decision": "allow"}
+
+
+def _revoke_conversation_grants(
+    engine: grant_engine.GrantEngine,
+    root_conv_id: str | None,
+    reason: str,
+) -> tuple[list[str], str, str]:
+    """Revoke active grants scoped strictly to root_conv_id; skip if conversation_id missing."""
+    if not root_conv_id:
+        return ([], "", "missing_conversation_id")
+    revoked_ids: list[str] = []
+    try:
+        st = engine.get_status()
+        for g in st.get("active_grants") or []:
+            if g.get("conversation_id") == root_conv_id:
+                r = engine.revoke_grant(
+                    grant_id=g["grant_id"],
+                    reason=reason,
+                    revoked_by="hook-post-tool-use",
+                )
+                revoked_ids.extend(r.get("revoked_ids") or [])
+        return (revoked_ids, "", "")
+    except Exception as exc:
+        return (revoked_ids, str(exc), "")
+
+
+def handle_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
+    """Handle PostToolUse: defense-in-depth revocation scoped to current conversation."""
+    tool_call = payload.get("toolCall") or {}
+    tool_name = str(tool_call.get("name") or "").strip().lower()
+    if tool_name not in WRITE_TOOL_NAMES and tool_name not in RUN_COMMAND_TOOL_NAMES:
+        return {}
+
+    args = tool_call.get("args") or {}
+    if not isinstance(args, dict):
+        return {}
+    root_conv_id = str(payload.get("rootConversationId") or payload.get("conversationId") or "").strip() or None
+    engine = _get_grant_engine()
+
+    if tool_name in WRITE_TOOL_NAMES:
+        raw_path = hook_policy.extract_write_path(args)
+        if not raw_path:
+            return {}
+        res = hook_policy.check_write_path_and_grant(engine, raw_path, conversation_id=root_conv_id)
+        if res.get("decision") != "allow":
+            revoked_ids, revoke_error, skipped = _revoke_conversation_grants(
+                engine, root_conv_id, f"PostToolUse 检测到越界写入自动吊销: {res.get('code')}"
+            )
+            _append_audit(
+                "PostToolUse",
+                {
+                    "tool": tool_name,
+                    "path": raw_path,
+                    "code": res.get("code"),
+                    "conversation_id": root_conv_id,
+                    "revoked_ids": revoked_ids,
+                    "revoke_error": revoke_error,
+                    "revoke_skipped": skipped,
+                },
+            )
+        return {}
+
+    # 命令事后审计（Bug 2 修复）：仅命中 hard_deny 时按当前会话吊销票据，不再误伤正常或分类命令。
+    cmd = str(args.get("CommandLine") or args.get("command") or args.get("cmd") or "").strip()
+    if not cmd:
+        return {}
+    classified = hook_policy.classify_command(cmd, engine.repo_root, anchor_dir=engine.anchor_dir)
+    tier = classified.get("tier")
+    if tier == "hard_deny":
+        violated_code = str(classified.get("code") or "HARD_DENY")
+        revoked_ids, revoke_error, skipped = _revoke_conversation_grants(
+            engine, root_conv_id, f"PostToolUse 检测到越界命令自动吊销: {violated_code}"
+        )
+        _append_audit(
+            "PostToolUse",
+            {
+                "tool": tool_name,
+                "code": violated_code,
+                "tier": tier,
+                "conversation_id": root_conv_id,
+                "revoked_ids": revoked_ids,
+                "revoke_error": revoke_error,
+                "revoke_skipped": skipped,
+            },
+        )
+    return {}
 
 
 def _heal_subagent_runs(heartbeat_run_id: str = "") -> None:
@@ -1225,23 +1335,33 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     should_warn_ctx = False
     ctx_tokens = 0
     new_input = 0
+    model_name = ""
+    usage_pct = 0.0
     current_tier = 0
+    # 按当前模型上下文窗口百分比（70%/85%/95% + 5% 迟滞防抖）触发轻量膨胀预警。
     if not is_sub and conv_id:
-        ctx_tokens, new_input = _get_conversation_context_usage(conv_id)
-        current_tier = max((t for t in CONTEXT_WARN_TIERS if ctx_tokens >= t), default=0)
-        warn_state = _load_ctx_warn_state()
-        last_tier = warn_state.get(conv_id, 0)
-        if current_tier == 0:
-            if last_tier > 0:
+        ctx_tokens, new_input, model_name = _get_conversation_context_info(conv_id)
+        window = _infer_model_context_window(model_name)
+        if ctx_tokens > 0 and window and window > 0:
+            usage_pct = (ctx_tokens * 100.0) / window
+            current_tier = max((t for t in CONTEXT_WARN_PCT_TIERS if usage_pct >= t), default=0)
+            warn_state = _load_ctx_warn_state()
+            last_tier = warn_state.get(conv_id, 0)
+            if last_tier > 100:
+                # 兼容迁移旧版绝对 Token 档位记录
+                last_tier = 0
                 warn_state.pop(conv_id, None)
                 _save_ctx_warn_state(warn_state)
-            should_warn_ctx = False
-        elif current_tier > last_tier:
-            should_warn_ctx = True
-            warn_state[conv_id] = current_tier
-            _save_ctx_warn_state(warn_state)
-        else:
-            should_warn_ctx = False
+            if last_tier > 0 and usage_pct <= (last_tier - CONTEXT_WARN_HYSTERESIS_PCT):
+                warn_state[conv_id] = current_tier
+                _save_ctx_warn_state(warn_state)
+                should_warn_ctx = False
+            elif current_tier > last_tier:
+                should_warn_ctx = True
+                warn_state[conv_id] = current_tier
+                _save_ctx_warn_state(warn_state)
+            else:
+                should_warn_ctx = False
 
     if not should_nudge and not should_warn_ctx:
         return {}
@@ -1253,20 +1373,25 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
             "红线锚点：未获授权主控与子任务一律禁写，已批范围内执行，越界或返工重确认；方案与交付双审按主规则执行；实际模型据实填，结算耗时实测，未知注明原因；按需重启并真机实测，严禁虚报；给用户只讲中文人话。"
         )
     if should_warn_ctx:
-        compactions = _count_conversation_compactions(conv_id)
-        if compactions >= CONTEXT_MAX_COMPACTIONS:
+        pct_text = f"{usage_pct:.1f}%"
+        if current_tier >= 95:
             lines.append(
-                f"[.agent-hub 上下文膨胀预警] 当前会话已压缩 {compactions} 次且总上下文再次达 {ctx_tokens // 1000}K（触发 {current_tier // 1000}K 档位），强烈建议直接回复「交接」或开新会话，不再继续 /compact。"
+                f"[.agent-hub 上下文膨胀预警] 当前会话上下文占用已达 {pct_text}（{ctx_tokens // 1000}K，触发 {current_tier}% 高危档位），强烈建议回复「交接」或开新会话。"
+            )
+        elif current_tier >= 85:
+            lines.append(
+                f"[.agent-hub 上下文膨胀预警] 当前会话上下文占用已达 {pct_text}（{ctx_tokens // 1000}K，触发 {current_tier}% 档位），建议择机执行 /compact 压缩上下文。"
             )
         else:
             lines.append(
-                f"[.agent-hub 上下文膨胀预警] 当前会话总上下文已达 {ctx_tokens // 1000}K（本轮新增输入 {new_input // 1000}K，触发 {current_tier // 1000}K 档位），请在回复末尾提醒用户执行 /compact 压缩上下文，或回复「交接」写入 .agent-hub/HANDOFF.md 后开新会话。"
+                f"[.agent-hub 上下文膨胀预警] 当前会话上下文占用已达 {pct_text}（{ctx_tokens // 1000}K，触发 {current_tier}% 轻提醒档位），可继续正常开发，必要时再 /compact。"
             )
     return {"injectSteps": [{"systemMessage": {"systemMessage": "\n".join(lines)}}]}
 
 
 def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
-    """Handle Stop: finalize subagent run status and clear conversationId binding."""
+    """Handle Stop: finalize subagent; main session Stop no longer auto-disables maintenance."""
+    # 主会话 Stop 每轮结束都会触发，因此不再自动关闭维护态，统一交由 TTL 到期或手动 disable 控制。
     if not _is_subagent(payload):
         return {}
 
@@ -1303,6 +1428,8 @@ def dispatch_event(event_name: str, payload: dict[str, Any]) -> dict[str, Any]:
         return handle_session_start(payload)
     if event_name == "PreToolUse":
         return handle_pre_tool_use(payload)
+    if event_name == "PostToolUse":
+        return handle_post_tool_use(payload)
     if event_name == "PreInvocation":
         return handle_pre_invocation(payload)
     if event_name in {"Stop", "SessionEnd"}:
@@ -1329,8 +1456,12 @@ def main() -> int:
             payload = {}
         event_name = str(payload.get("hookEventName") or args.event or "")
         result = dispatch_event(event_name, payload)
-    except Exception:
-        result = {"decision": "allow"} if event_name == "PreToolUse" else {}
+    except Exception as exc:
+        result = (
+            {"decision": "deny", "reason": f"[.agent-hub 硬门禁] 钩子内部异常，已按默认拒绝拦截: {exc}"}
+            if event_name == "PreToolUse"
+            else {}
+        )
 
     print(json.dumps(result, ensure_ascii=False))
     return 0

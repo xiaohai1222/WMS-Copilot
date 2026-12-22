@@ -31,11 +31,12 @@
         "--version"
       ],
       "stdin_prompt": true,
+      "sandbox_capable": true,
       "dispatch_cmd": [
         "codex",
         "exec",
         "-s",
-        "danger-full-access",
+        "workspace-write",
         "-c",
         "approval_policy=\"never\"",
         "-c",
@@ -63,6 +64,7 @@
       "version_args": [
         "--version"
       ],
+      "sandbox_capable": false,
       "dispatch_cmd": [
         "claude",
         "-p",
@@ -88,15 +90,25 @@
       "version_args": [
         "--version"
       ],
+      "sandbox_capable": false,
+      "non_sandboxed_exec_flag": "--force",
       "dispatch_cmd": [
         "{bin}",
         "-p",
         "--trust",
-        "--force",
         "--output-format",
         "stream-json",
+        "{model_args}",
         "{prompt}"
       ],
+      "model_policy": {
+        "family": "grok",
+        "tier": "medium",
+        "fast": false,
+        "fallback_model": "grok-4.7-medium",
+        "forbid_auto": true,
+        "cache_ttl_seconds": 86400
+      },
       "gui_fallback_commands": [
         "cursor"
       ],

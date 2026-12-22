@@ -40,6 +40,7 @@ dev-control/runtime/
 .agent-hub/local.override.json
 .agent-hub/local.override.json.lock
 .agent-hub/runs/
+.agent-hub/state/
 
 # 本机私有工作区/真实工程路径与本地测试库配置（严禁提交至 Git）
 config/local_workspaces.json

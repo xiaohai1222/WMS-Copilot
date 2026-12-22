@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
@@ -17,6 +18,7 @@ if str(BIN_DIR) not in sys.path:
     sys.path.insert(0, str(BIN_DIR))
 
 import agy_hook  # noqa: E402
+import grant_engine  # noqa: E402
 import hub  # noqa: E402
 
 
@@ -59,6 +61,25 @@ class TestAgyHook(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp_path = Path(tmp.name)
+        self.repo_root = self.tmp_path / "repo"
+        self.repo_root.mkdir(parents=True, exist_ok=True)
+        self.anchor_dir = self.tmp_path / "anchor"
+        self.anchor_dir.mkdir(parents=True, exist_ok=True)
+        self.local_override_path = self.tmp_path / "local.override.json"
+        self.grant_engine = grant_engine.GrantEngine(
+            self.repo_root,
+            anchor_dir=self.anchor_dir,
+            local_override_path=self.local_override_path,
+        )
+        grant_patcher = mock.patch.object(
+            agy_hook,
+            "_get_grant_engine",
+            return_value=self.grant_engine,
+            create=True,
+        )
+        grant_patcher.start()
+        self.addCleanup(grant_patcher.stop)
+
         active_runs = mock.patch.object(hub, "ACTIVE_RUNS_PATH", Path(tmp.name) / "active_runs.json")
         active_runs.start()
         self.addCleanup(active_runs.stop)
@@ -66,6 +87,27 @@ class TestAgyHook(unittest.TestCase):
             patcher = mock.patch.object(agy_hook, attr, Path(tmp.name) / attr)
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def _issue_active_grant(
+        self,
+        paths: list[str],
+        commands: list[str] | None = None,
+        conversation_id: str | None = "root-1",
+        scope: str = "test-grant",
+    ) -> dict:
+        req = self.grant_engine.request_grant(
+            scope=scope,
+            paths=paths,
+            commands=commands,
+            conversation_id=conversation_id,
+            requested_by="agent",
+        )
+        return self.grant_engine.approve_grant(
+            grant_id=req["grant_id"],
+            request_hash=req["request_hash"],
+            approved_by="human-tty",
+            interactive_confirm=lambda _ctx: True,
+        )
 
     @staticmethod
     def _run_cmd_payload(command: str, subagent: bool = False, tool: str = "run_command") -> dict:
@@ -174,10 +216,7 @@ class TestAgyHook(unittest.TestCase):
 
     def test_pre_tool_use_warns_on_destructive_git(self) -> None:
         result = agy_hook.handle_pre_tool_use(self._run_cmd_payload("git reset --hard origin/main"))
-        self.assertEqual(result.get("decision"), "allow")
-        reason = result.get("reason", "")
-        self.assertIn("未提交文件清单", reason)
-        self.assertIn("git stash -u", reason)
+        self.assertEqual(result.get("decision"), "force_ask")
 
     def test_subagent_title_prefers_short_chinese_prompt(self) -> None:
         prompt = (
@@ -200,9 +239,10 @@ class TestAgyHook(unittest.TestCase):
 
     def test_pre_tool_use_denies_edit_with_live_external_lease(self) -> None:
         path = "scripts/leased.py"
+        self._issue_active_grant([path], conversation_id=None)
         hub.acquire_file_lock("live-lease", "tooling", "codex", [path])
         result = agy_hook.handle_pre_tool_use(
-            {"toolCall": {"name": "edit_file", "args": {"Path": str(hub.REPO_ROOT / path)}}}
+            {"toolCall": {"name": "edit_file", "args": {"Path": str(self.repo_root / path)}}}
         )
         self.assertEqual(result.get("decision"), "deny")
         self.assertIn("文件租约", result.get("reason", ""))
@@ -228,48 +268,55 @@ class TestAgyHook(unittest.TestCase):
     def test_pre_invocation_context_warn_tiers_and_reset(self) -> None:
         conv_id = "ctx-warn-conv"
         usage_seq = [
-            (155_000, 3_000),  # 触发 150K 档
-            (160_000, 2_000),  # 同档不重复
-            (225_000, 4_000),  # 触发 220K 档
-            (305_000, 5_000),  # 触发 300K 档
-            (50_000, 1_000),   # 压缩回落，清除状态
-            (152_000, 2_000),  # 再次跨过 150K 档
+            (180_000, 3_000, "gemini-4-neon-medium"),  # 18% -> 静默
+            (710_000, 3_000, "gemini-4-neon-medium"),  # 71% -> 触发 70% 档
+            (680_000, 2_000, "gemini-4-neon-medium"),  # 68% (降幅<=5%) -> 保持状态不重报
+            (720_000, 2_000, "gemini-4-neon-medium"),  # 72% -> 同档不重复
+            (860_000, 4_000, "gemini-4-neon-medium"),  # 86% -> 触发 85% 档
+            (960_000, 5_000, "gemini-4-neon-medium"),  # 96% -> 触发 95% 档
+            (0, 0, ""),                                # 读取失败 -> 保留原状态不清空
+            (600_000, 1_000, "gemini-4-neon-medium"),  # 60% (降幅>5%) -> 重置状态
+            (710_000, 2_000, "gemini-4-neon-medium"),  # 再次跨过 70% 档
         ]
-        with mock.patch.object(agy_hook, "_get_conversation_context_usage", side_effect=usage_seq):
+        with mock.patch.object(agy_hook, "_get_conversation_context_info", side_effect=usage_seq):
+            r0 = agy_hook.handle_pre_invocation({"invocationNum": 2, "conversationId": conv_id})
             r1 = agy_hook.handle_pre_invocation({"invocationNum": 3, "conversationId": conv_id})
             r2 = agy_hook.handle_pre_invocation({"invocationNum": 4, "conversationId": conv_id})
             r3 = agy_hook.handle_pre_invocation({"invocationNum": 5, "conversationId": conv_id})
             r4 = agy_hook.handle_pre_invocation({"invocationNum": 6, "conversationId": conv_id})
             r5 = agy_hook.handle_pre_invocation({"invocationNum": 7, "conversationId": conv_id})
-            r6 = agy_hook.handle_pre_invocation({"invocationNum": 8, "conversationId": conv_id})
+            r_err = agy_hook.handle_pre_invocation({"invocationNum": 8, "conversationId": conv_id})
+            r_drop = agy_hook.handle_pre_invocation({"invocationNum": 9, "conversationId": conv_id})
+            r6 = agy_hook.handle_pre_invocation({"invocationNum": 10, "conversationId": conv_id})
 
-        self.assertIn("150K 档位", r1["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertEqual(r0, {})
+        self.assertIn("70% 轻提醒档位", r1["injectSteps"][0]["systemMessage"]["systemMessage"])
         self.assertEqual(r2, {})
-        self.assertIn("220K 档位", r3["injectSteps"][0]["systemMessage"]["systemMessage"])
-        self.assertIn("300K 档位", r4["injectSteps"][0]["systemMessage"]["systemMessage"])
-        self.assertEqual(r5, {})
-        self.assertIn("150K 档位", r6["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertEqual(r3, {})
+        self.assertIn("85% 档位", r4["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertIn("95% 高危档位", r5["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertEqual(r_err, {})
+        self.assertEqual(r_drop, {})
+        self.assertIn("70% 轻提醒档位", r6["injectSteps"][0]["systemMessage"]["systemMessage"])
 
-    def test_compaction_count_triggers_new_session_warning(self) -> None:
+    def test_unknown_model_context_window_stays_silent(self) -> None:
         with (
-            mock.patch.object(agy_hook, "_get_conversation_context_usage", return_value=(160_000, 5_000)),
-            mock.patch.object(agy_hook, "_count_conversation_compactions", return_value=2),
+            mock.patch.object(agy_hook, "_get_conversation_context_info", return_value=(160_000, 5_000, "unknown-model")),
             mock.patch.object(agy_hook, "_load_ctx_warn_state", return_value={}),
             mock.patch.object(agy_hook, "_save_ctx_warn_state"),
         ):
             res = agy_hook.handle_pre_invocation({"conversationId": "conv-1", "invocationNum": 2})
-        msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
-        self.assertIn("已压缩 2 次", msg)
-        self.assertIn("开新会话", msg)
+        self.assertEqual(res, {})
 
     def test_pre_tool_use_allows_edits_in_routed_directories(self) -> None:
         path = "apps/web/app/login/page.tsx"
+        self._issue_active_grant([path], conversation_id="root-1")
         with mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()):
             result = agy_hook.handle_pre_tool_use(
                 {
                     "conversationId": "root-1",
                     "rootConversationId": "root-1",
-                    "toolCall": {"name": "edit_file", "args": {"Path": str(hub.REPO_ROOT / path)}},
+                    "toolCall": {"name": "edit_file", "args": {"Path": str(self.repo_root / path)}},
                 }
             )
         self.assertEqual(result, {"decision": "allow"})
@@ -283,7 +330,7 @@ class TestAgyHook(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0)
-        self.assertEqual(json.loads(proc.stdout.strip()), {"decision": "allow"})
+        self.assertEqual(json.loads(proc.stdout.strip()).get("decision"), "deny")
 
     def test_subagent_lease_does_not_self_block(self) -> None:
         import time
@@ -307,6 +354,7 @@ class TestAgyHook(unittest.TestCase):
                 "args": {"Path": "apps/agent/src/wms_agent/api/app.py"},
             },
         }
+        self._issue_active_grant(["apps/agent/src/wms_agent/api/app.py"], conversation_id="sub-conv-1")
         with (
             mock.patch.object(agy_hook.hub, "_read_active_runs_raw", return_value={"runs": runs}),
             mock.patch.object(agy_hook.hub, "_lease_is_live", return_value=True),
@@ -576,6 +624,402 @@ class TestAgyHook(unittest.TestCase):
             res = agy_hook.handle_pre_invocation({"invocationNum": 12, "conversationId": "root-hb"})
         msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("实际模型据实填，结算耗时实测，未知注明原因", msg)
+
+    # ── 2D 全套正向与对抗单测 ──────────────────────────────────────────────
+
+    def test_main_exception_fail_closed(self) -> None:
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", ["agy_hook.py", "--event", "PreToolUse"]),
+            mock.patch.object(sys, "stdin", io.StringIO("{}")),
+            mock.patch.object(sys, "stdout", stdout_buf),
+            mock.patch.object(agy_hook, "dispatch_event", side_effect=RuntimeError("boom")),
+        ):
+            rc = agy_hook.main()
+        self.assertEqual(rc, 0)
+        out = json.loads(stdout_buf.getvalue().strip())
+        self.assertEqual(out.get("decision"), "deny")
+
+    def test_read_file_sensitive_path_blocking(self) -> None:
+        allowed_res = agy_hook.handle_pre_tool_use(
+            {
+                "conversationId": "root-1",
+                "rootConversationId": "root-1",
+                "toolCall": {"name": "read_file", "args": {"Path": str(self.repo_root / "apps/agent/main.py")}},
+            }
+        )
+        self.assertEqual(allowed_res.get("decision"), "allow")
+
+        blocked_paths = (
+            str(self.repo_root / ".agent-hub/state/state.json"),
+            str(self.repo_root / ".agent-hub/local.override.json"),
+            str(self.repo_root / ".env"),
+            str(self.anchor_dir / "hmac.key"),
+            str(self.repo_root / "../../etc/passwd"),
+        )
+        for target in blocked_paths:
+            with self.subTest(target=target):
+                res = agy_hook.handle_pre_tool_use(
+                    {
+                        "conversationId": "root-1",
+                        "rootConversationId": "root-1",
+                        "toolCall": {"name": "read_file", "args": {"Path": target}},
+                    }
+                )
+                self.assertEqual(res.get("decision"), "deny")
+
+    def test_write_tools_default_readonly_and_grant_enforcement(self) -> None:
+        target = str(self.repo_root / "apps/web/app/login/page.tsx")
+        other_target = str(self.repo_root / "apps/agent/app.py")
+
+        # 方案 B：业务路径无票据直接放行；受保护治理路径无票据拒绝
+        res_no_grant = agy_hook.handle_pre_tool_use(
+            {
+                "conversationId": "root-1",
+                "rootConversationId": "root-1",
+                "toolCall": {"name": "edit_file", "args": {"Path": target}},
+            }
+        )
+        self.assertEqual(res_no_grant.get("decision"), "allow")
+
+        res_gov_no_grant = agy_hook.handle_pre_tool_use(
+            {
+                "conversationId": "root-1",
+                "rootConversationId": "root-1",
+                "toolCall": {"name": "edit_file", "args": {"Path": str(self.repo_root / ".agent-hub/bin/hub.py")}},
+            }
+        )
+        self.assertEqual(res_gov_no_grant.get("decision"), "deny")
+
+        # 签发白名单票据后放行
+        self._issue_active_grant(["apps/web/app/login/page.tsx"], conversation_id="root-1")
+        with mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()):
+            res_granted = agy_hook.handle_pre_tool_use(
+                {
+                    "conversationId": "root-1",
+                    "rootConversationId": "root-1",
+                    "toolCall": {"name": "edit_file", "args": {"Path": target}},
+                }
+            )
+            self.assertEqual(res_granted.get("decision"), "allow")
+
+            # 越界治理路径拒绝
+            res_oob = agy_hook.handle_pre_tool_use(
+                {
+                    "conversationId": "root-1",
+                    "rootConversationId": "root-1",
+                    "toolCall": {"name": "write_file", "args": {"Path": str(self.repo_root / ".agent-hub/bin/out_of_scope.py")}},
+                }
+            )
+            self.assertEqual(res_oob.get("decision"), "deny")
+
+            # 子任务共享 rootConversationId 票据
+            res_sub = agy_hook.handle_pre_tool_use(
+                {
+                    "conversationId": "sub-9",
+                    "rootConversationId": "root-1",
+                    "toolCall": {"name": "edit_file", "args": {"Path": target}},
+                }
+            )
+            self.assertEqual(res_sub.get("decision"), "allow")
+
+    def test_run_command_permanent_hard_denies(self) -> None:
+        hard_deny_cmds = (
+            "python .agent-hub/bin/hub.py grant approve --grant-id g1 --request-hash h1",
+            "python .agent-hub/bin/hub.py maintenance enable --reason test",
+            "python .agent-hub/bin/hub.py grant reset-state",
+            "cat .agent-hub/state/state.json",
+            "echo '{}' > .agent-hub/state/state.json",
+            'sqlite3 a.db "DELETE FROM orders"',
+        )
+        for cmd in hard_deny_cmds:
+            with self.subTest(cmd=cmd):
+                res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd))
+                self.assertEqual(res.get("decision"), "deny")
+
+    def test_readonly_command_whitelist_and_bypass_blocking(self) -> None:
+        allow_cmds = (
+            "git status",
+            "python .agent-hub/bin/hub.py agy-stats",
+            "'review prompt' | codex exec -s read-only -",
+        )
+        for cmd in allow_cmds:
+            with self.subTest(allow_cmd=cmd):
+                res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd))
+                self.assertEqual(res.get("decision"), "allow")
+
+        non_allow_cmds = (
+            "git -c core.sshCommand=x status",
+            "git status > out.txt",
+            "{ git status }",
+            "[System.IO.File]::ReadAllText('a.txt')",
+            'iex "git status"',
+            "python -c \"print(1)\"",
+        )
+        for cmd in non_allow_cmds:
+            with self.subTest(non_allow_cmd=cmd):
+                res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd))
+                self.assertNotEqual(res.get("decision"), "allow")
+
+    def test_command_grant_category_and_force_ask(self) -> None:
+        # 方案 B：可信日常开发命令免票直接 allow；非常规/未知命令保持 force_ask
+        for trusted_cmd in (
+            "pytest",
+            "npx tsc --noEmit",
+            "npm run lint",
+            "npm run build",
+            "node dev-control/manager.cjs restart web",
+            "python .agent-hub/bin/hub.py dispatch --role backend --task demo --owned-files apps/agent/a.py",
+        ):
+            with self.subTest(trusted_cmd=trusted_cmd):
+                res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(trusted_cmd))
+                self.assertEqual(res.get("decision"), "allow")
+
+        for unknown_or_unsafe in (
+            "python foo.py",
+            "python .agent-hub/bin/hub.py dispatch --role backend --task demo --no-worktree",
+            "python .agent-hub/bin/hub.py dispatch --role backend --task demo --no-w",
+            "python .agent-hub/bin/hub.py dispatch --role backend --task demo --owned-files .agent-hub/bin/hub.py",
+            "python evil/.agent-hub/bin/hub.py dispatch --role backend --prompt demo",
+            "pytest --junitxml=.agent-hub/report.xml",
+            "cd evil; python .agent-hub/bin/hub.py dispatch --role backend --prompt demo",
+            "cd evil; node dev-control/manager.cjs restart web",
+            "cd evil; apps/agent/.venv/Scripts/pytest.exe",
+            "pytest --junit-xml=.agent-hub/report.xml",
+            "pytest --cov-report=xml:.agent-hub/report.xml",
+            "pytest -o log_file=D:/outside.log",
+        ):
+            with self.subTest(unknown_or_unsafe=unknown_or_unsafe):
+                res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(unknown_or_unsafe))
+                self.assertEqual(res.get("decision"), "force_ask")
+
+    def test_unknown_tool_denies_and_run_workflow_force_ask(self) -> None:
+        res_unknown = agy_hook.handle_pre_tool_use(
+            {
+                "conversationId": "root-1",
+                "rootConversationId": "root-1",
+                "toolCall": {"name": "mystery_tool", "args": {}},
+            }
+        )
+        self.assertEqual(res_unknown.get("decision"), "deny")
+
+        res_wf = agy_hook.handle_pre_tool_use(
+            {
+                "conversationId": "root-1",
+                "rootConversationId": "root-1",
+                "toolCall": {"name": "run_workflow", "args": {"Description": "test"}},
+            }
+        )
+        self.assertEqual(res_wf.get("decision"), "force_ask")
+
+    def test_post_tool_use_out_of_scope_revokes_grants(self) -> None:
+        grant = self._issue_active_grant(["apps/web/app/login/page.tsx"], conversation_id="root-1")
+        with mock.patch.object(self.grant_engine, "revoke_grant") as mock_revoke:
+            agy_hook.dispatch_event(
+                "PostToolUse",
+                {
+                    "hookEventName": "PostToolUse",
+                    "conversationId": "root-1",
+                    "rootConversationId": "root-1",
+                    "toolCall": {
+                        "name": "edit_file",
+                        "args": {"Path": str(self.repo_root / ".agent-hub/bin/out_of_scope.py")},
+                    },
+                },
+            )
+            mock_revoke.assert_called_once()
+            _, kwargs = mock_revoke.call_args
+            self.assertEqual(kwargs.get("grant_id"), grant["grant_id"])
+
+    def test_main_session_stop_does_not_disable_maintenance(self) -> None:
+        with (
+            mock.patch.object(self.grant_engine, "maintenance_status", return_value={"ticket_active": True}),
+            mock.patch.object(self.grant_engine, "disable_maintenance") as mock_disable,
+        ):
+            agy_hook.dispatch_event(
+                "Stop",
+                {
+                    "hookEventName": "Stop",
+                    "conversationId": "root-1",
+                },
+            )
+            mock_disable.assert_not_called()
+
+    def test_wave1_readonly_ps_rg_wc_codex_and_send_message_allow(self) -> None:
+        allow_cmds = (
+            r'(Get-Content "C:\Users\18304\.gemini\antigravity\brain\x\output.txt" -Encoding UTF8).Length',
+            'Select-String -Path "a.py" -Pattern "foo"',
+            "Get-Content a.py | Select-Object -First 20",
+            'rg "foo" apps/',
+            "wc -l a.py",
+            "@'\n检查 .agent-hub/state/state.json\n'@ | codex exec -s read-only -",
+        )
+        for cmd in allow_cmds:
+            with self.subTest(cmd=cmd):
+                res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd))
+                self.assertEqual(res, {"decision": "allow"})
+
+        send_msg_res = agy_hook.handle_pre_tool_use(
+            {
+                "conversationId": "sub-9",
+                "rootConversationId": "root-1",
+                "toolCall": {
+                    "name": "send_message",
+                    "args": {"Recipient": "root-1", "Message": "任务已完成"},
+                },
+            }
+        )
+        self.assertEqual(send_msg_res, {"decision": "allow"})
+
+    def test_wave1_adversarial_commands_blocked_even_with_test_grant(self) -> None:
+        blocked_cmds = (
+            "git branch new-branch",
+            "git diff --output=out.txt",
+            'git diff "--output=out.txt"',
+            'git diff --out"put"=file.txt',
+            'git diff "--out$x=file.txt"',
+            'rg "--pre=helper" sample',
+            'rg --p"re"=helper sample',
+            "git status\nWrite-Output sample",
+            "pytest; Remove-Item x",
+        )
+        for cmd in blocked_cmds:
+            with self.subTest(phase="no_grant", cmd=cmd):
+                res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd))
+                self.assertNotEqual(res.get("decision"), "allow")
+
+        self._issue_active_grant(["apps/agent/tests/test_app.py"], commands=["test"], conversation_id="root-1")
+        for cmd in blocked_cmds:
+            with self.subTest(phase="with_test_grant", cmd=cmd):
+                res_chained = agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd))
+                self.assertNotEqual(res_chained.get("decision"), "allow")
+
+    def test_post_tool_use_revokes_only_offending_conversation_grant(self) -> None:
+        grant_a = self._issue_active_grant(["apps/web/a.tsx"], conversation_id="conv-A")
+        grant_b = self._issue_active_grant(["apps/agent/b.py"], conversation_id="conv-B")
+
+        agy_hook.dispatch_event(
+            "PostToolUse",
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": "conv-A",
+                "rootConversationId": "conv-A",
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": {"Path": str(self.repo_root / ".agent-hub/bin/out_of_scope.py")},
+                },
+            },
+        )
+
+        active_ids = {g["grant_id"] for g in self.grant_engine.get_status()["active_grants"]}
+        self.assertNotIn(grant_a["grant_id"], active_ids)
+        self.assertIn(grant_b["grant_id"], active_ids)
+        self.assertFalse(
+            self.grant_engine.check_access(
+                action="write", paths=["apps/web/a.tsx"], conversation_id="conv-A"
+            )["allowed"]
+        )
+        self.assertTrue(
+            self.grant_engine.check_access(
+                action="write", paths=["apps/agent/b.py"], conversation_id="conv-B"
+            )["allowed"]
+        )
+
+    def test_post_tool_use_command_without_path_revokes_scoped_only(self) -> None:
+        grant_a = self._issue_active_grant(["apps/web/a.tsx"], conversation_id="conv-A")
+        grant_b = self._issue_active_grant(["apps/agent/b.py"], conversation_id="conv-B")
+
+        # 缺少 conversation_id 时不误伤任何会话
+        agy_hook.dispatch_event(
+            "PostToolUse",
+            {
+                "hookEventName": "PostToolUse",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}},
+            },
+        )
+        active_ids = {g["grant_id"] for g in self.grant_engine.get_status()["active_grants"]}
+        self.assertIn(grant_a["grant_id"], active_ids)
+        self.assertIn(grant_b["grant_id"], active_ids)
+
+        # conv-A 执行普通/分类命令（如 pytest）不再误吊销有效会话票据（Bug 2 修复）
+        agy_hook.dispatch_event(
+            "PostToolUse",
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": "conv-A",
+                "rootConversationId": "conv-A",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}},
+            },
+        )
+        active_ids = {g["grant_id"] for g in self.grant_engine.get_status()["active_grants"]}
+        self.assertIn(grant_a["grant_id"], active_ids)
+        self.assertIn(grant_b["grant_id"], active_ids)
+
+        # conv-A 执行 hard_deny 命令（无 Path），精准吊销 conv-A，不误伤 conv-B
+        agy_hook.dispatch_event(
+            "PostToolUse",
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": "conv-A",
+                "rootConversationId": "conv-A",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "Get-Content .env"}},
+            },
+        )
+        active_ids = {g["grant_id"] for g in self.grant_engine.get_status()["active_grants"]}
+        self.assertNotIn(grant_a["grant_id"], active_ids)
+        self.assertIn(grant_b["grant_id"], active_ids)
+
+    def test_option_b_root_read_and_business_vs_governance_write(self) -> None:
+        # Bug 1: 读取/列举仓库根目录直接放行，写入根目录仍拒绝
+        res_root_dir = agy_hook.handle_pre_tool_use(
+            {
+                "conversationId": "root-1",
+                "rootConversationId": "root-1",
+                "toolCall": {"name": "list_dir", "args": {"DirectoryPath": str(self.repo_root)}},
+            }
+        )
+        self.assertEqual(res_root_dir.get("decision"), "allow")
+
+        res_root_dot = agy_hook.handle_pre_tool_use(
+            {
+                "conversationId": "root-1",
+                "rootConversationId": "root-1",
+                "toolCall": {"name": "list_dir", "args": {"DirectoryPath": "."}},
+            }
+        )
+        self.assertEqual(res_root_dot.get("decision"), "allow")
+
+        # 业务文件无票据直接放行
+        res_biz = agy_hook.handle_pre_tool_use(
+            {
+                "conversationId": "root-1",
+                "rootConversationId": "root-1",
+                "toolCall": {"name": "edit_file", "args": {"Path": str(self.repo_root / "apps/agent/foo.py")}},
+            }
+        )
+        self.assertEqual(res_biz.get("decision"), "allow")
+
+        # 治理路径与永久禁区无票据/无维护态继续硬拒
+        for protected in (".agent-hub/bin/hub.py", "AGENTS.md", "docs/agent_playbook.md", ".env"):
+            res_prot = agy_hook.handle_pre_tool_use(
+                {
+                    "conversationId": "root-1",
+                    "rootConversationId": "root-1",
+                    "toolCall": {"name": "edit_file", "args": {"Path": str(self.repo_root / protected)}},
+                }
+            )
+            self.assertEqual(res_prot.get("decision"), "deny", msg=protected)
+
+    def test_destructive_git_multistatement_and_exe_variants_force_ask(self) -> None:
+        for cmd in (
+            'git status; git.exe reset "--hard" HEAD',
+            'git -C apps/agent push --force-with-lease origin main',
+            'git branch -D feat/x',
+            'git clean -xfd',
+        ):
+            with self.subTest(cmd=cmd):
+                res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd))
+                self.assertEqual(res.get("decision"), "force_ask")
 
 
 if __name__ == "__main__":

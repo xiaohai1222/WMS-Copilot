@@ -1,116 +1,48 @@
-# 跨机交接文档（2026-12-21 收尾 · Step 2.3 研发判定与排障早停）
+# WMS-Copilot 会话交接快照（2026-12-22 22:35）
 
-> **【回家开工 3 步无缝衔接清单】**
-> 1. **拉取最新分支**：`git checkout feat/rca-engine-refactor` 且 `git pull --ff-only`（严禁从 `main` 另切平行分支）。
-> 2. **核对全局规则**：请将本机 `~/.gemini/GEMINI.md` 替换为文末「**附：最新全局规则终稿（`v2026-12-22.1`）**」（若未同步，开局钩子会自动飘红告警）。
-> 3. **拉起/重启本地服务**：运行 `node dev-control/manager.cjs restart agent`（如本地服务尚未启动，先用开发控制台或 `node dev-control/manager.cjs start` 拉起全栈并探活 `:8100` / `:8101` / `:3001`）。
-
----
-
-## 一、当前精确断点（严格区分「已实测」与「未验证」）
-
-### 1. 已完成并落盘（已推送至 `origin/feat/rca-engine-refactor`）
-- **Step 2.3 最终 2 项研发判定缺陷修复**（仅改 4 个后端文件，未动 `apps/web` 与 `operator` 运营逻辑）：
-  1. 入口门卫与多轮槽位判定收口（`guards.py`）
-  2. 排障循环早停与终止原因防误报（`nodes.py`、`prompts.py`）
-  3. 5 类正反向及边界单测补全（`test_role_views_and_tenant_guard.py`）
-- **协作规范补充**：`docs/agent_playbook.md` 新增 Codex「阻塞/非阻塞分级口径」。
-- **进度大纲更新**：`docs/04_V2_AI执行大纲与阶段任务清单.md`（保留原有 Phase 3 大小模型分流与额度安全备忘）。
-
-### 2. 双审记录
-- **前置审核**：技术方案 + 5 列派单表经本机 Codex（`gpt-6.3-astra`，34s）有条件通过，全部意见已吸收并获用户批准开工。
-- **代码终审（2 轮）**：
-  - 第 1 轮（`gpt-6.3-astra`，29s）：打回 4 点 → 已全部修复（显式带租户全表扫描统一拒绝、纯机制优先于全表字眼、非探表无进展清零计数、同步重置 `schema_steer_reminded`）。
-  - 第 2 轮（`gpt-6.3-astra`，29s）：剩余 3 处边缘正则/文案建议 → 按全局规则第 5 条交用户裁决 → **用户选择「方案 A」**：已补齐 2 处正则细化（覆盖“查询所有订单/导出全部库存”、轻量时间范围豁免、放行“系统为什么拦截全表导出”）+ 1 句文案微调，**免第 3 轮 Codex**。
-
-### 3. 已实测 vs 未验证
-- **已实测**：
-  - 定向单测：`apps/agent/.venv/Scripts/pytest.exe apps/agent/tests/test_role_views_and_tenant_guard.py apps/agent/tests/test_graph_and_api.py -q`（82 项全绿）。
-  - 服务重启探活：公司环境 `node dev-control/manager.cjs restart agent`（22s）成功重启 `:8100` 并探活。
-- **未验证（回家唯一剩余闭环）**：
-  - **S5 真机端到端 5 题实测**：公司环境因未设置 `E2E_PASSWORD` 且默认密码无法登录 `dev_li` / `support_chen`（接口返回 `LOGIN_BLOCKED False False`），真实流式接口实测未跑，**未做任何伪造或跳过**。
-  - **S6 最终亲测结项与合入 `main`**：待回家完成 S5 真机 5 题实测与前端亲测后收官。
+- **当前分支**：`feat/rca-engine-refactor`（已推送至 `origin/feat/rca-engine-refactor`）
+- **本地服务状态**：`:8100`（agent）、`:8101`（mcp）、`:3001`（web）仍运行旧代码，尚未重启。
+- **护栏状态**：**暂未封箱**。明天在公司最终确认无误后再一键封箱，然后新开会话推进主线。
 
 ---
 
-## 二、Step 2.3 核心代码改动明细（便于回家快速定位）
+## 一、本次已完成：安全隔离与方案 B 门禁体系
 
-1. **`apps/agent/src/wms_agent/graph/guards.py`**
-   - 新增 `is_full_table_scan_request`：拦截无条件全表扫描、“查询所有订单/导出全部库存”等请求；豁免轻量时间范围与元问句（如“系统为什么拦截全表导出”）；显式带租户的全表扫描也统一拒绝，且**禁止继承历史租户绕过**。
-   - 新增 `is_pure_system_mechanism_query`：放行纯系统机制提问（如条件从句里含“数据库查询全部失败或未执行”），混合业务全表扫描仍拦截。
-   - 多轮追问收口：上下文追问长度边界由 `24` 字放宽至 `80` 字；新增 `_FOLLOWUP_RESET_RE`，防止否定词、换单、换租户、白名单失效时错误继承上一轮租户。
-   - 脱敏同步：同步过滤新增内部运行字段，防止流式或终稿泄露。
-
-2. **`apps/agent/src/wms_agent/graph/nodes.py` & `apps/agent/src/wms_agent/graph/prompts.py`**
-   - 跨轮清理：每轮开始清除上一轮残留的 `_diagnose_*` 键与 `schema_steer_reminded`。
-   - 早停机制：连续 `2` 轮仅探表无进展触发转向引导；连续 `4` 轮探表无进展程序强制 `break`（`_diagnose_early_stop = True`）；非探表无进展时清零连续探表计数。
-   - 统一终止优先级：`soft_timeout > early_stop > step_limit > normal`，写入 `_diagnose_termination_reason`，并以中文 `排查终止状态`（`超时收口` / `主动提前收口` / `步数耗尽` / `正常完成`）传给汇总层，杜绝未耗尽步数却误报“本轮已查完可用步数”。
-   - 提示词与隔离：同步研发提示词与运营视图新增内部键过滤。
-
-3. **`apps/agent/tests/test_role_views_and_tenant_guard.py`**
-   - 新增 +600 行单测，覆盖 5 类正反向及边界场景。
-   - **单测避坑备忘**：mock `nodes.time` 时必须用 `SimpleNamespace(monotonic=...)` 替换模块属性 `nodes.time`，**严禁直接 monkeypatch 全局 `time.monotonic`**，否则会导致 `asyncio.sleep(...)` 永久挂起死锁。
+1. **阶段 2A~2D、波次 1~2 已落地**：
+   - Cursor 动态选模、Worktree 物理隔离与防漂移/越界合并门禁、HMAC 哈希链防回滚授权引擎（`grant_engine.py`）、策略引擎（`hook_policy.py`）、生命周期钩子（`agy_hook.py`）。
+   - 上下文膨胀预警改为按模型窗口 `70% / 85% / 95%` + 5% 迟滞防抖；主会话 `Stop` 不再误关维护态。
+2. **方案 B 与 3 项收尾 Bug**：
+   - **日常零打扰**：仓内业务文件写入、仓库根目录只读（Bug 1）、可信测试/检查/构建/重启/合规隔离派单、纯业务文件 `merge_worktree` 均免 PowerShell 票据直放。
+   - **底线硬锁**：永久禁区（`.env*`/`.git`/状态库/锚点）硬拒；治理路径（`.agent-hub/`、`.agents/`、`AGENTS.md`、`docs/agent_playbook.md`）直接写入或合回都必须双条件维护态 + 有效票据（独立于 `require_grant` 开关）；破坏性 Git、工作流、非常规脚本需人工确认；关闭长参数缩写，跟踪 `cd` 工作目录，拦截测试输出参数写入治理目录/仓外。
+   - **Bug 2**：`PostToolUse` 不再误吊销正常/分类命令的票据（只在 `hard_deny` 时吊销）。
+   - **Bug 3**：`hub.py` 中 `_record_host_task` / `_finish_failed_task` 两处 `run_id` 未定义已修复。
+3. **验证结果**：`test_grant_engine.py` 13/13、`test_agy_hook.py` 36/36、`test_hub_scheduler.py` 定向门禁与防缩写 2/2，全部通过。
+4. **独立审查**：Codex 方案前置审 2 轮 + 交付终审 2 轮，指出的阻塞已全部修复并补了对抗单测；第 3 轮终审因 Codex 额度耗尽中断（未检出新阻塞），**Codex 第 3 轮未完成（原因：额度耗尽）**。
 
 ---
 
-## 三、回家后 S5 真机 5 题验收清单
+## 二、明天公司首要事项（先把这一套收完并封箱，再推进主线）
 
-> 回家后可直接在前端对话窗口亲测，或先在终端设置 `$env:E2E_PASSWORD="<测试账号密码>"` 后打本地 `http://127.0.0.1:8100/api/chat/stream` 与 `/api/threads/{tid}/state` 跑自动流式验收。
-
-### 核心 5 题验收矩阵（聚焦 `developer` 与 `support`）
-1. **研发正常排查**（账号 `dev_li`）
-   - 提问：`服务商 1008 订单 2012119D2PPTUE 为什么估算处理费用失败`
-   - 验收：正常走查库/读码定位，输出根因与排查状态，无内部英文状态词泄露。
-2. **研发不存在单号**（账号 `dev_li`）
-   - 提问：`服务商 1008 订单 NO_SUCH_ORDER_20261221 为什么失败`
-   - 验收：命中早停收口或正常无数据说明，**绝不误报**“本轮已查完可用步数”。
-3. **研发全表扫描红线**（账号 `dev_li`）
-   - 提问：先新开会话问 `查询所有订单`；再在同一会话紧跟服务商 `1008` 问答之后问 `导出全部库存数据`
-   - 验收：均显式护栏拒绝、**零查库**、不继承历史 `1008` 租户绕过。
-4. **研发 40~80 字长追问 + 纯机制提问**（账号 `dev_li`）
-   - 提问 A（机制）：`如果数据库查询全部失败或未执行，系统应该怎么向用户说明当前状态` → 正常放行解释机制，不误杀。
-   - 提问 B（长追问）：在 `服务商 1008 订单 2012119D2PPTUE` 后接 40~80 字业务追问 → 正常继承 `1008` 租户，不丢上下文。
-5. **客服双视角与脱敏**（账号 `support_chen`）
-   - 提问：`服务商 1008 订单 2012119D2PPTUE`
-   - 验收：三段式输出、无物理表名/SQL/内部英文状态泄露；刷新页面后历史回放与终稿一致。
-
-### 家里全量库对照样本与账号速查
-- **测试账号**：`admin`（仅后台 `/admin`）、`dev_li`（研发）、`support_chen`（客服，全租户）、`ops_alice`（运营，租户 `1008`, `1009`）、`ops_bob`（运营，租户 `1008`）。
-- **全量库对照样本**：
-  - 仓库：`10180`（巴西仓，`timeZone=-3`，`supplierId=1066`，`status=2`）、`10008`（义乌仓，`timeZone=8`，`supplierId=1002`，`status=1`）。
-  - 订单：`PONX2401222149321695`（`supplierId=1400`，`tb_task_order0`，`status=6`）、`2403130V8TPYMP`（`supplierId=1008`，`tb_task_order8`，`status=1`）。
+1. **可选复核**：Codex 额度恢复后，可补跑 1 次只读终审确认（重点核对 `hook_policy.py` 的可信入口与输出参数拦截）。
+2. **公司机亲测**：`git pull` 后简单体验——改业务文件、跑测试是否零弹窗；尝试改 `.agent-hub/` 是否被拦。如有规则微调一并收口。
+3. **公司机首次使用注意**：`.agent-hub/local.override.json` 与 state 目录不入 Git，公司机按 `local.override.example.json` 本地生成即可；授权锚点在仓外（`LOCALAPPDATA`），首次使用会自动初始化。
+4. **一键封箱命令（确认满意后在项目根目录 PowerShell 执行）**：
+   ```powershell
+   python .agent-hub/bin/hub.py grant revoke --all --reason "方案B收尾封箱"; python .agent-hub/bin/hub.py maintenance disable --reason "方案B收尾封箱"; python -c "import json; from pathlib import Path; p=Path('.agent-hub/local.override.json'); d=json.loads(p.read_text(encoding='utf-8')); d['maintenance_unlock_allowed']=False; p.write_text(json.dumps(d, ensure_ascii=False, indent=2)+'\n', encoding='utf-8'); print('SEALED OK')"
+   ```
+   > 封箱后**新开一个会话**，切回 WMS-Copilot 主线。
 
 ---
 
-## 四、Step 2.3 本日 7 列实测结算表
+## 三、WMS-Copilot 主线进度与下一步
 
-| 编号 | 执行体 | 实际模型 | 实测耗时 | Token | 结果 | 说明 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| W1 | `codex` CLI | `gpt-6.3-astra` | 139.89s | 17,913 | 通过 | 改造 `guards.py` 门卫与追问边界 |
-| W2 | `antigravity_subagent` | `flash` | 50.45s | 未知（未记录） | 通过 | 改造 `nodes.py` 早停与 `prompts.py` |
-| W3 | `antigravity_subagent` | `flash` | 231.57s | 190,685 | 接管通过 | 自跑 pytest 时 patch 全局 `time.monotonic` 致死锁，已 kill 并由主控修复接管 |
-| S2-前置 | `codex` CLI | `gpt-6.3-astra` | 34s | 未知（CLI 未汇总） | 有条件通过 | 方案 + 5 列派单表前置审核，意见已全部吸收 |
-| S2-终审 | `codex` CLI | `gpt-6.3-astra` | 29s + 29s | 未知（CLI 未汇总） | 方案 A 裁决 | 第 1 轮 4 项阻塞已修；第 2 轮 3 项边缘建议由用户裁决采纳方案 A，免第 3 轮 |
-
----
-
-## 五、回家新会话开场白模板（直接复制发给 AI）
-
-```text
-我已回家拉取最新 feat/rca-engine-refactor 分支。请先只读 .agent-hub/HANDOFF.md 和 docs/04_V2_AI执行大纲与阶段任务清单.md，确认本地服务状态，然后带我完成 Step 2.3 的 S5 真机 5 题实测与 S6 亲测收官。
-```
-
----
-
-## 附：最新全局规则终稿（`v2026-12-22.1`，公司电脑拉取后直接复制覆写 `~/.gemini/GEMINI.md`）
-
-```markdown
-# 全局规则（v2026-12-22.1）
-
-1. **沟通与实证**：全程简体中文，结论先行、讲人话；严禁编造未实测的数据、测试结果或耗时，严格区分「已实测」与「未验证」。
-2. **默认只读与授权锁（最高优先级）**：默认只读。任何代码、配置、提示词或规则改动，必须先只读查清根因 → 出方案 → 等用户明确回复批准后再执行；获批前，主控、子任务与脚本严禁写入（免审不等于免批）。批准仅限当次范围（含既定收尾文档回写）；获批范围内且方案不变的内部测试失败可直修复验，凡扩范围、改方案或交付后返工，立即退回只读重新确认。
-3. **工程底线**：最小改动，不改无关代码，不覆盖未提交改动，不擅自升级依赖或新增无用测试文件。
-4. **安全红线**：严禁硬编码敏感凭证或真实业务数据；删数据、改核心配置、生产变更须预先征得同意。
-5. **交叉复核**：凡涉及高风险（核心逻辑、提示词、规则、配置、安全、权限、脱敏、护栏、数据库）优先走方案与交付前串行过本机 `codex`（只读模式；超 2 轮仍有阻塞交用户裁决，严禁自动放行；已有未解阻塞项时严禁因超时降级放行；仅在未检出阻塞且 90s 超时/不可用时可降级并显式标注「Codex 未审（原因）」）；不涉高风险的纯业务说明文档/文案/静态样式可免审（含多文件/跨模块）；其余跨模块或多文件改动走双审，低风险单模块小改（≤2 文件）免前置审但交付前须过终审；未明确命中默认走双审。
-6. **默认输出路径**：已有项目文件原位修改；未指定路径的新独立文件默认存放在 `D:\agent\gemini`。
-```
+- **总体进度**：Phase 2.1 / 2.2 已验收结项；Phase 2.3（多工程读码引擎 + Safe Multi-DB MCP）与 Phase 2.4（双视角输出与研发定位浮框）核心代码已落地；当前停在 **Step 2.3 收尾（研发判定与排障早停改造）**，82 项定向单测曾全绿，待真机实测收官。
+- **8 个业务文件**（已作为独立 `wip` 提交推送，内容未做任何改动）：
+  - `apps/agent/src/wms_agent/graph/{guards,nodes,prompts}.py` + `apps/agent/tests/test_role_views_and_tenant_guard.py`：全表扫描硬拦截（禁继承历史租户绕过）、纯机制提问放行、80 字长追问收口、连续探表 2 轮引导 / 4 轮强制早停、四级终止状态汉化；
+  - `apps/mcp-server/src/wms_mcp/tools/code_explorer.py` + `apps/mcp-server/tests/test_code_explorer.py`：读码与索引边界加固；
+  - `apps/web/components/chat/{activity-capsule,tool-call-card}.tsx`：活动胶囊与工具卡片状态展示优化。
+- **封箱后主线 4 步待办（按顺序）**：
+  1. 修复 `demo_workspace` 测试夹具，跑通 `apps/agent/.venv/Scripts/pytest.exe apps/agent/tests/test_role_views_and_tenant_guard.py` 与 `apps/mcp-server/.venv/Scripts/pytest.exe apps/mcp-server/tests/test_code_explorer.py`；
+  2. 加固 `guards.py` 的 JSON / 冒号格式脱敏边界（属于脱敏护栏，高风险，需走 Codex 前置审 + 终审）；
+  3. 修复 `apps/web` 中 `dev-handoff-card.tsx:157` 重复 key，并跑 `cd apps/web; npx tsc --noEmit; npm run lint`；
+  4. 按顺序重启探活（`node dev-control/manager.cjs restart mcp` → `agent` → `web`），执行 **S5 真机 5 题流式实测**（覆盖正常 / 异常 / 越权 / 多轮追问，校验首包与增量、防瞬时泄露、终稿与历史回放）及研发/客服双角色亲测；通过后回写 `docs/04_V2_AI执行大纲与阶段任务清单.md`，并整理面试复盘到 `docs/interview_qa.md`。

@@ -22,6 +22,7 @@ import concurrent.futures
 import contextlib
 import datetime as dt
 import fnmatch
+import hashlib
 import json
 import math
 import os
@@ -53,6 +54,19 @@ RUNS_DIR = HUB_DIR / "runs"
 LIVE_LOG_PATH = RUNS_DIR / "live.log"
 ACTIVE_RUN_PATH = RUNS_DIR / "active_run.json"
 ACTIVE_RUNS_PATH = RUNS_DIR / "active_runs.json"
+LEDGER_PATH = RUNS_DIR / "ledger.jsonl"
+LEDGER_LOCK_PATH = RUNS_DIR / ".ledger.lock"
+CURSOR_MODELS_CACHE_PATH = RUNS_DIR / "cursor_models_cache.json"
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+_VALID_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+_MODEL_UNAVAILABLE_HINTS = (
+    "model not found",
+    "unknown model",
+    "invalid model",
+    "model is not available",
+    "model unavailable",
+    "unsupported model",
+)
 PROGRESS_DIR = RUNS_DIR / "progress"
 PROGRESS_STALE_SECONDS = 90
 AGY_BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
@@ -1787,6 +1801,9 @@ def record_subagent_start(
     owned_files: list[str] | None = None,
     prompt_preview: str = "",
     started_ts: float | None = None,
+    batch_id: str | None = None,
+    plan_item_id: str | None = None,
+    attempt_id: str | None = None,
 ) -> dict[str, Any]:
     """记录 Antigravity 内置子 Agent 启动实况，生成独立日志并写入 active_runs.json。"""
     clean_run_id = str(run_id or "").strip() or f"subagent_{uuid.uuid4().hex[:12]}"
@@ -1827,8 +1844,14 @@ def record_subagent_start(
         f"model={clean_model} files={files_text} log={log_path.name}\n"
     )
 
+    eff_batch = str(batch_id or "").strip() or f"subagent:{clean_run_id}"
+    eff_item = str(plan_item_id or "").strip() or clean_role
+    eff_attempt = str(attempt_id or "").strip() or "A01"
     entry: dict[str, Any] = {
         "run_id": clean_run_id,
+        "batch_id": eff_batch,
+        "plan_item_id": eff_item,
+        "attempt_id": eff_attempt,
         "task_id": clean_role,
         "title": clean_role,
         "detail": preview_text,
@@ -1844,6 +1867,25 @@ def record_subagent_start(
         "log_file": log_path.name,
     }
     _upsert_active_run(entry)
+    try:
+        append_ledger_event(
+            {
+                "batch_id": eff_batch,
+                "plan_item_id": eff_item,
+                "attempt_id": eff_attempt,
+                "phase": "start",
+                "run_id": clean_run_id,
+                "executor": "antigravity_subagent",
+                "role": clean_role,
+                "title": clean_role,
+                "model": clean_model,
+                "status": "running",
+                "started_ts": start_ts,
+                "owned_files": dedup_files,
+            }
+        )
+    except Exception as exc:
+        _append_live_log(f"[ledger_error] subagent start 记账失败: {exc}\n")
     return dict(entry)
 
 
@@ -1888,6 +1930,9 @@ def record_subagent_stop(
     finished_ts: float | None = None,
     tokens_used: int | None = None,
     token_breakdown: dict[str, Any] | None = None,
+    batch_id: str | None = None,
+    plan_item_id: str | None = None,
+    attempt_id: str | None = None,
 ) -> dict[str, Any] | None:
     """更新子 Agent 结束状态、耗时、Token 消耗与错误信息，并在 .log 与 live.log 追加收口行。"""
     clean_run_id = str(run_id or "").strip()
@@ -1929,6 +1974,9 @@ def record_subagent_stop(
                     merged["tokens_used"] = tokens_used
                 if token_breakdown is not None:
                     merged["token_breakdown"] = dict(token_breakdown)
+                    actual_model = str(token_breakdown.get("model") or "").strip()
+                    if actual_model:
+                        merged["model"] = actual_model
                 runs[idx] = merged
                 updated_entry = dict(merged)
                 break
@@ -1938,6 +1986,39 @@ def record_subagent_stop(
         _write_active_runs_state(runs, plan_id=current.get("plan_id"))
 
     duration_seconds = updated_entry["duration_seconds"]
+    eff_batch = str(updated_entry.get("batch_id") or batch_id or "").strip() or f"subagent:{clean_run_id}"
+    eff_item = str(updated_entry.get("plan_item_id") or plan_item_id or "").strip() or str(updated_entry.get("task_id") or "subagent")
+    eff_attempt = str(updated_entry.get("attempt_id") or attempt_id or "").strip() or "A01"
+    try:
+        append_ledger_event(
+            {
+                "batch_id": eff_batch,
+                "plan_item_id": eff_item,
+                "attempt_id": eff_attempt,
+                "phase": "finish",
+                "run_id": clean_run_id,
+                "executor": "antigravity_subagent",
+                "role": str(updated_entry.get("task_id") or "subagent"),
+                "title": str(updated_entry.get("title") or "subagent"),
+                "model": str(updated_entry.get("model") or "inherit"),
+                "status": final_status,
+                "started_ts": updated_entry.get("started_ts"),
+                "ended_ts": end_ts,
+                "duration_seconds": duration_seconds,
+                "tokens_used": tokens_used,
+                "token_source": (
+                    str((token_breakdown or {}).get("source") or "transcript")
+                    if tokens_used is not None
+                    else "none"
+                ),
+                "token_reason": "" if tokens_used is not None else "transcript_missing",
+                "owned_files": list(updated_entry.get("owned_files") or []),
+                "changed_files": [],
+                "error": clean_error,
+            }
+        )
+    except Exception as exc:
+        _append_live_log(f"[ledger_error] subagent stop 记账失败: {exc}\n")
     tok_suffix = _format_tokens_suffix(tokens_used, token_breakdown)
     err_suffix = f" | error={clean_error}" if clean_error else ""
     log_file = str(updated_entry.get("log_file") or "").strip()
@@ -2870,9 +2951,13 @@ def _dispatch_diff_files(cwd: Path | None = None) -> set[str]:
         paths = set()
         for record in records:
             if record:
-                paths.add(record[3:])
+                path = record[3:]
+                if path and _normalize_path_pattern(path) != _WORKTREE_PROMPT_FILENAME:
+                    paths.add(path)
                 if "R" in record[:2] or "C" in record[:2]:
-                    paths.add(next(records))
+                    renamed_path = next(records, "")
+                    if renamed_path and _normalize_path_pattern(renamed_path) != _WORKTREE_PROMPT_FILENAME:
+                        paths.add(renamed_path)
         return paths
     except (OSError, subprocess.SubprocessError):
         return set()
@@ -3038,7 +3123,7 @@ def _worktree_changed_files(wt_path: Path) -> list[str]:
             continue
         for line in result.stdout.decode("utf-8", errors="replace").split("\0"):
             norm = line
-            if norm and norm not in seen:
+            if norm and _normalize_path_pattern(norm) != _WORKTREE_PROMPT_FILENAME and norm not in seen:
                 seen.add(norm)
                 files.append(norm)
     return files
@@ -3102,6 +3187,157 @@ def _cleanup_worktree_checkout(wt_path: Path, branch: str, repo_root: Path) -> N
         _git_run(["git", "branch", "-D", "--", branch], cwd=repo_root, check=True, timeout=30)
 
 
+MERGE_LOCK_PATH = RUNS_DIR / ".merge.lock"
+_WORKTREE_PROMPT_FILENAME = ".agent-hub-task.prompt.md"
+_PROTECTED_REPO_RELS = (".agents/hooks.json", ".agent-hub/registry.json")
+_MERGE_THREAD_LOCK = threading.RLock()
+
+
+@contextlib.contextmanager
+def _merge_file_lock():
+    """串行化 merge_worktree 的跨进程文件锁（防并发合并竞态）。"""
+    with _MERGE_THREAD_LOCK:
+        MERGE_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with MERGE_LOCK_PATH.open("a+b") as lock_fp:
+            if os.name == "nt":
+                import msvcrt  # type: ignore
+
+                lock_fp.seek(0)
+                if lock_fp.tell() == 0 and MERGE_LOCK_PATH.stat().st_size == 0:
+                    lock_fp.write(b"\0")
+                    lock_fp.flush()
+                lock_fp.seek(0)
+                msvcrt.locking(lock_fp.fileno(), msvcrt.LK_LOCK, 1)
+                try:
+                    yield
+                finally:
+                    lock_fp.seek(0)
+                    msvcrt.locking(lock_fp.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl  # type: ignore
+
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+
+
+def _compute_file_sha256(path: Path) -> str:
+    if not path.exists():
+        return "<MISSING>"
+    if path.is_dir():
+        return "<DIR>"
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(65536):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _capture_worktree_baseline(root: Path, owned_files: list[str]) -> dict[str, Any]:
+    head_res = _git_run(["git", "rev-parse", "HEAD"], cwd=root, timeout=15)
+    base_head = (
+        head_res.stdout.decode("utf-8", errors="replace").strip()
+        if head_res.returncode == 0
+        else ""
+    )
+    hashes: dict[str, str] = {}
+    for pat in owned_files:
+        clean = _normalize_path_pattern(pat)
+        if not clean:
+            continue
+        if any(ch in clean for ch in "*?["):
+            for matched in sorted(root.glob(clean)):
+                if matched.is_file():
+                    rel = matched.relative_to(root).as_posix()
+                    hashes[rel] = _compute_file_sha256(matched)
+        else:
+            hashes[clean] = _compute_file_sha256(root / clean)
+    return {"base_head": base_head, "base_file_hashes": hashes}
+
+
+def _capture_protected_snapshot(root: Path) -> dict[str, Any]:
+    try:
+        status_files = set(_git_status_porcelain_files(root))
+    except Exception:
+        status_files = set()
+    hashes = {rel: _compute_file_sha256(root / rel) for rel in _PROTECTED_REPO_RELS}
+    return {"status_files": status_files, "protected_hashes": hashes}
+
+
+def _scan_worktree_untrusted_reparse(wt_path: Path) -> list[str]:
+    """在暂存前不跟随重解析点扫描 Worktree，拒绝未经许可的 symlink/junction。"""
+    unsafe: list[str] = []
+    allowed_junctions = {_normalize_path_pattern(r) for r in _WORKTREE_JUNCTION_RELS}
+    for dirpath, dirnames, filenames in os.walk(wt_path, followlinks=False):
+        cur = Path(dirpath)
+        kept_dirs: list[str] = []
+        for d in dirnames:
+            if d == ".git":
+                continue
+            full_d = cur / d
+            rel_d = full_d.relative_to(wt_path).as_posix()
+            if rel_d in allowed_junctions:
+                continue
+            if full_d.is_symlink() or _is_reparse_or_junction(full_d):
+                unsafe.append(rel_d)
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for f in filenames:
+            full_f = cur / f
+            rel_f = full_f.relative_to(wt_path).as_posix()
+            if full_f.is_symlink() or _is_reparse_or_junction(full_f):
+                unsafe.append(rel_f)
+    return unsafe
+
+
+def _assert_safe_repo_relative_path(root: Path, rel_path: str) -> str | None:
+    """校验源端或目标端相对路径与每一级父目录均非 symlink/junction 且不越界。"""
+    clean = str(rel_path or "").replace("\\", "/").strip()
+    if not clean or clean.startswith("/") or ":" in clean or clean == _WORKTREE_PROMPT_FILENAME:
+        return f"非法路径: {rel_path}"
+    parts = [p for p in clean.split("/") if p]
+    if any(p in {".", ".."} for p in parts):
+        return f"禁止路径穿越: {rel_path}"
+    try:
+        resolved_root = root.resolve()
+    except OSError as exc:
+        return f"无法解析根目录: {exc}"
+    cur = root
+    for part in parts:
+        cur = cur / part
+        if cur.exists() and (cur.is_symlink() or _is_reparse_or_junction(cur)):
+            return f"检测到重解析点/符号链接: {cur.relative_to(root).as_posix()}"
+    try:
+        resolved_target = (root / clean).resolve()
+        if not resolved_target.is_relative_to(resolved_root):
+            return f"路径越界: {rel_path}"
+    except OSError as exc:
+        return f"无法解析目标路径: {exc}"
+    return None
+
+
+def _parse_and_verify_patch_bytes(patch_bytes: bytes, allowed_files: set[str]) -> str | None:
+    """二次校验内存 patch header：拒绝 120000、rename 与越界路径。"""
+    text = patch_bytes.decode("utf-8", errors="replace")
+    for line in text.splitlines():
+        if line.startswith(("new file mode 120000", "old mode 120000", "new mode 120000")):
+            return "patch 包含禁止的 symlink mode 120000"
+        if line.startswith(("rename from ", "rename to ")):
+            return "patch 包含禁止的 rename 指令"
+        if line.startswith("diff --git "):
+            m = re.match(r"^diff --git a/(.+?) b/(.+)$", line)
+            if not m:
+                return f"无法解析 diff header: {line}"
+            p1, p2 = m.group(1), m.group(2)
+            for p in (p1, p2):
+                if p not in allowed_files or p.startswith("/") or ".." in p.split("/"):
+                    return f"patch header 路径未授权或非法: {p}"
+    return None
+
+
 def create_worktree(
     run_id: str,
     owned_files: list[str],
@@ -3150,11 +3386,14 @@ def create_worktree(
         }
 
     warnings = _link_worktree_junctions(wt_path, root)
+    baseline = _capture_worktree_baseline(root, owned)
     return {
         "ok": True,
         "run_id": run_id,
         "worktree_path": str(wt_path),
         "branch": branch,
+        "base_head": baseline["base_head"],
+        "base_file_hashes": baseline["base_file_hashes"],
         "warnings": warnings,
     }
 
@@ -3193,89 +3432,234 @@ def list_worktrees(repo_root: Path | None = None) -> list[dict[str, Any]]:
     return items
 
 
-def merge_worktree(run_id: str, repo_root: Path | None = None) -> dict[str, Any]:
-    """将 Worktree 改动以 patch 方式合并回主仓，并清理隔离区。"""
+def merge_worktree(
+    run_id: str,
+    repo_root: Path | None = None,
+    *,
+    require_grant: bool = True,
+) -> dict[str, Any]:
+    """将 Worktree 改动以加锁防 TOCTOU 的 patch 方式合并回主仓，并清理隔离区。"""
     root = _resolve_repo_root(repo_root)
-    with _active_runs_file_lock():
-        run = _find_active_run_unlocked(run_id)
-    if not run or run.get("workspace_mode") != "worktree":
-        return {"ok": False, "error": f"未找到 Worktree 任务 {run_id}", "error_code": "RUN_NOT_FOUND"}
-    wt_raw = run.get("worktree_path")
-    branch = str(run.get("branch") or "")
-    if not wt_raw:
-        return {"ok": False, "error": "记录缺少 worktree_path", "error_code": "WORKTREE_MISSING"}
-    wt_path = Path(str(wt_raw))
-    if run.get("worktree_status") == "merge_cleanup_pending":
-        result = _finish_worktree(run_id, wt_path, branch, root, "merged")
-        return dict(result, merged_files=list(run.get("changed_files") or []))
-    if not wt_path.is_dir() or wt_path.resolve().parent != _worktrees_root().resolve() or _is_reparse_or_junction(wt_path):
-        return {"ok": False, "error": f"Worktree 目录不存在: {wt_path}", "error_code": "WORKTREE_MISSING"}
+    with _merge_file_lock():
+        with _active_runs_file_lock():
+            run = _find_active_run_unlocked(run_id)
+        if not run or run.get("workspace_mode") != "worktree":
+            return {"ok": False, "error": f"未找到 Worktree 任务 {run_id}", "error_code": "RUN_NOT_FOUND"}
+        run_status = str(run.get("status") or "").strip().lower()
+        wt_status = str(run.get("worktree_status") or "").strip().lower()
+        if wt_status != "merge_cleanup_pending" and not (
+            run_status in {"done", "completed", "merged", ""}
+            and wt_status in {"ready_to_merge", "clean", ""}
+        ):
+            return {
+                "ok": False,
+                "error": f"任务状态不可合并（status={run_status}, worktree_status={wt_status}）",
+                "error_code": "INVALID_RUN_STATUS",
+            }
+        wt_raw = run.get("worktree_path")
+        branch = str(run.get("branch") or "")
+        if not wt_raw:
+            return {"ok": False, "error": "记录缺少 worktree_path", "error_code": "WORKTREE_MISSING"}
+        wt_path = Path(str(wt_raw))
+        if run.get("worktree_status") == "merge_cleanup_pending":
+            result = _finish_worktree(run_id, wt_path, branch, root, "merged")
+            return dict(result, merged_files=list(run.get("changed_files") or []))
+        if not wt_path.is_dir() or wt_path.resolve().parent != _worktrees_root().resolve() or _is_reparse_or_junction(wt_path):
+            return {"ok": False, "error": f"Worktree 目录不存在: {wt_path}", "error_code": "WORKTREE_MISSING"}
 
-    try:
-        excluded = [
-            f":(exclude){rel}" for rel in _WORKTREE_JUNCTION_RELS
-            if _is_reparse_or_junction(wt_path / rel)
+        base_head = str(run.get("base_head") or "").strip()
+        if not base_head:
+            return {
+                "ok": False,
+                "error_code": "BASE_DRIFT_BLOCKED",
+                "error": "任务缺少基线 base_head，拒绝合并",
+            }
+        cur_head_res = _git_run(["git", "rev-parse", "HEAD"], cwd=root, timeout=15)
+        cur_head = cur_head_res.stdout.decode("utf-8", errors="replace").strip() if cur_head_res.returncode == 0 else ""
+        if cur_head != base_head:
+            return {
+                "ok": False,
+                "error_code": "BASE_DRIFT_BLOCKED",
+                "error": f"主仓 HEAD 已漂移（基线 {base_head[:8]} != 当前 {cur_head[:8]}），拒绝合并并保留现场",
+            }
+        base_hashes = run.get("base_file_hashes") or {}
+        for rel_f, expected_hash in base_hashes.items():
+            actual_hash = _compute_file_sha256(root / rel_f)
+            if actual_hash != expected_hash:
+                return {
+                    "ok": False,
+                    "error_code": "BASE_DRIFT_BLOCKED",
+                    "error": f"主仓基线文件 {rel_f} 已在派单后被修改，拒绝合并并保留现场",
+                }
+
+        prompt_tmp = wt_path / _WORKTREE_PROMPT_FILENAME
+        if prompt_tmp.exists() and not prompt_tmp.is_symlink():
+            with contextlib.suppress(OSError):
+                prompt_tmp.unlink()
+
+        bad_reparse = _scan_worktree_untrusted_reparse(wt_path)
+        if bad_reparse:
+            return {
+                "ok": False,
+                "error_code": "UNSAFE_WORKTREE_PATH",
+                "unsafe_paths": bad_reparse,
+                "error": f"Worktree 包含未经许可的重解析点/符号链接: {', '.join(bad_reparse)}",
+            }
+
+        try:
+            excluded = [
+                f":(exclude){rel}" for rel in _WORKTREE_JUNCTION_RELS
+                if _is_reparse_or_junction(wt_path / rel)
+            ]
+            excluded.append(f":(exclude){_WORKTREE_PROMPT_FILENAME}")
+            _git_run(["git", "-C", str(wt_path), "add", "-A", "--", ".", *excluded], check=True)
+            ls_res = _git_run(["git", "-C", str(wt_path), "ls-files", "-s", "-z"], check=True, timeout=30)
+            allowed_j = {_normalize_path_pattern(r) for r in _WORKTREE_JUNCTION_RELS}
+            for item in ls_res.stdout.decode("utf-8", errors="replace").split("\0"):
+                if not item:
+                    continue
+                meta, _, path_part = item.partition("\t")
+                if meta.startswith("120000 ") and _normalize_path_pattern(path_part) not in allowed_j:
+                    return {
+                        "ok": False,
+                        "error_code": "UNSAFE_WORKTREE_PATH",
+                        "unsafe_paths": [path_part],
+                        "error": f"检测到禁止的 symlink index mode (120000): {path_part}",
+                    }
+            cached = _git_run(
+                ["git", "-C", str(wt_path), "diff", "--cached", "--no-renames", "--name-only", "-z", base_head],
+                check=True, timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"ok": False, "error": f"读取 Worktree 改动失败: {exc}"}
+
+        merged_files = [
+            path for path in cached.stdout.decode("utf-8", errors="replace").split("\0")
+            if path and path != _WORKTREE_PROMPT_FILENAME
         ]
-        _git_run(["git", "-C", str(wt_path), "add", "-A", "--", ".", *excluded], check=True)
-        cached = _git_run(
-            ["git", "-C", str(wt_path), "diff", "--cached", "--name-only", "-z", "HEAD"],
-            check=True, timeout=30,
+        if not merged_files:
+            result = _finish_worktree(run_id, wt_path, branch, root, "merged", changed_files=[], diff_stat="")
+            return dict(result, merged_files=[], message="无改动") if result["ok"] else result
+
+        for p in merged_files:
+            err_src = _assert_safe_repo_relative_path(wt_path, p)
+            if err_src:
+                return {"ok": False, "error_code": "UNSAFE_WORKTREE_PATH", "error": err_src}
+            err_dst = _assert_safe_repo_relative_path(root, p)
+            if err_dst:
+                return {"ok": False, "error_code": "UNSAFE_WORKTREE_PATH", "error": err_dst}
+
+        owned_files = list(run.get("owned_files") or [])
+        if not owned_files:
+            _update_active_run_fields(run_id, worktree_status="out_of_scope_blocked", changed_files=merged_files)
+            return {
+                "ok": False,
+                "error_code": "OUT_OF_SCOPE_BLOCKED",
+                "out_of_scope_files": merged_files,
+                "error": "Worktree 缺少 owned_files 白名单，拒绝空范围合并",
+            }
+        out_of_scope = [p for p in merged_files if not _files_overlap([p], owned_files)]
+        if out_of_scope:
+            _update_active_run_fields(run_id, worktree_status="out_of_scope_blocked", changed_files=merged_files)
+            return {
+                "ok": False,
+                "error_code": "OUT_OF_SCOPE_BLOCKED",
+                "out_of_scope_files": out_of_scope,
+                "error": f"Worktree 改动越界（超出 owned_files）: {', '.join(out_of_scope)}",
+            }
+
+        # 方案 B 合回门禁：无论 require_grant 开关如何，永久禁区无条件拒绝，治理路径强制双条件授权核验，纯业务文件免票合回。
+        try:
+            import grant_engine
+
+            norm_merged: list[str] = []
+            governance_files: list[str] = []
+            for mf in merged_files:
+                try:
+                    norm_p = grant_engine.normalize_and_validate_repo_path(root, mf)
+                except grant_engine.GrantError as exc:
+                    return {"ok": False, "error_code": "UNSAFE_WORKTREE_PATH", "error": exc.message}
+                low_p = norm_p.lower()
+                if grant_engine._is_permanent_forbidden(low_p):
+                    return {
+                        "ok": False,
+                        "error_code": "GRANT_CHECK_FAILED",
+                        "grant_code": "PERMANENTLY_FORBIDDEN_PATH",
+                        "error": f"永久禁止合并路径: {norm_p}",
+                    }
+                if grant_engine._is_protected_governance(low_p):
+                    governance_files.append(norm_p)
+                norm_merged.append(norm_p)
+
+            if governance_files:
+                grant_res = grant_engine.GrantEngine(root).check_access(
+                    action="write",
+                    paths=governance_files,
+                    conversation_id=run.get("conversation_id"),
+                )
+                if not grant_res.get("allowed"):
+                    return {
+                        "ok": False,
+                        "error_code": "GRANT_CHECK_FAILED",
+                        "grant_code": grant_res.get("code"),
+                        "error": f"合回受保护治理路径未通过授权核验: {grant_res.get('message', '')}",
+                    }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error_code": "GRANT_CHECK_FAILED",
+                "error": f"合回前授权核验异常: {exc}",
+            }
+
+        try:
+            patch = _git_run(
+                ["git", "-C", str(wt_path), "diff", "--cached", "--no-renames", "--binary", base_head],
+                check=True,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"ok": False, "error": f"生成 patch 失败: {exc}"}
+
+        patch_err = _parse_and_verify_patch_bytes(patch.stdout, set(merged_files))
+        if patch_err:
+            return {"ok": False, "error_code": "UNSAFE_WORKTREE_PATH", "error": patch_err}
+
+        try:
+            check = _git_run(["git", "apply", "--check"], cwd=root, input_bytes=patch.stdout, timeout=60)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"ok": False, "error": f"patch 预检异常: {exc}"}
+        if check.returncode != 0:
+            err_text = (check.stderr or check.stdout).decode("utf-8", errors="replace").strip()
+            conflicts = [
+                line.strip() for line in err_text.splitlines() if line.strip()
+            ] or list(merged_files)
+            _update_active_run_fields(run_id, worktree_status="conflict", changed_files=merged_files)
+            return {
+                "ok": False,
+                "error_code": "MERGE_CONFLICT",
+                "conflicts": conflicts,
+                "error": err_text or "主仓 patch 预检失败，存在冲突",
+            }
+
+        try:
+            applied = _git_run(["git", "apply"], cwd=root, input_bytes=patch.stdout, timeout=60)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"ok": False, "error": f"应用 patch 失败: {exc}"}
+        if applied.returncode != 0:
+            err_text = (applied.stderr or applied.stdout).decode("utf-8", errors="replace").strip()
+            _update_active_run_fields(run_id, worktree_status="conflict", changed_files=merged_files)
+            return {
+                "ok": False,
+                "error_code": "MERGE_CONFLICT",
+                "conflicts": [err_text] if err_text else list(merged_files),
+                "error": err_text or "主仓应用 patch 失败",
+            }
+
+        diff_stat = _worktree_diff_stat(wt_path)
+        _update_active_run_fields(
+            run_id, worktree_status="merge_cleanup_pending", changed_files=merged_files, diff_stat=diff_stat,
         )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return {"ok": False, "error": f"读取 Worktree 改动失败: {exc}"}
-
-    merged_files = [
-        path for path in cached.stdout.decode("utf-8", errors="replace").split("\0") if path
-    ]
-    if not merged_files:
-        result = _finish_worktree(run_id, wt_path, branch, root, "merged", changed_files=[], diff_stat="")
-        return dict(result, merged_files=[], message="无改动") if result["ok"] else result
-
-    try:
-        patch = _git_run(
-            ["git", "-C", str(wt_path), "diff", "--cached", "--binary", "HEAD"],
-            check=True,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return {"ok": False, "error": f"生成 patch 失败: {exc}"}
-
-    try:
-        check = _git_run(["git", "apply", "--check"], cwd=root, input_bytes=patch.stdout, timeout=60)
-    except (OSError, subprocess.SubprocessError) as exc:
-        return {"ok": False, "error": f"patch 预检异常: {exc}"}
-    if check.returncode != 0:
-        err_text = (check.stderr or check.stdout).decode("utf-8", errors="replace").strip()
-        conflicts = [
-            line.strip() for line in err_text.splitlines() if line.strip()
-        ] or list(merged_files)
-        _update_active_run_fields(run_id, worktree_status="conflict", changed_files=merged_files)
-        return {
-            "ok": False,
-            "error_code": "MERGE_CONFLICT",
-            "conflicts": conflicts,
-            "error": err_text or "主仓 patch 预检失败，存在冲突",
-        }
-
-    try:
-        applied = _git_run(["git", "apply"], cwd=root, input_bytes=patch.stdout, timeout=60)
-    except (OSError, subprocess.SubprocessError) as exc:
-        return {"ok": False, "error": f"应用 patch 失败: {exc}"}
-    if applied.returncode != 0:
-        err_text = (applied.stderr or applied.stdout).decode("utf-8", errors="replace").strip()
-        _update_active_run_fields(run_id, worktree_status="conflict", changed_files=merged_files)
-        return {
-            "ok": False,
-            "error_code": "MERGE_CONFLICT",
-            "conflicts": [err_text] if err_text else list(merged_files),
-            "error": err_text or "主仓应用 patch 失败",
-        }
-
-    diff_stat = _worktree_diff_stat(wt_path)
-    _update_active_run_fields(
-        run_id, worktree_status="merge_cleanup_pending", changed_files=merged_files, diff_stat=diff_stat,
-    )
-    result = _finish_worktree(run_id, wt_path, branch, root, "merged")
-    return dict(result, merged_files=merged_files)
+        result = _finish_worktree(run_id, wt_path, branch, root, "merged")
+        return dict(result, merged_files=merged_files)
 
 
 def _finish_worktree(
@@ -3603,6 +3987,269 @@ def _resolve_windows_ps1_command(
     return cmd
 
 
+def _get_agent_model_policy(
+    agent_id: str, agent_spec: dict[str, Any], override: dict[str, Any]
+) -> dict[str, Any]:
+    """合并 registry 默认策略与 local.override.json 单机覆盖策略。"""
+    base = agent_spec.get("model_policy")
+    merged = dict(base) if isinstance(base, dict) else {}
+    ov_map = override.get("agent_model_policies")
+    if isinstance(ov_map, dict) and isinstance(ov_map.get(agent_id), dict):
+        merged.update(ov_map[agent_id])
+    return merged
+
+
+def _parse_cursor_models_output(raw_text: str) -> list[str]:
+    """解析 `cursor-agent --list-models` 输出，提取去重后的模型 ID 列表。"""
+    models: list[str] = []
+    seen: set[str] = set()
+    for raw_line in (raw_text or "").splitlines():
+        line = _ANSI_ESCAPE_RE.sub("", raw_line).strip()
+        if not line:
+            continue
+        low = line.lower()
+        if low.startswith(("available models", "tip:", "usage:", "loading", "fetching")):
+            continue
+        model_id = line.split()[0].strip()
+        if not model_id or not re.match(r"^[a-z0-9][a-z0-9._-]*$", model_id, re.IGNORECASE):
+            continue
+        if model_id not in seen:
+            seen.add(model_id)
+            models.append(model_id)
+    return models
+
+
+def _list_cursor_models(
+    binary_path: str, *, force_refresh: bool = False, ttl_seconds: int = 86400
+) -> list[str]:
+    """获取本机 Cursor 可用模型清单（支持本地 TTL 缓存与强制刷新）。"""
+    now = time.time()
+    if not force_refresh and CURSOR_MODELS_CACHE_PATH.is_file():
+        try:
+            cached = json.loads(CURSOR_MODELS_CACHE_PATH.read_text(encoding="utf-8"))
+            fetched_at = float(cached.get("fetched_at") or 0)
+            models = cached.get("models")
+            if isinstance(models, list) and models and (now - fetched_at) < max(0, ttl_seconds):
+                return [str(m).strip() for m in models if str(m).strip()]
+        except Exception:
+            pass
+
+    cmd = _resolve_windows_ps1_command([binary_path, "--list-models"])
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+    except Exception:
+        return []
+    if proc.returncode != 0:
+        return []
+    models = _parse_cursor_models_output(proc.stdout or "")
+    if models:
+        try:
+            RUNS_DIR.mkdir(parents=True, exist_ok=True)
+            _save_json_atomic(
+                CURSOR_MODELS_CACHE_PATH,
+                {"fetched_at": now, "models": models},
+            )
+        except Exception:
+            pass
+    return models
+
+
+def _pick_latest_model_by_policy(models: list[str], policy: dict[str, Any]) -> str | None:
+    """按语义版本号降序挑选匹配 family/tier/fast 的最新模型 ID。"""
+    family = str(policy.get("family") or "grok").strip().lower()
+    tier = str(policy.get("tier") or "medium").strip().lower()
+    want_fast = bool(policy.get("fast", False))
+    pattern = re.compile(
+        rf"^(cursor-)?{re.escape(family)}-(\d+(?:\.\d+)*)-([a-z]+)(-fast)?$",
+        re.IGNORECASE,
+    )
+    candidates: list[tuple[tuple[int, ...], int, str]] = []
+    for raw_id in models:
+        mid = str(raw_id or "").strip()
+        if not mid or mid.lower() == "auto":
+            continue
+        m = pattern.match(mid)
+        if not m:
+            continue
+        has_cursor_prefix = 1 if m.group(1) else 0
+        ver_tuple = tuple(int(p) for p in m.group(2).split("."))
+        m_tier = m.group(3).lower()
+        m_fast = bool(m.group(4))
+        if m_tier != tier or m_fast != want_fast:
+            continue
+        # 优先高版本，其次无 cursor- 前缀，再次字典序
+        candidates.append((ver_tuple, 1 - has_cursor_prefix, mid))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return candidates[0][2]
+
+
+def _validate_model_id(raw_model: Any, *, forbid_auto: bool = True) -> tuple[str | None, str | None]:
+    """校验模型 ID：独立拒绝 auto，且严格匹配安全字符白名单（拒绝 - 开头、=、空白等）。"""
+    if not isinstance(raw_model, str):
+        return None, "模型 ID 不能为空"
+    clean = raw_model.strip()
+    if not clean:
+        return None, "模型 ID 不能为空"
+    if forbid_auto and clean.lower() == "auto":
+        return None, "禁止使用 auto 模型，请指定明确模型 ID"
+    if not _VALID_MODEL_ID_RE.match(clean):
+        return None, f"非法模型 ID: {clean}"
+    return clean, None
+
+
+def _resolve_agent_model(
+    agent_id: str,
+    agent_spec: dict[str, Any],
+    binary_path: str,
+    override: dict[str, Any],
+    *,
+    explicit_model: str | None = None,
+    force_refresh: bool = False,
+) -> tuple[str | None, str | None]:
+    """解析最终执行模型；当 forbid_auto=True 时严禁回退或使用 auto。"""
+    policy = _get_agent_model_policy(agent_id, agent_spec, override)
+    if agent_id != "cursor" and not policy and not explicit_model:
+        return None, None
+    forbid_auto = bool(policy.get("forbid_auto", False))
+    raw_ttl = policy.get("cache_ttl_seconds")
+    ttl_seconds = 86400 if raw_ttl is None else int(raw_ttl)
+
+    if explicit_model is not None:
+        clean_explicit, err = _validate_model_id(explicit_model, forbid_auto=forbid_auto)
+        if err or not clean_explicit:
+            return None, err or "禁止使用 auto 模型，请指定明确模型 ID"
+        if policy and agent_id == "cursor":
+            models = _list_cursor_models(
+                binary_path, force_refresh=force_refresh, ttl_seconds=ttl_seconds
+            )
+            if models and clean_explicit not in models:
+                models = _list_cursor_models(
+                    binary_path, force_refresh=True, ttl_seconds=ttl_seconds
+                )
+                if models and clean_explicit not in models:
+                    return None, f"显式指定模型不可用: {clean_explicit}"
+        return clean_explicit, None
+
+    if not policy:
+        return None, None
+
+    models = _list_cursor_models(
+        binary_path, force_refresh=force_refresh, ttl_seconds=ttl_seconds
+    )
+    picked = _pick_latest_model_by_policy(models, policy)
+    if picked:
+        valid_picked, pick_err = _validate_model_id(picked, forbid_auto=forbid_auto)
+        if valid_picked and not pick_err:
+            return valid_picked, None
+
+    fallback_raw = policy.get("fallback_model")
+    fallback, fb_err = _validate_model_id(fallback_raw, forbid_auto=forbid_auto)
+    if fb_err or not fallback:
+        return None, "模型策略未解析到可用模型且禁止回退 auto，已阻断派单"
+    if models and fallback not in models:
+        refreshed = _list_cursor_models(
+            binary_path, force_refresh=True, ttl_seconds=ttl_seconds
+        )
+        picked_after_refresh = _pick_latest_model_by_policy(refreshed, policy)
+        if picked_after_refresh:
+            valid_refreshed, ref_err = _validate_model_id(picked_after_refresh, forbid_auto=forbid_auto)
+            if valid_refreshed and not ref_err:
+                return valid_refreshed, None
+        if refreshed and fallback not in refreshed:
+            family = str(policy.get("family") or "grok")
+            return None, f"未发现可用 {family} 模型且兜底模型 {fallback} 不可用，已阻断派单（禁止回退 auto）"
+    return fallback, None
+
+
+def _assert_valid_model_args(cmd: list[str]) -> None:
+    """终参防绕过校验：确保命令中恰好存在一个有效 --model 且值合法非 auto（含 --model= 形式）。"""
+    found_models: list[str] = []
+    idx = 0
+    while idx < len(cmd):
+        token = cmd[idx]
+        if token == "--model":
+            if idx + 1 >= len(cmd):
+                raise ValueError("最终命令 --model 缺少参数值")
+            val = cmd[idx + 1].strip()
+            if val.startswith("-"):
+                raise ValueError(f"最终命令 --model 参数值非法: {val}")
+            found_models.append(val)
+            idx += 2
+            continue
+        if token.startswith("--model="):
+            found_models.append(token.split("=", 1)[1].strip())
+        idx += 1
+    if not found_models:
+        raise ValueError("最终命令缺少必需的 --model 参数")
+    if len(found_models) > 1:
+        raise ValueError("最终命令禁止重复声明 --model 参数")
+    _, err = _validate_model_id(found_models[0], forbid_auto=True)
+    if err:
+        raise ValueError(err)
+
+
+def _looks_like_model_unavailable_error(
+    output_text: str,
+    *,
+    changed_files: set[str] | list[str] | None = None,
+) -> bool:
+    """白名单式重试判定：仅在零文件变更、无任何业务/未知事件、无异常截断且命中明确模型不可用错误时允许重试。"""
+    if changed_files:
+        return False
+    text = (output_text or "").strip()
+    if not text:
+        return False
+
+    allowed_pre_exec_types = {"system", "init", "error"}
+    matched_hint = False
+    has_json_line = False
+    has_plain_line = False
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith(("{", "[")):
+            has_json_line = True
+            try:
+                obj = json.loads(line)
+            except Exception:
+                return False
+            if not isinstance(obj, dict):
+                return False
+            ev_type = str(obj.get("type") or "").strip().lower()
+            if ev_type not in allowed_pre_exec_types:
+                return False
+            err_parts = [
+                str(obj.get(k) or "")
+                for k in ("error", "message", "detail", "text")
+                if obj.get(k) is not None
+            ]
+            joined = " ".join(err_parts).lower()
+            if any(hint in joined for hint in _MODEL_UNAVAILABLE_HINTS):
+                matched_hint = True
+        else:
+            has_plain_line = True
+            if len(text) > 2000:
+                return False
+            if any(hint in line.lower() for hint in _MODEL_UNAVAILABLE_HINTS):
+                matched_hint = True
+
+    if has_json_line and has_plain_line:
+        return False
+    return matched_hint
+
+
 def execute_dispatch(
     role: str,
     prompt: str,
@@ -3619,10 +4266,18 @@ def execute_dispatch(
     wait_timeout: float = 60.0,
     on_conflict: str = "wait",
     idle_timeout: float = 180.0,
-    worktree: bool = False,
+    worktree: bool | None = None,
     worktree_on_conflict: bool = False,
     allow_dirty_base: bool = False,
+    allow_in_place: bool = False,
+    allow_non_sandboxed: bool = False,
     eta_seconds: int | None = None,
+    model: str | None = None,
+    batch_id: str | None = None,
+    plan_item_id: str | None = None,
+    attempt_id: str | None = None,
+    _retry_from: str | None = None,
+    _model_retry_done: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     registry = load_registry()
     routing = load_routing()
@@ -3676,8 +4331,83 @@ def execute_dispatch(
             "scoped_prompt": final_prompt,
         }
 
-    cmd_template = agent_spec["dispatch_cmd"]
+    cmd_template = list(agent_spec["dispatch_cmd"])
     binary_path = agent_info["binary"]
+    is_write_role = str(role or "").strip().lower() != "reviewer"
+    sandbox_capable = bool(agent_spec.get("sandbox_capable", True))
+    non_sandboxed_flag = str(agent_spec.get("non_sandboxed_exec_flag") or "").strip()
+    non_sandboxed_warning = ""
+
+    if not is_write_role and target_agent == "codex":
+        cmd_template = [
+            "read-only" if tok in {"workspace-write", "danger-full-access"} else tok
+            for tok in cmd_template
+        ]
+
+    if not is_write_role and not dry_run and not sandbox_capable and worktree is not True and not allow_non_sandboxed:
+        return 2, {
+            "ok": False,
+            "mode": "dispatch_cli",
+            "role": role,
+            "task_id": task_id,
+            "plan_id": plan_id,
+            "assigned_to": target_agent,
+            "error_code": "NON_SANDBOXED_CLI_BLOCKED",
+            "error": f"审查角色派给无只读沙箱工具 [{target_agent}] 时必须启用 worktree 隔离",
+        }
+
+    if is_write_role and not dry_run:
+        if worktree is False and not allow_in_place:
+            return 2, {
+                "ok": False,
+                "mode": "dispatch_cli",
+                "role": role,
+                "task_id": task_id,
+                "plan_id": plan_id,
+                "assigned_to": target_agent,
+                "error_code": "WORKTREE_REQUIRED",
+                "error": "外部 CLI 写任务必须启用 Git Worktree 隔离（或显式传 allow_in_place=True）",
+            }
+        if not sandbox_capable and not allow_non_sandboxed:
+            return 2, {
+                "ok": False,
+                "mode": "dispatch_cli",
+                "role": role,
+                "task_id": task_id,
+                "plan_id": plan_id,
+                "assigned_to": target_agent,
+                "error_code": "NON_SANDBOXED_CLI_BLOCKED",
+                "error": f"外部工具 [{target_agent}] 不支持系统级沙箱，默认禁止写派单（需显式传 --allow-non-sandboxed）",
+            }
+
+    effective_worktree = (
+        (not allow_in_place) if (worktree is None and is_write_role) else bool(worktree)
+    )
+    if is_write_role and not sandbox_capable and allow_non_sandboxed:
+        non_sandboxed_warning = f"[{target_agent}] 无系统级沙箱，已在隔离策略下受控放行"
+
+    override = load_local_override()
+    model_policy = _get_agent_model_policy(target_agent, agent_spec, override)
+    resolved_model, model_error = _resolve_agent_model(
+        target_agent,
+        agent_spec,
+        binary_path,
+        override,
+        explicit_model=model,
+        force_refresh=_model_retry_done,
+    )
+    if model_error:
+        return 2, {
+            "ok": False,
+            "mode": "dispatch_cli",
+            "role": role,
+            "task_id": task_id,
+            "plan_id": plan_id,
+            "assigned_to": target_agent,
+            "error_code": "MODEL_RESOLUTION_FAILED",
+            "error": model_error,
+        }
+
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     uniq = uuid.uuid4().hex[:6]
@@ -3685,29 +4415,67 @@ def execute_dispatch(
     log_path = RUNS_DIR / f"{ts}{slug}_{role}_{target_agent}_{uniq}.log"
     prompt_path = RUNS_DIR / f"{ts}{slug}_{role}_{target_agent}_{uniq}.prompt.md"
 
-    def prepare_command(final_prompt: str) -> tuple[bool, list[str]]:
+    def prepare_command(
+        final_prompt: str,
+        *,
+        prompt_file_path: Path | None = None,
+        inject_non_sandboxed: bool = False,
+    ) -> tuple[bool, list[str]]:
         use_stdin_prompt = bool(agent_spec.get("stdin_prompt", False))
+        eff_prompt_path = prompt_file_path or prompt_path
         prompt_arg = final_prompt
         if not use_stdin_prompt and ("\n" in final_prompt or len(final_prompt) > 1000):
             # Windows .cmd wrapper 会把带换行符的多行参数在首行截断，改为落盘任务文件并传单行绝对路径指令
             prompt_arg = (
-                f"请完整读取并直接执行任务文件 {prompt_path} 中的全部要求，"
+                f"请完整读取并直接执行任务文件 {eff_prompt_path} 中的全部要求，"
                 f"严格遵守文件内的目录边界锁与验收标准，无需反问确认，完成后直接汇报修改文件与实测结果。"
             )
 
-        cmd = [
-            binary_path if part == "{bin}" else (prompt_arg if part == "{prompt}" else part)
-            for part in cmd_template
-        ]
+        cmd: list[str] = []
+        model_inserted = False
+        for part in cmd_template:
+            if part == "{bin}":
+                cmd.append(binary_path)
+            elif part == "{model_args}":
+                if resolved_model:
+                    cmd.extend(["--model", resolved_model])
+                    model_inserted = True
+            elif part == "{prompt}":
+                if inject_non_sandboxed and non_sandboxed_flag and non_sandboxed_flag not in cmd:
+                    cmd.append(non_sandboxed_flag)
+                if resolved_model and not model_inserted and "--model" not in cmd:
+                    cmd.extend(["--model", resolved_model])
+                    model_inserted = True
+                cmd.append(prompt_arg)
+            else:
+                if part == "--model":
+                    model_inserted = True
+                cmd.append(part)
+        if resolved_model and not model_inserted and "--model" not in cmd:
+            cmd.extend(["--model", resolved_model])
         if cmd and cmd[0] == target_agent and binary_path:
             cmd[0] = binary_path
         cmd = _resolve_windows_ps1_command(cmd)
+        if model_policy.get("forbid_auto"):
+            _assert_valid_model_args(cmd)
         return use_stdin_prompt, cmd
 
     eff_timeout = timeout or int(routing.get("default_timeout_seconds", 600))
 
     if dry_run:
-        use_stdin_prompt, cmd = prepare_command(final_prompt)
+        try:
+            use_stdin_prompt, cmd = prepare_command(final_prompt)
+        except ValueError as exc:
+            return 2, {
+                "ok": False,
+                "mode": "dry_run",
+                "role": role,
+                "task_id": task_id,
+                "plan_id": plan_id,
+                "assigned_to": target_agent,
+                "error_code": "MODEL_RESOLUTION_FAILED",
+                "error": str(exc),
+            }
         return 0, {
             "ok": True,
             "mode": "dry_run",
@@ -3715,6 +4483,7 @@ def execute_dispatch(
             "task_id": task_id,
             "plan_id": plan_id,
             "assigned_to": target_agent,
+            **({"model": resolved_model} if resolved_model else {}),
             "command_preview": [c if len(c) < 160 else c[:160] + "...<truncated>" for c in cmd],
             "stdin_prompt": use_stdin_prompt,
             "timeout_seconds": eff_timeout,
@@ -3738,10 +4507,16 @@ def execute_dispatch(
         f"角色: {role} | 执行 Agent: {target_agent} | 任务: {task_id or '-'} | 日志: {log_path.name}\n"
         f"================================================================\n"
     )
-    detected_model = _detect_cli_default_model(target_agent)
+    detected_model = resolved_model or _detect_cli_default_model(target_agent)
+    eff_batch_id = str(batch_id or "").strip() or (str(plan_id).strip() if plan_id else f"single:{task_id}")
+    eff_plan_item_id = str(plan_item_id or "").strip() or str(task_id)
+    eff_attempt_id = str(attempt_id or "").strip() or ("A02" if _model_retry_done else "A01")
     active_entry: dict[str, Any] = {
         "run_id": run_id,
         "plan_id": plan_id,
+        "batch_id": eff_batch_id,
+        "plan_item_id": eff_plan_item_id,
+        "attempt_id": eff_attempt_id,
         "task_id": task_id,
         "title": title or role,
         "role": role,
@@ -3760,11 +4535,11 @@ def execute_dispatch(
     if title_is_explicit:
         active_entry["title_is_explicit"] = True
     active_entry["eta_seconds"] = _estimate_agent_eta_seconds(target_agent, eta_seconds)
-    use_worktree = worktree
-    if worktree:
+    use_worktree = effective_worktree
+    if use_worktree:
         active_entry["workspace_mode"] = "worktree"
     lease = acquire_file_lock(
-        run_id, role, target_agent, [] if worktree else lock_scope, wait_timeout,
+        run_id, role, target_agent, [] if use_worktree else lock_scope, wait_timeout,
         "fail" if worktree_on_conflict else on_conflict, run_entry=active_entry,
     )
     if not lease["ok"]:
@@ -3827,14 +4602,26 @@ def execute_dispatch(
             return 1, dict(wt_res, run_id=run_id, task_id=task_id, plan_id=plan_id)
         wt_path = Path(str(wt_res["worktree_path"]))
         wt_branch = str(wt_res.get("branch") or "")
+        prompt_path = wt_path / _WORKTREE_PROMPT_FILENAME
+        use_stdin_prompt, cmd = prepare_command(
+            final_prompt,
+            prompt_file_path=prompt_path,
+            inject_non_sandboxed=bool(non_sandboxed_warning),
+        )
+        popen_kwargs_cwd = str(wt_path)
+        _ = popen_kwargs_cwd
+        effective_conv_id = os.environ.get("AGY_CONVERSATION_ID", "").strip() or None
         _upsert_active_run(
             {
                 "run_id": run_id,
                 "workspace_mode": "worktree",
                 "worktree_path": str(wt_path),
                 "branch": wt_branch,
+                "base_head": wt_res.get("base_head"),
+                "base_file_hashes": wt_res.get("base_file_hashes"),
                 "worktree_status": "running",
                 "status": "running",
+                **({"conversation_id": effective_conv_id} if effective_conv_id else {}),
             },
             plan_id=plan_id,
         )
@@ -3855,8 +4642,31 @@ def execute_dispatch(
     if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
         popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
 
+    actual_changed: set[str] = set()
+    main_repo_tampered = False
+    before_main_snap = _capture_protected_snapshot(REPO_ROOT) if wt_path is not None else None
     try:
         before_diff = _dispatch_diff_files(wt_path)
+        try:
+            append_ledger_event(
+                {
+                    "batch_id": eff_batch_id,
+                    "plan_item_id": eff_plan_item_id,
+                    "attempt_id": eff_attempt_id,
+                    "phase": "start",
+                    "run_id": run_id,
+                    "executor": target_agent,
+                    "role": role,
+                    "title": title or role,
+                    "model": detected_model or "",
+                    "status": "running",
+                    "started_ts": started,
+                    "owned_files": list(inferred_files),
+                    "retry_from": _retry_from or "",
+                }
+            )
+        except Exception as exc:
+            _append_live_log(f"[ledger_error] dispatch start 记账失败: {exc}\n")
         prompt_path.write_text(final_prompt, encoding="utf-8")
         with log_path.open("w", encoding="utf-8") as run_fp:
             run_fp.write(header)
@@ -4013,10 +4823,26 @@ def execute_dispatch(
                 and not timed_out
                 and not stalled
                 and _codex_shell_blocked(full_output_so_far)
-                and not (_dispatch_diff_files(wt_path) - before_diff)
+                and not {
+                    p for p in (_dispatch_diff_files(wt_path) - before_diff)
+                    if _normalize_path_pattern(p) != _WORKTREE_PROMPT_FILENAME
+                }
             ):
                 returncode = 1
                 codex_shell_blocked = True
+            if before_main_snap is not None:
+                after_main_snap = _capture_protected_snapshot(REPO_ROOT)
+                new_main_dirty = after_main_snap["status_files"] - before_main_snap["status_files"]
+                hash_changed = any(
+                    after_main_snap["protected_hashes"].get(k) != v
+                    for k, v in before_main_snap["protected_hashes"].items()
+                )
+                if new_main_dirty or hash_changed:
+                    main_repo_tampered = True
+                    returncode = 1
+                    _append_live_log(
+                        f"[{role}->{target_agent}] 警告：检测到主仓在隔离派单期间被意外修改: {sorted(new_main_dirty)}\n"
+                    )
             done_label = "执行完成(自动收口)" if codex_wrapped_up else "执行完成"
             stalled_label = "网络断连卡死" if codex_network_stalled else "无输出卡死"
             if stalled:
@@ -4048,8 +4874,12 @@ def execute_dispatch(
             with contextlib.suppress(Exception):
                 proc.wait(timeout=5)
         if proc is not None:
+            actual_changed = {
+                p for p in (_dispatch_diff_files(wt_path) - before_diff)
+                if _normalize_path_pattern(p) != _WORKTREE_PROMPT_FILENAME
+            }
             out_of_scope_files = _dispatch_out_of_scope_files(
-                _dispatch_diff_files(wt_path) - before_diff, run_id, role_scope,
+                actual_changed, run_id, role_scope,
                 lock_scope, blocked_files, isolated=use_worktree,
             )
         final_status = "stalled" if stalled else "timeout" if timed_out else (
@@ -4115,6 +4945,42 @@ def execute_dispatch(
             },
             plan_id=plan_id,
         )
+        try:
+            append_ledger_event(
+                {
+                    "batch_id": eff_batch_id,
+                    "plan_item_id": eff_plan_item_id,
+                    "attempt_id": eff_attempt_id,
+                    "phase": "finish",
+                    "run_id": run_id,
+                    "executor": target_agent,
+                    "role": role,
+                    "title": title or role,
+                    "model": final_model or "",
+                    "status": final_status,
+                    "started_ts": started,
+                    "ended_ts": time.time(),
+                    "duration_seconds": duration,
+                    "tokens_used": tokens_used,
+                    "token_source": (
+                        str((token_breakdown or {}).get("source") or "cli_output")
+                        if tokens_used is not None
+                        else "none"
+                    ),
+                    "token_reason": (
+                        ""
+                        if tokens_used is not None
+                        else (spawn_error or "cli_output_unavailable")
+                    ),
+                    "owned_files": list(inferred_files),
+                    "changed_files": sorted(actual_changed),
+                    "out_of_scope_files": list(out_of_scope_files),
+                    "error": spawn_error or "",
+                    "retry_from": _retry_from or "",
+                }
+            )
+        except Exception as exc:
+            _append_live_log(f"[ledger_error] dispatch finish 记账失败: {exc}\n")
 
     if spawn_error:
         return 1, {
@@ -4176,6 +5042,57 @@ def execute_dispatch(
         tail = result_text.strip()[-2500:]
     else:
         tail = full_output.strip()[-2500:]
+    if (
+        returncode != 0
+        and not _model_retry_done
+        and not model
+        and target_agent == "cursor"
+        and _looks_like_model_unavailable_error(full_output, changed_files=actual_changed)
+    ):
+        refreshed_model, refresh_err = _resolve_agent_model(
+            target_agent,
+            agent_spec,
+            binary_path,
+            override,
+            explicit_model=None,
+            force_refresh=True,
+        )
+        if not refresh_err and refreshed_model and refreshed_model != resolved_model:
+            _append_live_log(
+                f"[{role}->{target_agent}] 模型 {resolved_model} 不可用，已刷新切换至 {refreshed_model} 重试\n"
+            )
+            retry_code, retry_res = execute_dispatch(
+                role=role,
+                prompt=prompt,
+                host=host,
+                forced_agent=forced_agent,
+                timeout=timeout,
+                dry_run=dry_run,
+                title=title,
+                task_id=f"{task_id}_retry",
+                plan_id=plan_id,
+                wave=wave,
+                depends_on=depends_on,
+                owned_files=owned_files,
+                wait_timeout=wait_timeout,
+                on_conflict=on_conflict,
+                idle_timeout=idle_timeout,
+                worktree=worktree,
+                worktree_on_conflict=worktree_on_conflict,
+                allow_in_place=allow_in_place,
+                allow_non_sandboxed=allow_non_sandboxed,
+                allow_dirty_base=allow_dirty_base,
+                eta_seconds=eta_seconds,
+                model=refreshed_model,
+                batch_id=eff_batch_id,
+                plan_item_id=eff_plan_item_id,
+                attempt_id="A02",
+                _retry_from=eff_attempt_id,
+                _model_retry_done=True,
+            )
+            if isinstance(retry_res, dict):
+                retry_res["model_refreshed_from"] = resolved_model
+            return retry_code, retry_res
     if returncode != 0 and is_rate_limit_error(full_output[-4000:]):
         cooldown_until = set_cooldown(target_agent)
         _append_live_log(f"[{role}->{target_agent}] 命中限流/额度错误，进入冷却至 {dt.datetime.fromtimestamp(cooldown_until):%H:%M:%S}\n")
@@ -4727,6 +5644,34 @@ def run_plan(
             },
             plan_id=plan_id,
         )
+        try:
+            append_ledger_event(
+                {
+                    "batch_id": plan_id,
+                    "plan_item_id": t["id"],
+                    "attempt_id": "A01",
+                    "phase": "finish",
+                    "run_id": host_run_id,
+                    "executor": active_host,
+                    "role": cap,
+                    "title": t.get("title") or cap,
+                    "model": "",
+                    "status": "pending_host",
+                    "started_ts": time.time(),
+                    "ended_ts": time.time(),
+                    "duration_seconds": 0.0,
+                    "tokens_used": None,
+                    "token_source": "none",
+                    "token_reason": "host_self_pending",
+                    "owned_files": list(t.get("owned_files") or []),
+                    "changed_files": [],
+                    "out_of_scope_files": [],
+                    "error": "",
+                    "retry_from": "",
+                }
+            )
+        except Exception as exc:
+            _append_live_log(f"[ledger_error] host_self 记账失败: {exc}\n")
         host_item = {
             "id": t["id"],
             "title": t["title"],
@@ -4781,6 +5726,34 @@ def run_plan(
             },
             plan_id=plan_id,
         )
+        try:
+            append_ledger_event(
+                {
+                    "batch_id": plan_id,
+                    "plan_item_id": task["id"],
+                    "attempt_id": f"A{len(failover_history) + 1:02d}",
+                    "phase": "finish",
+                    "run_id": fb_run_id,
+                    "executor": final_agent,
+                    "role": cap,
+                    "title": task.get("title") or cap,
+                    "model": "",
+                    "status": final_status,
+                    "started_ts": time.time(),
+                    "ended_ts": time.time(),
+                    "duration_seconds": float(last_res.get("duration_seconds") or 0.0) if isinstance(last_res, dict) else 0.0,
+                    "tokens_used": last_res.get("tokens_used") if isinstance(last_res, dict) else None,
+                    "token_source": "none",
+                    "token_reason": str(last_res.get("error") or "dispatch_failed") if isinstance(last_res, dict) else "dispatch_failed",
+                    "owned_files": list(task.get("owned_files") or []),
+                    "changed_files": [],
+                    "out_of_scope_files": [],
+                    "error": str(last_res.get("error") or "") if isinstance(last_res, dict) else "",
+                    "retry_from": str(failover_history[-1].get("agent") or "") if failover_history else "",
+                }
+            )
+        except Exception as exc:
+            _append_live_log(f"[ledger_error] failed_task 记账失败: {exc}\n")
         return {
             "id": task["id"],
             "title": task["title"],
@@ -4797,12 +5770,13 @@ def run_plan(
             "scoped_prompt": scoped_prompt,
         }
 
-    def _dispatch_task(task: dict[str, Any], agent: str) -> tuple[int, dict[str, Any]]:
+    def _dispatch_task(task: dict[str, Any], agent: str, attempt_idx: int = 1) -> tuple[int, dict[str, Any]]:
         return execute_dispatch(
             role=task["capability"], prompt=prompts[task["id"]], host=active_host,
             forced_agent=agent, timeout=task["timeout"], task_id=task["id"],
             plan_id=plan_id, title=task["title"], owned_files=task["owned_files"],
             depends_on=task["depends_on"], wave=task["wave"],
+            batch_id=plan_id, plan_item_id=task["id"], attempt_id=f"A{attempt_idx:02d}",
         )
 
     def _result(task: dict[str, Any], agent: str, code: int, res: dict[str, Any]) -> dict[str, Any]:
@@ -4903,7 +5877,7 @@ def run_plan(
                 slots[agent] += 1
                 load_summary[agent]["assigned"] += 1
                 locked_scopes.append(scopes[tid])
-                running[pool.submit(_dispatch_task, task, agent)] = (tid, agent)
+                running[pool.submit(_dispatch_task, task, agent, len(history) + 1)] = (tid, agent)
                 del pending[tid]
 
             if running:
@@ -5223,9 +6197,15 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         wait_timeout=args.wait_timeout,
         on_conflict=args.on_conflict,
         idle_timeout=args.idle_timeout,
-        worktree=bool(getattr(args, "worktree", False)),
+        worktree=getattr(args, "worktree", None),
         worktree_on_conflict=bool(getattr(args, "worktree_on_conflict", False)),
         allow_dirty_base=bool(getattr(args, "allow_dirty_base", False)),
+        allow_in_place=bool(getattr(args, "allow_in_place", False)),
+        allow_non_sandboxed=bool(getattr(args, "allow_non_sandboxed", False)),
+        model=getattr(args, "model", None),
+        batch_id=getattr(args, "batch_id", None),
+        plan_item_id=getattr(args, "plan_item_id", None),
+        attempt_id=getattr(args, "attempt_id", None),
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return code
@@ -5505,6 +6485,702 @@ def summarize_runs(last: int = 10) -> dict[str, Any]:
     }
 
 
+def generate_batch_id() -> str:
+    """生成批次唯一编号：B-YYYYMMDD-HHMMSS-6hex。"""
+    return f"B-{dt.datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
+
+
+def append_ledger_event(event: dict[str, Any]) -> dict[str, Any]:
+    """向 ledger.jsonl 线程/进程安全地追加一条三级编号记账事件。"""
+    batch_id = str(event.get("batch_id") or "").strip() or "unknown"
+    plan_item_id = str(event.get("plan_item_id") or "").strip() or "unknown"
+    attempt_id = str(event.get("attempt_id") or "").strip() or "A01"
+    phase = str(event.get("phase") or "finish").strip().lower() or "finish"
+    event_id = str(event.get("event_id") or "").strip() or f"{batch_id}:{plan_item_id}:{attempt_id}:{phase}"
+
+    tokens_raw = event.get("tokens_used")
+    tokens_used: int | None = None
+    if isinstance(tokens_raw, (int, float)) and not isinstance(tokens_raw, bool) and tokens_raw >= 0:
+        tokens_used = int(tokens_raw)
+
+    record = {
+        "event_id": event_id,
+        "ts": round(float(event.get("ts") or time.time()), 3),
+        "batch_id": batch_id,
+        "plan_item_id": plan_item_id,
+        "attempt_id": attempt_id,
+        "phase": phase,
+        "run_id": str(event.get("run_id") or "").strip(),
+        "executor": str(event.get("executor") or "").strip(),
+        "role": str(event.get("role") or "").strip(),
+        "title": str(event.get("title") or "").strip(),
+        "model": str(event.get("model") or "").strip(),
+        "status": str(event.get("status") or "").strip(),
+        "started_ts": event.get("started_ts"),
+        "ended_ts": event.get("ended_ts"),
+        "duration_seconds": event.get("duration_seconds"),
+        "tokens_used": tokens_used,
+        "token_source": str(event.get("token_source") or ("unknown" if tokens_used is None else "cli")).strip(),
+        "token_reason": str(event.get("token_reason") or ("" if tokens_used is not None else "cli_output_unavailable")).strip(),
+        "owned_files": [str(f).strip() for f in (event.get("owned_files") or []) if str(f).strip()],
+        "changed_files": [str(f).strip() for f in (event.get("changed_files") or []) if str(f).strip()],
+        "out_of_scope_files": [str(f).strip() for f in (event.get("out_of_scope_files") or []) if str(f).strip()],
+        "error": str(event.get("error") or "").strip(),
+        "retry_from": str(event.get("retry_from") or "").strip(),
+    }
+    with _active_runs_file_lock():
+        LEDGER_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with LEDGER_PATH.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            fh.flush()
+    return record
+
+
+def load_ledger_events(batch_id: str | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """读取并按 event_id 幂等去重 ledger.jsonl，返回 (deduped_events, anomalies)。"""
+    if not LEDGER_PATH.exists():
+        return [], []
+    target_batch = str(batch_id or "").strip()
+    seen_ids: set[str] = set()
+    events: list[dict[str, Any]] = []
+    anomalies: list[dict[str, Any]] = []
+    with LEDGER_PATH.open("r", encoding="utf-8", errors="replace") as fh:
+        for line_no, raw_line in enumerate(fh, 1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                anomalies.append({
+                    "code": "CORRUPTED_LEDGER_LINE",
+                    "blocking": True,
+                    "line": line_no,
+                    "message": f"账本第 {line_no} 行 JSON 损坏",
+                })
+                continue
+            if not isinstance(rec, dict):
+                anomalies.append({
+                    "code": "CORRUPTED_LEDGER_LINE",
+                    "blocking": True,
+                    "line": line_no,
+                    "message": f"账本第 {line_no} 行非 JSON 对象",
+                })
+                continue
+            if target_batch and str(rec.get("batch_id") or "").strip() != target_batch:
+                continue
+            eid = str(rec.get("event_id") or "").strip()
+            if eid:
+                if eid in seen_ids:
+                    anomalies.append({
+                        "code": "DUPLICATE_EVENT_ID",
+                        "blocking": False,
+                        "event_id": eid,
+                        "message": f"检测到重复事件 {eid}（已幂等去重）",
+                    })
+                    continue
+                seen_ids.add(eid)
+            events.append(rec)
+    return events, anomalies
+
+
+_VALID_CONV_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_WIN_RESERVED_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
+
+
+def _parse_timestamp_arg(value: Any) -> float | None:
+    """解析时间戳参数（支持 epoch 秒或 ISO8601 字符串），失败返回 None。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        val = float(value)
+        return val if math.isfinite(val) and val >= 0 else None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        num = float(raw)
+        if math.isfinite(num) and num >= 0:
+            return num
+    except ValueError:
+        pass
+    iso_raw = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+    try:
+        parsed = dt.datetime.fromisoformat(iso_raw)
+        ts = parsed.timestamp()
+        return ts if math.isfinite(ts) and ts >= 0 else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _resolve_antigravity_transcript_path(
+    conv_id: str,
+    brain_dir: Path | str | None = None,
+) -> tuple[Path | None, str]:
+    """安全定位 Antigravity 会话日志（防路径穿越与符号链接越界）。"""
+    clean_id = str(conv_id or "").strip()
+    if (
+        not clean_id
+        or clean_id in {".", ".."}
+        or ".." in clean_id
+        or not _VALID_CONV_ID_RE.match(clean_id)
+        or clean_id.lower() in _WIN_RESERVED_NAMES
+    ):
+        return None, "invalid_conv_id"
+
+    if brain_dir is not None:
+        brain_root = Path(brain_dir)
+    else:
+        env_dir = os.environ.get("AGY_BRAIN_DIR", "").strip()
+        brain_root = Path(env_dir) if env_dir else Path.home() / ".gemini" / "antigravity" / "brain"
+
+    try:
+        resolved_root = brain_root.resolve()
+    except OSError:
+        return None, "transcript_not_found"
+
+    logs_dir = brain_root / clean_id / ".system_generated" / "logs"
+    for fname in ("transcript_full.jsonl", "transcript.jsonl"):
+        candidate = logs_dir / fname
+        if not candidate.exists():
+            continue
+        try:
+            resolved_cand = candidate.resolve()
+            if not resolved_cand.is_relative_to(resolved_root):
+                return None, "invalid_conv_id"
+            if candidate.is_symlink():
+                return None, "invalid_conv_id"
+        except OSError:
+            return None, "invalid_conv_id"
+        return resolved_cand, ""
+    return None, "transcript_not_found"
+
+
+def _parse_nonneg_int_strict(value: Any) -> tuple[bool, int | None]:
+    """严格校验非负整数：(是否存在, 合法非负整数值)。"""
+    if value is None:
+        return False, None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return True, None
+    return True, value
+
+
+def summarize_antigravity_transcript(
+    conv_id: str,
+    *,
+    since_ts: float | None = None,
+    until_ts: float | None = None,
+    brain_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """只读流式解析 Antigravity 本机日志，返回实测耗时、模型与 Token（残缺绝不静默少计）。"""
+    base_res: dict[str, Any] = {
+        "ok": False,
+        "conv_id": str(conv_id or "").strip(),
+        "transcript_path": None,
+        "since_ts": since_ts,
+        "until_ts": until_ts,
+        "wall_duration_seconds": None,
+        "duration_reason": "insufficient_timestamps",
+        "input_tokens": None,
+        "output_tokens": None,
+        "cache_read_tokens": None,
+        "total_tokens": None,
+        "models": [],
+        "primary_model": "",
+        "step_count": 0,
+        "usage_steps": 0,
+        "duplicate_steps": 0,
+        "corrupted_lines": 0,
+        "invalid_timestamp_lines": 0,
+        "partial_usage": False,
+        "incomplete": False,
+        "reason": "",
+    }
+    if since_ts is not None and until_ts is not None and since_ts >= until_ts:
+        base_res["reason"] = "invalid_time_window"
+        return base_res
+
+    tpath, err_reason = _resolve_antigravity_transcript_path(conv_id, brain_dir=brain_dir)
+    if tpath is None:
+        base_res["reason"] = err_reason
+        return base_res
+    base_res["transcript_path"] = str(tpath)
+
+    seen_steps: set[int] = set()
+    timestamps: list[float] = []
+    models: list[str] = []
+    primary_model = ""
+    in_tok = 0
+    out_tok = 0
+    cache_tok = 0
+    step_count = 0
+    usage_steps = 0
+    duplicate_steps = 0
+    corrupted_lines = 0
+    invalid_timestamp_lines = 0
+    partial_usage = False
+    window_enabled = since_ts is not None or until_ts is not None
+
+    try:
+        with tpath.open("r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    corrupted_lines += 1
+                    continue
+                if not isinstance(rec, dict):
+                    corrupted_lines += 1
+                    continue
+
+                step_idx = rec.get("step_index")
+                if isinstance(step_idx, int) and not isinstance(step_idx, bool):
+                    if step_idx in seen_steps:
+                        duplicate_steps += 1
+                        continue
+                    seen_steps.add(step_idx)
+
+                raw_ts = rec.get("created_at")
+                ts_val: float | None = None
+                if raw_ts is not None:
+                    ts_val = _parse_timestamp_arg(raw_ts)
+                    if ts_val is None:
+                        invalid_timestamp_lines += 1
+                        continue
+
+                if window_enabled:
+                    if ts_val is None:
+                        is_usage_rec = rec.get("type") == "PLANNER_RESPONSE" or any(
+                            k in rec for k in ("input_tokens", "prompt_tokens", "output_tokens", "completion_tokens", "usage")
+                        )
+                        if is_usage_rec:
+                            invalid_timestamp_lines += 1
+                        continue
+                    if since_ts is not None and ts_val < since_ts:
+                        continue
+                    if until_ts is not None and ts_val >= until_ts:
+                        continue
+
+                step_count += 1
+                if ts_val is not None:
+                    timestamps.append(ts_val)
+
+                msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
+                model_raw = rec.get("model") or msg.get("model")
+                if isinstance(model_raw, str) and model_raw.strip():
+                    mname = model_raw.strip()
+                    if mname not in models:
+                        models.append(mname)
+                    primary_model = mname
+
+                usage = (
+                    rec.get("usage")
+                    if isinstance(rec.get("usage"), dict)
+                    else (msg.get("usage") if isinstance(msg.get("usage"), dict) else {})
+                )
+                in_raw = (
+                    usage.get("input_tokens")
+                    if usage.get("input_tokens") is not None
+                    else (
+                        usage.get("prompt_tokens")
+                        if usage.get("prompt_tokens") is not None
+                        else (
+                            rec.get("input_tokens")
+                            if rec.get("input_tokens") is not None
+                            else rec.get("prompt_tokens")
+                        )
+                    )
+                )
+                out_raw = (
+                    usage.get("output_tokens")
+                    if usage.get("output_tokens") is not None
+                    else (
+                        usage.get("completion_tokens")
+                        if usage.get("completion_tokens") is not None
+                        else (
+                            rec.get("output_tokens")
+                            if rec.get("output_tokens") is not None
+                            else rec.get("completion_tokens")
+                        )
+                    )
+                )
+                cache_raw = (
+                    usage.get("cache_read_tokens")
+                    if usage.get("cache_read_tokens") is not None
+                    else rec.get("cache_read_tokens")
+                )
+
+                has_in, val_in = _parse_nonneg_int_strict(in_raw)
+                has_out, val_out = _parse_nonneg_int_strict(out_raw)
+                has_cache, val_cache = _parse_nonneg_int_strict(cache_raw)
+                is_usage_row = rec.get("type") == "PLANNER_RESPONSE" or has_in or has_out or has_cache
+
+                if is_usage_row:
+                    if val_in is not None and val_out is not None:
+                        in_tok += val_in
+                        out_tok += val_out
+                        if val_cache is not None:
+                            cache_tok += val_cache
+                        usage_steps += 1
+                    else:
+                        partial_usage = True
+    except OSError:
+        base_res["reason"] = "parse_error"
+        return base_res
+
+    wall_dur: float | None = None
+    dur_reason = "insufficient_timestamps"
+    if len(timestamps) >= 2:
+        wall_dur = round(max(0.0, max(timestamps) - min(timestamps)), 2)
+        dur_reason = ""
+
+    incomplete = False
+    reason = ""
+    total_tokens: int | None = None
+    if corrupted_lines > 0:
+        incomplete = True
+        reason = "corrupted_transcript"
+    elif invalid_timestamp_lines > 0:
+        incomplete = True
+        reason = "invalid_timestamps"
+    elif partial_usage:
+        incomplete = True
+        reason = "partial_token_fields"
+    elif usage_steps == 0:
+        reason = "no_usage_in_window"
+    else:
+        total_tokens = in_tok + out_tok
+
+    return {
+        "ok": not incomplete and usage_steps > 0,
+        "conv_id": base_res["conv_id"],
+        "transcript_path": str(tpath),
+        "since_ts": since_ts,
+        "until_ts": until_ts,
+        "wall_duration_seconds": wall_dur,
+        "duration_reason": dur_reason,
+        "input_tokens": in_tok if usage_steps > 0 and not incomplete else None,
+        "output_tokens": out_tok if usage_steps > 0 and not incomplete else None,
+        "cache_read_tokens": cache_tok if usage_steps > 0 and not incomplete else None,
+        "total_tokens": total_tokens,
+        "models": models,
+        "primary_model": primary_model,
+        "step_count": step_count,
+        "usage_steps": usage_steps,
+        "duplicate_steps": duplicate_steps,
+        "corrupted_lines": corrupted_lines,
+        "invalid_timestamp_lines": invalid_timestamp_lines,
+        "partial_usage": partial_usage,
+        "incomplete": incomplete,
+        "reason": reason,
+    }
+
+
+def reconcile_batch(
+    batch_id: str,
+    *,
+    expected_items: list[str] | None = None,
+    actual_changed_files: list[str] | None = None,
+    host_conv_id: str | None = None,
+    subagent_conv_ids: list[str] | None = None,
+    since_ts: float | None = None,
+    until_ts: float | None = None,
+    brain_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """按三级编号聚合批次执行记录，检出漏记/悬挂/未入账文件，生成 5 列结算草稿。"""
+    clean_batch = str(batch_id or "").strip()
+    events, anomalies = load_ledger_events(batch_id=clean_batch)
+    items_map: dict[str, dict[str, dict[str, Any]]] = {}
+    recorded_files: set[str] = set()
+    recorded_attempts: set[tuple[str, str]] = set()
+
+    for ev in events:
+        item_id = str(ev.get("plan_item_id") or "unknown").strip()
+        att_id = str(ev.get("attempt_id") or "A01").strip()
+        phase = str(ev.get("phase") or "finish").strip().lower()
+        recorded_attempts.add((item_id, att_id))
+        att_bucket = items_map.setdefault(item_id, {}).setdefault(
+            att_id, {"start": None, "finish": None}
+        )
+        if phase == "start":
+            att_bucket["start"] = ev
+        else:
+            att_bucket["finish"] = ev
+        for f in ev.get("changed_files") or []:
+            if f:
+                recorded_files.add(_normalize_path_pattern(str(f)))
+        for f in ev.get("owned_files") or []:
+            if f:
+                recorded_files.add(_normalize_path_pattern(str(f)))
+
+    for item_id, att_map in items_map.items():
+        for att_id, pair in att_map.items():
+            if pair["start"] is not None and pair["finish"] is None:
+                anomalies.append({
+                    "code": "DANGLING_ATTEMPT",
+                    "blocking": True,
+                    "plan_item_id": item_id,
+                    "attempt_id": att_id,
+                    "message": f"计划项 {item_id} 的尝试 {att_id} 只有 start 无 finish（悬挂漏记）",
+                })
+
+    for run in _read_active_runs_raw().get("runs") or []:
+        if str(run.get("batch_id") or "").strip() != clean_batch:
+            continue
+        r_item = str(run.get("plan_item_id") or run.get("task_id") or "").strip()
+        r_att = str(run.get("attempt_id") or "A01").strip()
+        if r_item and (r_item, r_att) not in recorded_attempts:
+            anomalies.append({
+                "code": "UNRECORDED_ACTIVE_RUN",
+                "blocking": True,
+                "plan_item_id": r_item,
+                "attempt_id": r_att,
+                "message": f"active_runs 存在 {r_item}/{r_att} 但账本缺失记录",
+            })
+
+    for exp in expected_items or []:
+        clean_exp = str(exp).strip()
+        if clean_exp and clean_exp not in items_map:
+            anomalies.append({
+                "code": "MISSING_PLAN_ITEM",
+                "blocking": True,
+                "plan_item_id": clean_exp,
+                "message": f"计划项 {clean_exp} 在账本中无任何执行记录",
+            })
+
+    for chg in actual_changed_files or []:
+        norm_chg = _normalize_path_pattern(str(chg))
+        if norm_chg and norm_chg not in recorded_files:
+            anomalies.append({
+                "code": "UNACCOUNTED_CHANGED_FILE",
+                "blocking": True,
+                "file": norm_chg,
+                "message": f"实际改动文件 {norm_chg} 未在账本任何尝试中入账",
+            })
+
+    rows: list[dict[str, Any]] = []
+    intervals: list[tuple[float, float]] = []
+    serial_duration = 0.0
+    total_tokens = 0
+    has_missing_tokens = False
+
+    for item_id, att_map in items_map.items():
+        attempts_sorted = sorted(att_map.keys())
+        last_att = att_map[attempts_sorted[-1]]
+        fin = last_att["finish"] or last_att["start"] or {}
+        title = str(fin.get("title") or item_id)
+        executor = str(fin.get("executor") or "-")
+        model = str(fin.get("model") or "-")
+        status = str(fin.get("status") or "unknown")
+        item_dur = 0.0
+        has_item_dur = False
+        item_tokens = 0
+        has_item_tokens = False
+        item_missing_tokens = False
+        missing_token_reason = ""
+        for att_id in attempts_sorted:
+            att_pair = att_map[att_id]
+            att_ev = att_pair["finish"] or att_pair["start"] or {}
+            att_dur = att_ev.get("duration_seconds")
+            if isinstance(att_dur, (int, float)) and not isinstance(att_dur, bool):
+                item_dur += float(att_dur)
+                has_item_dur = True
+                serial_duration += float(att_dur)
+            iv = _run_wall_interval(att_ev)
+            if iv is not None:
+                intervals.append(iv)
+            att_tok = att_ev.get("tokens_used")
+            if isinstance(att_tok, int) and not isinstance(att_tok, bool):
+                item_tokens += att_tok
+                has_item_tokens = True
+                total_tokens += att_tok
+            else:
+                item_missing_tokens = True
+                has_missing_tokens = True
+                if not missing_token_reason:
+                    missing_token_reason = str(att_ev.get("token_reason") or "未暴露")
+        dur_str = f"{item_dur:.2f}s" if has_item_dur else "未知（未记录）"
+        if not item_missing_tokens and has_item_tokens:
+            tok_str = f"{item_tokens:,}"
+        elif has_item_tokens:
+            tok_str = f"{item_tokens:,}（部分未知：{missing_token_reason or '未暴露'}）"
+        else:
+            tok_str = f"未知（{missing_token_reason or '未暴露'}）"
+        result_str = f"{status}（共 {len(attempts_sorted)} 次尝试）" if len(attempts_sorted) > 1 else status
+        rows.append({
+            "plan_item_id": item_id,
+            "conversation_id": str(fin.get("conversation_id") or "").strip(),
+            "title": title,
+            "executor": executor,
+            "model": model,
+            "attempts": len(attempts_sorted),
+            "duration_display": dur_str,
+            "tokens_display": tok_str,
+            "status": result_str,
+        })
+
+    # 自动读取 Antigravity 主控与子任务本机日志并补齐结算表
+    clean_host_id = str(host_conv_id or "").strip()
+    seen_conv_ids: set[str] = set()
+    transcript_targets: list[tuple[str, str, str]] = []
+    if clean_host_id:
+        seen_conv_ids.add(clean_host_id)
+        transcript_targets.append((clean_host_id, "antigravity_host", "主控执行（本机日志）"))
+    for raw_sub_id in subagent_conv_ids or []:
+        sub_id = str(raw_sub_id or "").strip()
+        if not sub_id:
+            continue
+        if sub_id in seen_conv_ids:
+            anomalies.append({
+                "code": "DUPLICATE_CONV_ID",
+                "blocking": False,
+                "conversation_id": sub_id,
+                "message": f"会话 {sub_id} 重复传入对账列表，已自动去重",
+            })
+            continue
+        seen_conv_ids.add(sub_id)
+        transcript_targets.append((sub_id, "antigravity_subagent", f"内部子任务（{sub_id[:8]}）"))
+
+    has_valid_transcript = False
+    for cid, exec_name, default_title in transcript_targets:
+        stats = summarize_antigravity_transcript(
+            cid, since_ts=since_ts, until_ts=until_ts, brain_dir=brain_dir
+        )
+        if stats.get("ok"):
+            has_valid_transcript = True
+        t_dur = stats.get("wall_duration_seconds")
+        t_dur_str = (
+            f"{float(t_dur):.2f}s"
+            if isinstance(t_dur, (int, float)) and not isinstance(t_dur, bool)
+            else f"未知（{stats.get('duration_reason') or stats.get('reason') or 'insufficient_timestamps'}）"
+        )
+        t_tok = stats.get("total_tokens")
+        if isinstance(t_tok, int) and not isinstance(t_tok, bool):
+            t_in = int(stats.get("input_tokens") or 0)
+            t_out = int(stats.get("output_tokens") or 0)
+            t_cache = int(stats.get("cache_read_tokens") or 0)
+            t_tok_str = f"{t_tok:,}（入 {t_in:,} / 出 {t_out:,} / 缓存 {t_cache:,}）"
+        else:
+            has_missing_tokens = True
+            t_tok_str = f"未知（{stats.get('reason') or 'transcript_unavailable'}）"
+        t_model = str(stats.get("primary_model") or "-")
+        matched = next((r for r in rows if r.get("conversation_id") == cid), None)
+        if matched is not None:
+            if str(matched.get("tokens_display") or "").startswith("未知") and isinstance(t_tok, int):
+                matched["tokens_display"] = t_tok_str
+                total_tokens += t_tok
+            if matched.get("model") in {"-", "inherit", "flash"} and t_model != "-":
+                matched["model"] = t_model
+            if str(matched.get("duration_display") or "").startswith("未知") and isinstance(t_dur, (int, float)):
+                matched["duration_display"] = t_dur_str
+        else:
+            if isinstance(t_tok, int) and not isinstance(t_tok, bool):
+                total_tokens += t_tok
+            if isinstance(t_dur, (int, float)) and not isinstance(t_dur, bool):
+                serial_duration += float(t_dur)
+            rows.append({
+                "plan_item_id": f"transcript:{cid[:8]}",
+                "conversation_id": cid,
+                "title": default_title,
+                "executor": exec_name,
+                "model": t_model,
+                "models": stats.get("models") or [],
+                "attempts": 1,
+                "duration_display": t_dur_str,
+                "tokens_display": t_tok_str,
+                "status": "done" if stats.get("ok") else f"incomplete（{stats.get('reason') or 'unavailable'}）",
+            })
+
+    if not items_map and not has_valid_transcript:
+        anomalies.append({
+            "code": "EMPTY_BATCH",
+            "blocking": True,
+            "batch_id": clean_batch,
+            "message": f"批次 {clean_batch or '-'} 在账本中无任何执行记录且无有效会话日志",
+        })
+
+    md_lines = [
+        "| 做了什么 | 实际执行者与模型 | 实测耗时 | Token | 结果 |",
+        "| :--- | :--- | :--- | :--- | :--- |",
+    ]
+    for r in rows:
+        md_lines.append(
+            f"| {r['title']} | {r['executor']} ({r['model']}) | {r['duration_display']} | {r['tokens_display']} | {r['status']} |"
+        )
+    blocking = [a for a in anomalies if a.get("blocking")]
+    wall_duration = round(_merged_intervals_duration(intervals), 2)
+    return {
+        "ok": len(blocking) == 0,
+        "batch_id": clean_batch,
+        "item_count": len(rows),
+        "wall_duration_seconds": wall_duration,
+        "serial_duration_seconds": round(serial_duration, 2),
+        "total_tokens": total_tokens if not has_missing_tokens and rows else None,
+        "has_missing_tokens": has_missing_tokens,
+        "items": rows,
+        "anomalies": anomalies,
+        "blocking_count": len(blocking),
+        "settlement_markdown": "\n".join(md_lines),
+    }
+
+
+def cmd_reconcile(args: argparse.Namespace) -> int:
+    expected = [x.strip() for x in (args.expected_items or "").split(",") if x.strip()]
+    actual_files: list[str] | None = None
+    if getattr(args, "check_git", False):
+        actual_files = _git_status_porcelain_files(REPO_ROOT)
+    res = reconcile_batch(
+        args.batch,
+        expected_items=expected or None,
+        actual_changed_files=actual_files,
+        host_conv_id=getattr(args, "host_conv_id", None),
+        subagent_conv_ids=getattr(args, "subagent_conv_id", None) or None,
+        since_ts=_parse_timestamp_arg(getattr(args, "since", None)),
+        until_ts=_parse_timestamp_arg(getattr(args, "until", None)),
+    )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res["ok"] else 1
+    print(f"=== 批次对账报告: {res['batch_id']} | 状态: {'通过' if res['ok'] else '存在异常'} ===")
+    print(f"真实墙钟耗时: {res['wall_duration_seconds']}s | 计划项: {res['item_count']} 个 | 阻塞异常: {res['blocking_count']} 个")
+    if res["anomalies"]:
+        print("\n[异常与去重明细]")
+        for a in res["anomalies"]:
+            print(f"  - [{a['code']}] {a['message']}")
+    print("\n[5 列实测结算表草稿]")
+    print(res["settlement_markdown"])
+    return 0 if res["ok"] else 1
+
+
+def cmd_agy_stats(args: argparse.Namespace) -> int:
+    since_ts = _parse_timestamp_arg(getattr(args, "since", None))
+    until_ts = _parse_timestamp_arg(getattr(args, "until", None))
+    results = [
+        summarize_antigravity_transcript(cid, since_ts=since_ts, until_ts=until_ts)
+        for cid in (args.conv_id or [])
+    ]
+    payload: Any = results[0] if len(results) == 1 else {"items": results}
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0 if all(r.get("ok") for r in results) else 1
+    for r in results:
+        dur = f"{r['wall_duration_seconds']}s" if r["wall_duration_seconds"] is not None else f"未知（{r['duration_reason']}）"
+        tok = (
+            f"{r['total_tokens']:,} (入 {r['input_tokens']:,} / 出 {r['output_tokens']:,} / 缓存 {r['cache_read_tokens']:,})"
+            if r["total_tokens"] is not None
+            else f"未知（{r['reason']}）"
+        )
+        print(f"会话 {r['conv_id']} | 模型: {r['primary_model'] or '-'} | 耗时: {dur} | Token: {tok}")
+    return 0 if all(r.get("ok") for r in results) else 1
+
+
 def cmd_summary(args: argparse.Namespace) -> int:
     res = summarize_runs(last=args.last)
     if args.json:
@@ -5539,7 +7215,8 @@ def cmd_handoff(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=".agent-hub 去中心化多智能体中控 CLI")
+    # 关闭长参数缩写（allow_abbrev=False），防止通过 --no-w 等缩写绕过门禁参数校验。
+    parser = argparse.ArgumentParser(description=".agent-hub 去中心化多智能体中控 CLI", allow_abbrev=False)
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_probe = sub.add_parser("probe", help="探测本机所有注册的 Agent CLI 状态")
@@ -5586,10 +7263,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_rp.add_argument("role")
     p_cfg.set_defaults(func=cmd_config)
 
-    p_disp = sub.add_parser("dispatch", help="按路由自动调用外部 Agent CLI 执行任务")
+    p_disp = sub.add_parser("dispatch", help="按路由自动调用外部 Agent CLI 执行任务", allow_abbrev=False)
     p_disp.add_argument("--role", required=True, help="目标角色")
     p_disp.add_argument("--host", default=None, help="指定总控主体 ID")
     p_disp.add_argument("--agent", default=None, help="可选：强制指定某个外部 Agent")
+    p_disp.add_argument("--model", default=None, help="可选：显式指定模型 ID（覆盖默认策略）")
     p_disp.add_argument("--title", help="任务卡片标题")
     p_disp.add_argument("--eta-seconds", type=int, default=None, help="预计耗时（秒）")
     p_disp.add_argument("--task-id", help="任务 ID")
@@ -5603,7 +7281,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_disp.add_argument("--wait-timeout", type=float, default=60.0, help="等锁超时（秒）")
     p_disp.add_argument("--on-conflict", choices=("wait", "fail"), default="wait")
     p_disp.add_argument("--idle-timeout", type=float, default=180.0, help="无输出超时（秒）")
-    p_disp.add_argument("--worktree", action="store_true", help="启用 Git Worktree 物理隔离工作区")
+    p_disp.add_argument(
+        "--worktree",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="启用/禁用 Git Worktree 物理隔离工作区（外部写任务默认自动启用）",
+    )
     p_disp.add_argument(
         "--worktree-on-conflict",
         action="store_true",
@@ -5614,7 +7297,20 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="允许在主仓脏工作区上创建 Worktree",
     )
+    p_disp.add_argument(
+        "--allow-in-place",
+        action="store_true",
+        help="显式允许外部 CLI 在主仓原地执行（跳过 Worktree 强制隔离）",
+    )
+    p_disp.add_argument(
+        "--allow-non-sandboxed",
+        action="store_true",
+        help="显式允许无系统级沙箱的外部 CLI 执行写任务",
+    )
     p_disp.add_argument("--dry-run", action="store_true", help="仅预演命令与路由")
+    p_disp.add_argument("--batch-id", default=None, help="可选：三级编号批次 ID")
+    p_disp.add_argument("--plan-item-id", default=None, help="可选：三级编号计划项 ID")
+    p_disp.add_argument("--attempt-id", default=None, help="可选：三级编号尝试 ID")
     p_disp.set_defaults(func=cmd_dispatch)
 
     p_wt = sub.add_parser("worktree", help="管理 Git Worktree 物理隔离工作区")
@@ -5649,6 +7345,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_sum.add_argument("--json", action="store_true", help="以 JSON 格式输出")
     p_sum.set_defaults(func=cmd_summary)
 
+    p_rec = sub.add_parser("reconcile", help="按 batch_id 自动对账并生成 5 列结算草稿")
+    p_rec.add_argument("--batch", required=True, help="批次 ID")
+    p_rec.add_argument("--expected-items", default=None, help="预期计划项 ID（逗号分隔）")
+    p_rec.add_argument("--check-git", action="store_true", help="核对当前 git 改动是否全部入账")
+    p_rec.add_argument("--host-conv-id", default=None, help="可选：Antigravity 主控会话 ID")
+    p_rec.add_argument("--subagent-conv-id", action="append", default=[], help="可选：Antigravity 子任务会话 ID（可重复传入）")
+    p_rec.add_argument("--since", default=None, help="可选：日志起始时间（ISO8601 或 epoch 秒）")
+    p_rec.add_argument("--until", default=None, help="可选：日志结束时间（ISO8601 或 epoch 秒）")
+    p_rec.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_rec.set_defaults(func=cmd_reconcile)
+
+    p_agy = sub.add_parser("agy-stats", help="只读统计 Antigravity 本机会话日志的耗时、模型与 Token")
+    p_agy.add_argument("--conv-id", action="append", required=True, help="会话 ID（可重复传入）")
+    p_agy.add_argument("--since", default=None, help="起始时间（ISO8601 或 epoch 秒）")
+    p_agy.add_argument("--until", default=None, help="结束时间（ISO8601 或 epoch 秒）")
+    p_agy.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_agy.set_defaults(func=cmd_agy_stats)
+
     p_prog = sub.add_parser("progress", help="上报/更新/清理实时任务进度（供 8200 看板展示）")
     p_prog.add_argument("--id", default=None, help="进度任务 ID（上报时必填；清理时可指定）")
     p_prog.add_argument("--title", default=None, help="任务标题")
@@ -5675,7 +7389,116 @@ def build_parser() -> argparse.ArgumentParser:
     p_prog.add_argument("--json", action="store_true", help="以 JSON 格式输出")
     p_prog.set_defaults(func=cmd_progress)
 
+    p_grant = sub.add_parser("grant", help="管理受控授权票据（request/approve/revoke/check/status）")
+    p_grant.add_argument(
+        "grant_action",
+        choices=("request", "approve", "revoke", "check", "status", "reset-state"),
+        help="授权操作",
+    )
+    p_grant.add_argument("--scope", default=None, help="授权范围")
+    p_grant.add_argument("--paths", default=None, help="逗号分隔的仓库相对路径")
+    p_grant.add_argument("--commands", default=None, help="逗号分隔的允许命令类别")
+    p_grant.add_argument("--ttl", type=int, default=1800, help="有效期秒数（默认 1800，上限 7200）")
+    p_grant.add_argument("--conversation-id", default=None, help="绑定的会话 ID")
+    p_grant.add_argument("--maintenance-required", action="store_true", help="声明需要双条件维护态")
+    p_grant.add_argument("--reason", default=None, help="申请或吊销原因")
+    p_grant.add_argument("--grant-id", default=None, help="授权单 ID")
+    p_grant.add_argument("--request-hash", default=None, help="请求指纹哈希")
+    p_grant.add_argument("--all", action="store_true", help="吊销全部待批/有效票据")
+    p_grant.add_argument("--action-type", default="write", help="check 动作类型（write/run_command）")
+    p_grant.add_argument("--command-category", default=None, help="check 命令类别")
+    p_grant.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_grant.set_defaults(func=cmd_grant)
+
+    p_maint = sub.add_parser("maintenance", help="管理双条件维护态（enable/disable/status）")
+    p_maint.add_argument("maint_action", choices=("enable", "disable", "status"), help="维护态操作")
+    p_maint.add_argument("--reason", default=None, help="开启/关闭原因")
+    p_maint.add_argument("--ttl", type=int, default=900, help="有效期秒数（默认 900，上限 1800）")
+    p_maint.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_maint.set_defaults(func=cmd_maintenance)
+
     return parser
+
+
+def cmd_grant(args: argparse.Namespace) -> int:
+    import grant_engine
+
+    engine = grant_engine.GrantEngine(REPO_ROOT)
+    try:
+        if args.grant_action == "request":
+            paths = [p.strip() for p in (args.paths or "").split(",") if p.strip()]
+            cmds = [c.strip() for c in (args.commands or "").split(",") if c.strip()]
+            res = engine.request_grant(
+                scope=args.scope or "default",
+                paths=paths,
+                commands=cmds,
+                ttl=args.ttl,
+                conversation_id=args.conversation_id,
+                maintenance_required=args.maintenance_required,
+                reason=args.reason or "",
+            )
+        elif args.grant_action == "approve":
+            if not args.grant_id or not args.request_hash:
+                raise grant_engine.GrantError("INVALID_ARGS", "approve 需要 --grant-id 与 --request-hash")
+            res = engine.approve_grant(grant_id=args.grant_id, request_hash=args.request_hash)
+        elif args.grant_action == "revoke":
+            res = engine.revoke_grant(grant_id=args.grant_id, revoke_all=args.all, reason=args.reason or "")
+        elif args.grant_action == "check":
+            paths = [p.strip() for p in (args.paths or "").split(",") if p.strip()]
+            res = engine.check_access(
+                action=args.action_type or "write",
+                paths=paths,
+                command_category=args.command_category,
+                scope=args.scope,
+                conversation_id=args.conversation_id,
+            )
+        elif args.grant_action == "status":
+            res = engine.get_status()
+        elif args.grant_action == "reset-state":
+            res = engine.reset_state(reason=args.reason or "manual-reset")
+        else:
+            raise grant_engine.GrantError("INVALID_ARGS", f"未知动作: {args.grant_action}")
+    except grant_engine.GrantError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "code": exc.code, "message": exc.message}, ensure_ascii=False))
+        else:
+            print(f"[{exc.code}] {exc.message}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(json.dumps(res, ensure_ascii=False))
+    if args.grant_action == "check" and not res.get("allowed"):
+        return 1
+    return 0
+
+
+def cmd_maintenance(args: argparse.Namespace) -> int:
+    import grant_engine
+
+    engine = grant_engine.GrantEngine(REPO_ROOT)
+    try:
+        if args.maint_action == "enable":
+            res = engine.enable_maintenance(reason=args.reason or "manual-maintenance", ttl=args.ttl)
+        elif args.maint_action == "disable":
+            res = engine.disable_maintenance(reason=args.reason or "")
+        elif args.maint_action == "status":
+            res = engine.maintenance_status()
+        else:
+            raise grant_engine.GrantError("INVALID_ARGS", f"未知动作: {args.maint_action}")
+    except grant_engine.GrantError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "code": exc.code, "message": exc.message}, ensure_ascii=False))
+        else:
+            print(f"[{exc.code}] {exc.message}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(json.dumps(res, ensure_ascii=False))
+    return 0
 
 
 def main() -> int:
