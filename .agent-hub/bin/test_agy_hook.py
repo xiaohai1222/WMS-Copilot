@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -57,6 +58,7 @@ class TestAgyHook(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        self.tmp_path = Path(tmp.name)
         active_runs = mock.patch.object(hub, "ACTIVE_RUNS_PATH", Path(tmp.name) / "active_runs.json")
         active_runs.start()
         self.addCleanup(active_runs.stop)
@@ -73,6 +75,37 @@ class TestAgyHook(unittest.TestCase):
             "toolCall": {"name": tool, "args": {"CommandLine": command}},
         }
 
+    def test_session_start_global_rules(self) -> None:
+        project = self.tmp_path / "AGENTS.md"
+        rules = self.tmp_path / "GEMINI.md"
+        version = "v2026-12-22.1"
+        with (
+            mock.patch.object(hub, "REPO_ROOT", self.tmp_path),
+            mock.patch.dict(os.environ, {"AGENT_HUB_GLOBAL_RULES_PATH": str(rules)}),
+            mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()),
+            mock.patch.object(agy_hook, "_format_quota_summary", return_value="水位"),
+        ):
+            def session_lines():
+                result = agy_hook.handle_session_start({"hookEventName": "SessionStart"})
+                return result["injectSteps"][0]["systemMessage"]["systemMessage"].splitlines()
+
+            project.write_text("无基线", encoding="utf-8")
+            normal = session_lines()
+            self.assertEqual(normal[-1], "权威入口: 流程与红线以 GEMINI.md 与 AGENTS.md 为准；进入档位3/调Codex/长脚本/UI/重启前必读 docs/agent_playbook.md")
+            project.write_text(f"基线 GEMINI.md {version}", encoding="utf-8")
+            for content, actual in (
+                (None, "缺失"),
+                ("\n" * 9 + version, ""),
+                ("v2026-12-21", "v2026-12-21"),
+                ("\n" * 10 + version, "未标注版本"),
+            ):
+                with self.subTest(actual=actual):
+                    if content is not None:
+                        rules.write_text(content, encoding="utf-8")
+                    warning = f"[全局规则漂移] 本机 GEMINI.md ({actual}) 与项目基线 {version} 不一致，请先同步再改业务代码。"
+                    self.assertEqual(session_lines(), normal + ([warning] if actual else []))
+
+    @mock.patch.object(agy_hook, "_global_rules_warning", lambda: "")
     def test_session_start_injects_routing(self) -> None:
         with mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()):
             res = agy_hook.handle_session_start({"hookEventName": "SessionStart"})
@@ -83,8 +116,9 @@ class TestAgyHook(unittest.TestCase):
             self.assertIn(expected, msg)
         for forbidden in ("派单明细表", "收官结算表", "6–14 字", "待办补位池"):
             self.assertNotIn(forbidden, msg)
-        self.assertLessEqual(len(msg), 260)
+        self.assertLessEqual(len(msg), 276)  # 权威入口新增 16 个字符，其他内容预算不变。
 
+    @mock.patch.object(agy_hook, "_global_rules_warning", lambda: "")
     def test_session_start_handles_offline_cli_and_empty_pool(self) -> None:
         plan = {"machine_label": "OFFLINE-PC", "online_cli_workers": [], "assignments": {}, "concurrency_pool": {}}
         with mock.patch.object(agy_hook, "get_cached_plan", return_value=plan):
@@ -95,6 +129,7 @@ class TestAgyHook(unittest.TestCase):
         self.assertNotIn("并发池:", msg)
         self.assertLessEqual(len(msg), 260)
 
+    @mock.patch.object(agy_hook, "_global_rules_warning", lambda: "")
     def test_session_start_full_pool_stays_compact(self) -> None:
         plan = {
             "machine_label": "WIN-FULL-PC",
@@ -112,6 +147,30 @@ class TestAgyHook(unittest.TestCase):
         msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertLessEqual(len(msg.splitlines()), 5)
         self.assertLessEqual(len(msg), 400)
+
+    def test_destructive_git_commands(self) -> None:
+        for cmd in (
+            "reset --hard", "reset HEAD~1 --hard", "checkout -- .", "restore .", "restore --worktree .",
+            "branch -D feat", "branch -r -D origin/feat", '-C "my repo" branch -D feat',
+            "clean -f", "clean -df", "clean -fd", "clean -xdf", "clean --force",
+            "clean -d -f", "clean -x --force -d",
+            "push --force origin main", "push origin --force main", "push origin main --force",
+            "push --force-with-lease origin main", "push origin main --force-with-lease",
+            "push origin --force-with-lease=main:abc main",
+            "push -f origin main", "push origin -f main", "push origin main -f",
+            "push -fu origin main", "-C repo push --force origin main", "-C repo branch -D feat",
+            '-C "my repo" push --force origin main', 'push origin "+main"', "push origin '+HEAD:main'",
+            "push origin +main", "push origin +HEAD:main", "push origin main +feat",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertRegex("git " + cmd, agy_hook._DESTRUCTIVE_GIT_RE)
+        for cmd in (
+            "push origin main", "branch -d feat", "clean -n", "restore foo.py", "reset HEAD~1",
+            '-C "my repo" push origin main', "restore .gitignore", "push origin feature-f", "push origin --force-if-includes",
+            "push origin main && other -f", "clean -n; other --force",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertNotRegex("git " + cmd, agy_hook._DESTRUCTIVE_GIT_RE)
 
     def test_pre_tool_use_warns_on_destructive_git(self) -> None:
         result = agy_hook.handle_pre_tool_use(self._run_cmd_payload("git reset --hard origin/main"))
@@ -256,6 +315,21 @@ class TestAgyHook(unittest.TestCase):
         ):
             res = agy_hook.handle_pre_tool_use(payload)
         self.assertEqual(res, {"decision": "allow"})
+
+    def test_dispatch_three_files_with_and_without_capacity(self) -> None:
+        cmd = "python .agent-hub/bin/hub.py dispatch --role backend --agent cursor --owned-files a,b,c"
+        hint = "单路已打包 3 个文件且仍有空闲并发槽位，若无强耦合建议拆细并行。"
+        plan = _mock_plan()
+        with (
+            mock.patch.object(agy_hook, "get_cached_plan", return_value=plan),
+            mock.patch.object(agy_hook, "_available_peers") as peers,
+        ):
+            peers.return_value = ["codex"]
+            self.assertIn(hint, agy_hook._dispatch_reminders(cmd))
+            peers.assert_called_once_with("cursor", "backend", plan=plan)
+            peers.return_value = []
+            self.assertNotIn(hint, agy_hook._dispatch_reminders(cmd))
+            self.assertIn("单路负责超过 3 个文件，建议按文件边界拆细并行。", agy_hook._dispatch_reminders(cmd + ",d"))
 
     def test_dispatch_reminders_warns_missing_or_empty_owned_files(self) -> None:
         plan = {"online_cli_workers": [], "concurrency_pool": {}}

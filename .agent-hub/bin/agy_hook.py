@@ -13,6 +13,7 @@ import re
 import sys
 import time
 import uuid
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -58,9 +59,22 @@ _HUB_DISPATCH_RE = re.compile(
     r"""(?:"[^"]*hub\.py"|'[^']*hub\.py'|[^"'\s]*hub\.py)\s+dispatch(?=\s|$)""",
     re.IGNORECASE,
 )
+_RULE_VERSION = r"v\d{4}-\d{2}-\d{2}(?:\.\d+)?"
 _DESTRUCTIVE_GIT_RE = re.compile(
-    r"\bgit\s+(?:reset\s+--hard|clean\s+-[a-zA-Z]*f|checkout\s+--\s+\.|restore\s+(?:--worktree\s+)?\.)",
-    re.IGNORECASE,
+    r"""
+    \bgit[ \t]+
+    (?:(?:-[Cc][ \t]+(?:"[^"]*"|'[^']*'|[^\s;&|]+)|--git-dir(?:=(?:"[^"]*"|'[^']*'|[^\s;&|]+)|[ \t]+(?:"[^"]*"|'[^']*'|[^\s;&|]+))|--work-tree(?:=(?:"[^"]*"|'[^']*'|[^\s;&|]+)|[ \t]+(?:"[^"]*"|'[^']*'|[^\s;&|]+))|--no-pager)[ \t]+)*
+    (?:
+        reset(?:[ \t]+(?:"[^"]*"|'[^']*'|[^\s;&|]+))*?[ \t]+--hard
+      | checkout[ \t]+--[ \t]+\.
+      | restore[ \t]+(?:--worktree[ \t]+)?\.
+      | clean(?:[ \t]+(?:"[^"]*"|'[^']*'|[^\s;&|]+))*?[ \t]+(?:--force|-[a-z]*f[a-z]*)
+      | branch(?:[ \t]+(?:"[^"]*"|'[^']*'|[^\s;&|]+))*?[ \t]+(?-i:-D)
+      | push(?:[ \t]+(?:"[^"]*"|'[^']*'|[^\s;&|]+))*?[ \t]+
+        (?:--force(?:-with-lease(?:=(?:"[^"]*"|'[^']*'|[^\s;&|]*))?)?|-[a-z]*f[a-z]*|["']?\+[^\s;&|'"]+["']?)
+    )(?=$|[\s;&|])
+    """,
+    re.IGNORECASE | re.VERBOSE,
 )
 _POWERSHELL_HERE_STRING_RE = re.compile(
     r"""@(?P<quote>['"])[ \t]*\r?\n.*?^(?P=quote)@""",
@@ -545,6 +559,30 @@ def _format_concurrency_pool_rule(plan: dict[str, Any], external_first: bool) ->
     return rule
 
 
+def _global_rules_warning() -> str:
+    try:
+        project = (hub.REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    baseline = re.search(rf"GEMINI\.md\s+({_RULE_VERSION})", project)
+    if not baseline:
+        return ""
+    expected = baseline.group(1)
+    override = os.getenv("AGENT_HUB_GLOBAL_RULES_PATH", "").strip()
+    path = Path(override) if override else Path.home() / ".gemini" / "GEMINI.md"
+    try:
+        with path.open(encoding="utf-8", errors="replace") as rules:
+            match = re.search(_RULE_VERSION, "".join(islice(rules, 10)))
+        actual = match.group() if match else "未标注版本"
+    except FileNotFoundError:
+        actual = "缺失"
+    except OSError:
+        actual = "无法读取"
+    if actual == expected:
+        return ""
+    return f"[全局规则漂移] 本机 GEMINI.md ({actual}) 与项目基线 {expected} 不一致，请先同步再改业务代码。"
+
+
 def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
     """Handle SessionStart: refresh routing plan and inject compact orchestration context."""
     if _is_subagent(payload):
@@ -567,7 +605,9 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
         total_slots = sum(int(s) for s in pool.values() if isinstance(s, (int, float)) and s > 0)
         if total_slots > 0:
             lines.append(f"并发池: 共 {total_slots} 槽位（{', '.join(details)}），并发派单必传 --owned-files")
-    lines.append("权威入口: 流程与红线以全局 GEMINI.md 与项目 AGENTS.md 为准，细则按需查 docs/agent_playbook.md")
+    lines.append("权威入口: 流程与红线以 GEMINI.md 与 AGENTS.md 为准；进入档位3/调Codex/长脚本/UI/重启前必读 docs/agent_playbook.md")
+    if warning := _global_rules_warning():
+        lines.append(warning)
     return {
         "injectSteps": [
             {
@@ -989,7 +1029,10 @@ def _dispatch_reminders(command: str) -> list[str]:
         except Exception:
             plan = {}
         effective_agent = _resolve_dispatch_agent(agent, role, plan)
-        for other in _available_peers(effective_agent, role, plan=plan):
+        peers = _available_peers(effective_agent, role, plan=plan)
+        if len(files) == 3 and peers:
+            reminders.append("单路已打包 3 个文件且仍有空闲并发槽位，若无强耦合建议拆细并行。")
+        for other in peers:
             reminders.append(f'{other} 在线且有可用槽位，独立任务可与 {effective_agent or "当前执行体"} 混派，避免槽位空置。')
     return list(dict.fromkeys(reminders))
 
