@@ -36,10 +36,13 @@ export function ActivityCapsule({
   if (toolCount === 0 && stepCount === 0) return null;
 
   const count = toolCount > 0 ? toolCount : stepCount;
+  // 已收到 done 且流已结束即为终态，残留的 running 子状态不再拉回运行态
+  const settled = !message.streaming && message.done !== undefined;
   const running =
-    message.streaming ||
-    message.tools.some((tool) => tool.status === "running") ||
-    message.timeline.some((step) => step.status === "running");
+    !settled &&
+    (message.streaming ||
+      message.tools.some((tool) => tool.status === "running") ||
+      message.timeline.some((step) => step.status === "running"));
   const duration = message.tools.reduce((sum, tool) => sum + (tool.durationMs ?? 0), 0);
   const outcomes = message.tools.map((tool) => resolveToolOutcome(tool));
   const failedCount = outcomes.filter((outcome) => outcome.kind === "failed").length;
@@ -119,20 +122,28 @@ export function ActivityCapsule({
       </summary>
       <div className="space-y-2">
         <ExecutionTimeline steps={message.timeline} bare />
-        {hiddenTools.map((tool) => {
+        {hiddenTools.map((tool, index) => {
           const { displayLabel } = resolveToolDisplayMeta(tool);
           return (
-            <p key={tool.callId} className="text-[12.5px] leading-5 text-muted">
+            <p key={`hidden-${tool.callId}-${index}`} className="text-[12.5px] leading-5 text-muted">
               {displayLabel || FALLBACK_TOOL_LABELS[tool.tool] || "已完成一项业务数据核查"}
             </p>
           );
         })}
-        {groupedTools.map((entry) => {
+        {groupedTools.map((entry, index) => {
           if (entry.type === "group") {
-            return <ToolCallGroupCard key={entry.tools[0].callId} tools={entry.tools} userRole={userRole} />;
+            return (
+              <ToolCallGroupCard
+                key={`group-${entry.tools[0].callId}-${index}`}
+                tools={entry.tools}
+                userRole={userRole}
+              />
+            );
           }
           if (resolveToolDisplayMeta(entry.tool).hiddenDetails) return null;
-          return <ToolCallCard key={entry.tool.callId} tool={entry.tool} userRole={userRole} />;
+          return (
+            <ToolCallCard key={`tool-${entry.tool.callId}-${index}`} tool={entry.tool} userRole={userRole} />
+          );
         })}
       </div>
     </details>

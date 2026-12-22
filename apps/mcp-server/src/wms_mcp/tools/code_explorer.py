@@ -67,6 +67,7 @@ SENSITIVE_FILE_GLOBS = (
 MAX_FILE_SIZE_BYTES = 4 * 1024 * 1024
 SEARCH_TIMEOUT_SECONDS = 12.0
 MAX_SEARCH_RESULTS = 30
+MAX_I18N_MATCHES = 2
 MAX_PREVIEW_CHARS = 180
 MAX_SLICE_LINES = 150
 MAX_SLICE_CHARS = 6000
@@ -378,6 +379,26 @@ def _sandbox_search_file(
     return None
 
 
+def _is_i18n_rel_path(rel_path: str) -> bool:
+    parts = rel_path.replace("\\", "/").lower().split("/")
+    return parts[-1].endswith((".js", ".ts", ".json")) and any(
+        part in {"i18n", "langs", "locales", "lang"} for part in parts[:-1]
+    )
+
+
+def _rank_search_hits(
+    hits: list[dict[str, Any]], limit: int, truncated: bool,
+) -> tuple[list[dict[str, Any]], bool]:
+    source, translations = [], []
+    for hit in hits:
+        if _is_i18n_rel_path(hit["rel_path"]):
+            translations.append(hit)
+        else:
+            source.append(hit)
+    ranked = (source + translations[:MAX_I18N_MATCHES])[:limit]
+    return ranked, truncated or len(ranked) < len(hits)
+
+
 def _search_repo_with_rg(
     rg_bin: str,
     repo: dict[str, Any],
@@ -388,6 +409,7 @@ def _search_repo_with_rg(
     timeout_sec: float,
     *,
     fallback_on_error: bool = False,
+    limit_i18n: bool = False,
 ) -> tuple[list[dict[str, Any]], bool]:
     """使用 rg 在单个仓库中检索（遵守检索截止时间保护）。"""
     cmd = [
@@ -433,6 +455,7 @@ def _search_repo_with_rg(
             raise subprocess.CalledProcessError(proc.returncode, cmd)
         return [], False
 
+    i18n_count = 0
     for raw_line in proc.stdout.splitlines():
         parts = raw_line.split(":", 2)
         if len(parts) < 3:
@@ -447,6 +470,11 @@ def _search_repo_with_rg(
             line_no = int(raw_line_no)
         except ValueError:
             continue
+        if limit_i18n and _is_i18n_rel_path(rel_path):
+            i18n_count += 1
+            if i18n_count > MAX_I18N_MATCHES:
+                truncated = True
+                continue
         if len(matches) >= remaining_limit:
             truncated = True
             break
@@ -471,6 +499,8 @@ def _search_repo_with_git_grep(
     extra_patterns: list[str],
     limit: int,
     timeout: float,
+    *,
+    limit_i18n: bool = False,
 ) -> tuple[list[dict[str, Any]], bool]:
     """使用 Git 搜索工作目录，包括未跟踪文件。"""
     excludes = [
@@ -491,11 +521,16 @@ def _search_repo_with_git_grep(
         raise subprocess.CalledProcessError(proc.returncode, cmd)
 
     hits: list[dict[str, Any]] = []
+    i18n_count = 0
     for match in re.finditer(r"([^\x00]+)\x00([0-9]+)\x00([^\n]*)\n?", proc.stdout):
         raw_path, line_no, preview = match.groups()
         rel_path = raw_path.replace("\\", "/").removeprefix("./")
         if _sandbox_search_file(root, rel_path, extra_patterns) is None:
             continue
+        if limit_i18n and _is_i18n_rel_path(rel_path):
+            i18n_count += 1
+            if i18n_count > MAX_I18N_MATCHES:
+                continue
         if len(hits) >= limit:
             return hits, True
         hits.append(
@@ -507,7 +542,7 @@ def _search_repo_with_git_grep(
                 "preview": _truncate_preview(preview),
             }
         )
-    return hits, False
+    return hits, i18n_count > MAX_I18N_MATCHES
 
 
 def _search_repo_python(
@@ -517,9 +552,12 @@ def _search_repo_python(
     extra_patterns: list[str],
     remaining_limit: int,
     deadline: float,
+    *,
+    limit_i18n: bool = False,
 ) -> tuple[list[dict[str, Any]], bool]:
     """无 rg 时降级使用 Python 遍历单个仓库（遵守检索截止时间，跳过 >4 MB 与二进制文件）。"""
     query_lower = query.lower()
+    i18n_count = 0
     matches: list[dict[str, Any]] = []
     truncated = False
     resolved_root = root.resolve()
@@ -553,10 +591,15 @@ def _search_repo_python(
             if file_path is None or _is_binary_file(file_path):
                 continue
 
+            is_i18n = limit_i18n and _is_i18n_rel_path(rel_file)
             try:
                 with file_path.open("r", encoding="utf-8", errors="replace") as f:
                     for line_no, line in enumerate(f, start=1):
                         if query_lower in line.lower():
+                            if is_i18n:
+                                i18n_count += 1
+                                if i18n_count > MAX_I18N_MATCHES:
+                                    break
                             if len(matches) >= remaining_limit:
                                 return matches, True
                             matches.append(
@@ -574,7 +617,7 @@ def _search_repo_python(
         if truncated:
             break
 
-    return matches, truncated
+    return matches, truncated or i18n_count > MAX_I18N_MATCHES
 
 
 def _search_sync(
@@ -587,7 +630,10 @@ def _search_sync(
     git_bin = shutil.which("git") if not any(char in query for char in "\x00\r\n") else None
     engine = "rg" if rg_bin else "git_grep" if git_bin else "python"
 
-    def search_one(repo: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, str]:
+    # 定义定位也复用此入口，保留其较大的候选窗口。
+    fetch_limit = max(max_results, min(max_results * 4, 120))
+
+    def scan_one(repo: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, str]:
         deadline = monotonic() + SEARCH_TIMEOUT_SECONDS
         root = Path(str(repo.get("root_path", "")))
         if not root.is_dir():
@@ -596,8 +642,8 @@ def _search_sync(
         if rg_bin:
             try:
                 hits, cut = _search_repo_with_rg(
-                    rg_bin, repo, root, query, patterns, max_results, SEARCH_TIMEOUT_SECONDS,
-                    fallback_on_error=True,
+                    rg_bin, repo, root, query, patterns, fetch_limit, SEARCH_TIMEOUT_SECONDS,
+                    fallback_on_error=True, limit_i18n=True,
                 )
                 return hits, cut, "rg"
             except subprocess.TimeoutExpired:
@@ -610,13 +656,18 @@ def _search_sync(
                 return [], True, engine
             try:
                 hits, cut = _search_repo_with_git_grep(
-                    git_bin, repo, root, query, patterns, max_results, remaining,
+                    git_bin, repo, root, query, patterns, fetch_limit, remaining, limit_i18n=True,
                 )
                 return hits, cut, "git_grep"
             except (OSError, subprocess.SubprocessError):
                 pass
-        hits, cut = _search_repo_python(repo, root, query, patterns, max_results, deadline)
+        hits, cut = _search_repo_python(repo, root, query, patterns, fetch_limit, deadline, limit_i18n=True)
         return hits, cut, "python"
+
+    def search_one(repo: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, str]:
+        hits, cut, used_engine = scan_one(repo)
+        hits, cut = _rank_search_hits(hits, max_results, cut)
+        return hits, cut, used_engine
 
     if not repos:
         return [], False, engine
@@ -628,12 +679,9 @@ def _search_sync(
 
     quota = max(2, max_results // len(repos))
     matches = [hit for hits, _, _ in scans for hit in hits[:quota]]
-    for hits, _, _ in scans:
-        if len(matches) >= max_results:
-            break
-        matches.extend(hits[quota:quota + max_results - len(matches)])
-    truncated = any(cut for _, cut, _ in scans) or sum(len(hits) for hits, _, _ in scans) > max_results
-    return matches[:max_results], truncated, scans[-1][2]
+    matches.extend(hit for hits, _, _ in scans for hit in hits[quota:])
+    matches, truncated = _rank_search_hits(matches, max_results, any(cut for _, cut, _ in scans))
+    return matches, truncated, scans[-1][2]
 
 
 async def _active_repos(workspace_id: int, repo_id: int | None) -> list[dict[str, Any]]:

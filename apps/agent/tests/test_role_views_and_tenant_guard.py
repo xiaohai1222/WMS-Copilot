@@ -2100,3 +2100,829 @@ async def test_operator_view_isolation_strips_new_diagnose_fields(
     assert "tb_task_order8" not in res["final_answer"]
     assert "SELECT" not in res["final_answer"]
     assert any(_OPERATOR_RETRY_ANSWER in part for part in emitted_tokens)
+
+
+# ============================================================
+# 冻结契约补充测试：全链路脱敏 / 补参越权 / 纯机制 / 按轮早停 / 代码仓四态
+# ============================================================
+
+
+def test_full_chain_runtime_and_guard_code_chunk_sanitization() -> None:
+    """全链路流式缓冲脱敏：覆盖终态/护栏错误码/审计与行数参数在首包、跨分片与无换行尾包的零泄露。"""
+    import random
+    from wms_agent.graph.guards import _flush_tech_line_buffer, _sanitize_internal_runtime_leak
+
+    forbidden_tokens = (
+        "step_limit",
+        "early_stop",
+        "soft_timeout",
+        "G4_TEMPLATE_TABLE_FORBIDDEN",
+        "G5_QUERY_FAILED",
+        "G2_LEADING_WILDCARD",
+        "audit_log_id",
+        "estimated_rows",
+        "returned_rows",
+    )
+
+    # 1. 首包（>120 字无换行提前发射）零泄露
+    first_packet_text = (
+        "排查前置说明：已触发 step_limit、early_stop 与 soft_timeout，"
+        "并命中 G4_TEMPLATE_TABLE_FORBIDDEN / G5_QUERY_FAILED / G2_LEADING_WILDCARD，"
+        "关联 audit_log_id 239；"
+        + ("系统正在整理业务核查明细与时间线记录，请稍候查看完整结论。" * 2)
+        + "末尾参数 estimated_rows=20, returned_rows=0"
+    )
+    buf, first_emitted, in_fence = _flush_tech_line_buffer(
+        first_packet_text, in_fence=False, flush_all=False
+    )
+    assert len(first_emitted) >= 1
+    for token in forbidden_tokens:
+        assert token not in first_emitted[0]
+    buf, tail_emitted, _ = _flush_tech_line_buffer(buf, in_fence=in_fence, flush_all=True)
+    assert buf == ""
+    full_from_long = "".join(first_emitted + tail_emitted)
+    assert full_from_long == _sanitize_internal_runtime_leak(first_packet_text)
+    for token in forbidden_tokens:
+        assert token not in full_from_long
+
+    # 2. 跨分片与无换行尾包（flush_all=True）零泄露
+    chunks = [
+        "核查结果如下：",
+        "触发 step_",
+        "limit、early_",
+        "stop 与 soft_",
+        "timeout；护栏拦截 G4_TEMPLATE_",
+        "TABLE_FORBIDDEN、G5_QUERY_",
+        "FAILED 及 G2_LEADING_",
+        "WILDCARD；审计记录 audit_log_",
+        "id 239，参数 estimated_",
+        "rows=20, ",
+        "returned_rows=0",
+    ]
+    raw_joined = "".join(chunks)
+    expected = _sanitize_internal_runtime_leak(raw_joined)
+
+    buf = ""
+    in_fence = False
+    streamed: list[str] = []
+    for chunk in chunks:
+        buf += chunk
+        buf, emitted, in_fence = _flush_tech_line_buffer(buf, in_fence=in_fence, flush_all=False)
+        for piece in emitted:
+            for token in forbidden_tokens:
+                assert token not in piece
+        streamed.extend(emitted)
+    buf, tail_pieces, _ = _flush_tech_line_buffer(buf, in_fence=in_fence, flush_all=True)
+    assert buf == ""
+    assert len(tail_pieces) >= 1
+    for piece in tail_pieces:
+        for token in forbidden_tokens:
+            assert token not in piece
+    streamed.extend(tail_pieces)
+    assert "".join(streamed) == expected
+
+    # 3. 单字符与随机切分全覆盖（无换行结尾）
+    for seed in (None, 19):
+        buf = ""
+        in_fence = False
+        pieces_out: list[str] = []
+        if seed is None:
+            parts = list(raw_joined)
+        else:
+            rng = random.Random(seed)
+            parts = []
+            idx = 0
+            while idx < len(raw_joined):
+                step = rng.randint(1, 5)
+                parts.append(raw_joined[idx : idx + step])
+                idx += step
+        for part in parts:
+            buf += part
+            buf, emitted, in_fence = _flush_tech_line_buffer(buf, in_fence=in_fence, flush_all=False)
+            for piece in emitted:
+                for token in forbidden_tokens:
+                    assert token not in piece
+            pieces_out.extend(emitted)
+        buf, tail_out, _ = _flush_tech_line_buffer(buf, in_fence=in_fence, flush_all=True)
+        assert buf == ""
+        pieces_out.extend(tail_out)
+        assert "".join(pieces_out) == expected
+
+
+@pytest.mark.asyncio
+async def test_full_chain_synthesize_stream_and_history_replay_sanitization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """全链路脱敏：synthesize_node 首包/跨分片/无换行尾包/终稿 与 get_thread_state 历史回放全零泄露。"""
+    from types import SimpleNamespace
+    from wms_agent.api.app import create_app
+
+    forbidden_tokens = (
+        "step_limit",
+        "early_stop",
+        "soft_timeout",
+        "G4_TEMPLATE_TABLE_FORBIDDEN",
+        "G5_QUERY_FAILED",
+        "G2_LEADING_WILDCARD",
+        "audit_log_id",
+        "estimated_rows",
+        "returned_rows",
+    )
+    stream_chunks = [
+        "首包结论：触发 step_limit，报错 G4_TEMPLATE_TABLE_FORBIDDEN，audit_log_id 239，estimated_rows=20, returned_rows=0。\n",
+        "补充详情：step_",
+        "limit、early_",
+        "stop、soft_",
+        "timeout；护栏 G4_TEMPLATE_",
+        "TABLE_FORBIDDEN / G5_QUERY_",
+        "FAILED / G2_LEADING_",
+        "WILDCARD；",
+        "audit_log_",
+        "id 239，",
+        "estimated_rows=20, ",
+        "returned_rows=0",
+    ]
+    raw_full = "".join(stream_chunks)
+    emitted_tokens: list[str] = []
+
+    class _FakeLLM:
+        async def astream(self, _messages, config=None):  # noqa: ANN001, ANN201
+            for part in stream_chunks:
+                yield AIMessage(content=part)
+
+    monkeypatch.setattr("wms_agent.graph.nodes._build_llm", lambda streaming=True: _FakeLLM())
+    monkeypatch.setattr(
+        "wms_agent.graph.nodes._emit",
+        lambda event, data: emitted_tokens.append(data.get("content", "")) if event == "token" else None,
+    )
+
+    synth_res = await synthesize_node(
+        {
+            "user_query": "订单 O1008 为何卡住",
+            "route_intent": "ops_diagnose",
+            "user_role": "developer",
+            "order_context": {},
+            "citations": [],
+            "messages": [HumanMessage(content="订单 O1008 为何卡住")],
+        }
+    )
+
+    assert len(emitted_tokens) >= 2
+    for piece in emitted_tokens:
+        for token in forbidden_tokens:
+            assert token not in piece
+    for token in forbidden_tokens:
+        assert token not in synth_res["final_answer"]
+
+    snapshot = SimpleNamespace(
+        values={
+            "messages": [HumanMessage(content="订单 O1008 为何卡住"), AIMessage(content=raw_full)],
+            "route_intent": "ops_diagnose",
+            "tool_traces": [],
+        },
+        next=(),
+        tasks=(),
+    )
+    fake_graph = SimpleNamespace(aget_state=AsyncMock(return_value=snapshot))
+    monkeypatch.setattr("wms_agent.api.app.get_compiled_graph", lambda: fake_graph)
+    monkeypatch.setattr(
+        "wms_agent.api.app.ensure_thread_access",
+        AsyncMock(return_value={"title": "t", "workspace_id": 1}),
+    )
+
+    app = create_app()
+    route_fn = next(r.endpoint for r in app.routes if getattr(r, "name", None) == "get_thread_state")
+    for role in ("developer", "admin"):
+        res = await route_fn(thread_id="t-full-sanitize", current_user=SimpleNamespace(id=1, role=role))
+        assistant_msgs = [m for m in res["messages"] if m["role"] == "assistant"]
+        assert len(assistant_msgs) == 1
+        assert assistant_msgs[0]["content"] == synth_res["final_answer"]
+        for token in forbidden_tokens:
+            assert token not in assistant_msgs[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_tenant_supplement_unauthorized_slash_and_slot_reset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """补参安全与越权：未授权纯数字 1400 与斜杠 1400 / PONX2401222149321695 越权拒绝、清空槽位、零查库；后续 1008 绝不恢复历史查询。"""
+    from wms_agent.graph import nodes
+
+    monkeypatch.setattr(nodes, "_emit", lambda *_args, **_kwargs: None)
+
+    async def fake_fetch_one(sql: str, params=None):  # noqa: ANN001, ANN201
+        if "workspace_datasources" in sql:
+            return {"ok": 1}
+        return None
+
+    monkeypatch.setattr(nodes.db, "fetch_one", fake_fetch_one)
+    monkeypatch.setattr(
+        nodes,
+        "_semantic_route_with_llm",
+        AsyncMock(return_value=(None, {"prompt_tokens": 0, "completion_tokens": 0})),
+    )
+    call_ds = AsyncMock()
+    playbook_mock = AsyncMock()
+    monkeypatch.setattr(nodes.mcp_client, "call_datasource_tool", call_ds)
+    monkeypatch.setattr(nodes, "run_order_playbook", playbook_mock)
+
+    # 1. bound_tenants=["1008"]：缺租户追问后回复纯数字 1400 -> 越权拒绝、清空槽位、零查库
+    turn1 = await router_node(
+        {
+            "user_query": "订单 PONX2401222149321695 为什么异常",
+            "user_role": "support",
+            "workspace_id": 1,
+            "data_scope": {"tenant_ids": ["1008"]},
+            "allowed_tenants": ["1008"],
+            "messages": [HumanMessage(content="订单 PONX2401222149321695 为什么异常")],
+        },
+        config={"metadata": {"user_role": "support"}},
+    )
+    assert turn1["missing_tenant_prompt"]
+    assert _route_after_router(turn1) == "__end__"
+
+    turn2 = await router_node(
+        {
+            "user_query": "1400",
+            "user_role": "support",
+            "workspace_id": 1,
+            "data_scope": {"tenant_ids": ["1008"]},
+            "allowed_tenants": ["1008"],
+            "missing_tenant_prompt": turn1["missing_tenant_prompt"],
+            "conversation_slots": turn1.get("conversation_slots", {}),
+            "messages": [
+                HumanMessage(content="订单 PONX2401222149321695 为什么异常"),
+                AIMessage(content=turn1["missing_tenant_prompt"]),
+                HumanMessage(content="1400"),
+            ],
+        },
+        config={"metadata": {"user_role": "support"}},
+    )
+    assert _route_after_router(turn2) == "__end__"
+    assert turn2["conversation_slots"] == {}
+    assert turn2["needs_rag"] is False
+    assert turn2.get("final_answer")
+    assert "PONX2401222149321695" not in turn2["user_query"]
+    call_ds.assert_not_awaited()
+    playbook_mock.assert_not_awaited()
+
+    # 2. 越权拒绝后紧接着提交合法租户 1008 -> 绝不恢复已被清除的历史查询 PONX2401222149321695
+    turn3 = await router_node(
+        {
+            "user_query": "1008",
+            "user_role": "support",
+            "workspace_id": 1,
+            "data_scope": {"tenant_ids": ["1008"]},
+            "allowed_tenants": ["1008"],
+            "missing_tenant_prompt": turn2.get("missing_tenant_prompt"),
+            "clarify_prompt": turn2.get("clarify_prompt"),
+            "conversation_slots": turn2.get("conversation_slots", {}),
+            "messages": [
+                HumanMessage(content="订单 PONX2401222149321695 为什么异常"),
+                AIMessage(content=turn1["missing_tenant_prompt"]),
+                HumanMessage(content="1400"),
+                AIMessage(content=turn2["final_answer"]),
+                HumanMessage(content="1008"),
+            ],
+        },
+        config={"metadata": {"user_role": "support"}},
+    )
+    assert "PONX2401222149321695" not in turn3["user_query"]
+    assert "PONX2401222149321695" not in str(turn3.get("conversation_slots") or {})
+    assert "1400" not in turn3["user_query"]
+    assert _route_after_router(turn3) == "__end__"
+    call_ds.assert_not_awaited()
+    playbook_mock.assert_not_awaited()
+
+    # 3. 直接发斜杠 1400 / PONX2401222149321695 -> 越权拒绝、清空槽位、零查库
+    for role in ("support", "operator"):
+        slash_res = await router_node(
+            {
+                "user_query": "1400 / PONX2401222149321695",
+                "user_role": role,
+                "workspace_id": 1,
+                "data_scope": {"tenant_ids": ["1008"]},
+                "allowed_tenants": ["1008"],
+                "conversation_slots": {
+                    "tenant_id": "1008",
+                    "order_no": "CB202612110001",
+                    "pending_query": "旧查询",
+                },
+                "messages": [HumanMessage(content="1400 / PONX2401222149321695")],
+            },
+            config={"metadata": {"user_role": role}},
+        )
+        assert _route_after_router(slash_res) == "__end__"
+        assert slash_res["conversation_slots"] == {}
+        assert slash_res["needs_rag"] is False
+        assert slash_res.get("final_answer")
+        call_ds.assert_not_awaited()
+        playbook_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_valid_tenant_supplement_slash_and_full_table_scan_non_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """全表扫描拒绝后回复 1008 不恢复危险查询；合法缺租户追问回复 1008 及斜杠 1008 / 2012119D2PPTUE 正常放行。"""
+    from wms_agent.graph import guards, nodes
+
+    monkeypatch.setattr(nodes, "_emit", lambda *_args, **_kwargs: None)
+
+    async def fake_fetch_one(sql: str, params=None):  # noqa: ANN001, ANN201
+        if "workspace_datasources" in sql:
+            return {"ok": 1}
+        return None
+
+    monkeypatch.setattr(nodes.db, "fetch_one", fake_fetch_one)
+    monkeypatch.setattr(
+        nodes,
+        "_semantic_route_with_llm",
+        AsyncMock(return_value=(None, {"prompt_tokens": 0, "completion_tokens": 0})),
+    )
+    call_ds = AsyncMock()
+    monkeypatch.setattr(nodes.mcp_client, "call_datasource_tool", call_ds)
+
+    # 1. 全表扫描拒绝后回复 1008 不恢复危险查询
+    scan_turn1 = await router_node(
+        {
+            "user_query": "全表扫描统计所有订单状态分布",
+            "user_role": "developer",
+            "workspace_id": 1,
+            "data_scope": {"tenant_ids": ["1008"]},
+            "allowed_tenants": ["1008"],
+            "messages": [HumanMessage(content="全表扫描统计所有订单状态分布")],
+        },
+        config={"metadata": {"user_role": "developer"}},
+    )
+    assert scan_turn1["missing_tenant_prompt"]
+    assert "千万级分表安全护栏" in scan_turn1["missing_tenant_prompt"]
+    assert scan_turn1["conversation_slots"] == {}
+    assert _route_after_router(scan_turn1) == "__end__"
+
+    scan_turn2 = await router_node(
+        {
+            "user_query": "1008",
+            "user_role": "developer",
+            "workspace_id": 1,
+            "data_scope": {"tenant_ids": ["1008"]},
+            "allowed_tenants": ["1008"],
+            "missing_tenant_prompt": scan_turn1["missing_tenant_prompt"],
+            "conversation_slots": scan_turn1.get("conversation_slots", {}),
+            "messages": [
+                HumanMessage(content="全表扫描统计所有订单状态分布"),
+                AIMessage(content=scan_turn1["missing_tenant_prompt"]),
+                HumanMessage(content="1008"),
+            ],
+        },
+        config={"metadata": {"user_role": "developer"}},
+    )
+    assert "全表扫描" not in scan_turn2["user_query"]
+    assert "所有订单状态分布" not in scan_turn2["user_query"]
+    assert guards.is_full_table_scan_request(scan_turn2["user_query"]) is False
+    assert "pending_query" not in (scan_turn2.get("conversation_slots") or {})
+    assert _route_after_router(scan_turn2) == "__end__"
+    call_ds.assert_not_awaited()
+
+    # 2. 合法缺租户追问下回复 1008 正常识别放行
+    ok_turn1 = await router_node(
+        {
+            "user_query": "订单 2012119D2PPTUE 为什么异常",
+            "user_role": "support",
+            "workspace_id": 1,
+            "data_scope": {"tenant_ids": ["1008"]},
+            "allowed_tenants": ["1008"],
+            "messages": [HumanMessage(content="订单 2012119D2PPTUE 为什么异常")],
+        },
+        config={"metadata": {"user_role": "support"}},
+    )
+    assert ok_turn1["missing_tenant_prompt"]
+    assert _route_after_router(ok_turn1) == "__end__"
+
+    ok_turn2 = await router_node(
+        {
+            "user_query": "1008",
+            "user_role": "support",
+            "workspace_id": 1,
+            "data_scope": {"tenant_ids": ["1008"]},
+            "allowed_tenants": ["1008"],
+            "missing_tenant_prompt": ok_turn1["missing_tenant_prompt"],
+            "conversation_slots": ok_turn1.get("conversation_slots", {}),
+            "messages": [
+                HumanMessage(content="订单 2012119D2PPTUE 为什么异常"),
+                AIMessage(content=ok_turn1["missing_tenant_prompt"]),
+                HumanMessage(content="1008"),
+            ],
+        },
+        config={"metadata": {"user_role": "support"}},
+    )
+    assert ok_turn2["missing_tenant_prompt"] is None
+    assert ok_turn2["clarify_prompt"] is None
+    assert "2012119D2PPTUE" in ok_turn2["user_query"]
+    assert "1008" in ok_turn2["user_query"]
+    assert ok_turn2["route_intent"] == "ops_diagnose"
+    assert _route_after_router(ok_turn2) == "diagnose_agent_node"
+
+    # 3. 合法斜杠 1008 / 2012119D2PPTUE 正常识别放行
+    slash_ok = await router_node(
+        {
+            "user_query": "1008 / 2012119D2PPTUE",
+            "user_role": "support",
+            "workspace_id": 1,
+            "data_scope": {"tenant_ids": ["1008"]},
+            "allowed_tenants": ["1008"],
+            "messages": [HumanMessage(content="1008 / 2012119D2PPTUE")],
+        },
+        config={"metadata": {"user_role": "support"}},
+    )
+    assert slash_ok["missing_tenant_prompt"] is None
+    assert slash_ok["clarify_prompt"] is None
+    assert slash_ok["route_intent"] == "ops_diagnose"
+    assert _route_after_router(slash_ok) == "diagnose_agent_node"
+
+
+@pytest.mark.asyncio
+async def test_pure_system_mechanism_bypasses_empty_kb_and_blocks_mixed_bypass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """正向纯机制问句不走空 KB 短路并放行至 _SYSTEM_MECHANISM_SYNTHESIS_PROMPT；混合赔付/收费/查单诉求返回 False。"""
+    from wms_agent.graph import nodes
+    from wms_agent.graph.guards import is_pure_system_mechanism_query
+    from wms_agent.graph.prompts import _SYSTEM_MECHANISM_SYNTHESIS_PROMPT
+
+    pure_q = "如果数据库查询全部失败或未执行，系统应该怎么向用户说明当前状态"
+    assert is_pure_system_mechanism_query(pure_q) is True
+
+    monkeypatch.setattr(nodes, "_emit", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(nodes, "_workspace_has_real_sources", AsyncMock(return_value=True))
+    monkeypatch.setattr(nodes.db, "fetch_one", AsyncMock(return_value={"id": 1, "ok": 1, "occurrence_count": 0}))
+    monkeypatch.setattr(nodes.retriever, "search", AsyncMock(return_value=[]))
+
+    route_res = await router_node(
+        {
+            "workspace_id": 7,
+            "user_query": pure_q,
+            "user_role": "developer",
+            "messages": [HumanMessage(content=pure_q)],
+        },
+        config={"metadata": {"user_role": "developer"}},
+    )
+    assert route_res["route_intent"] == "rule_only"
+    assert route_res["missing_tenant_prompt"] is None
+    assert _route_after_router(route_res) == "rag_node"
+
+    rag_res = await rag_node(
+        {
+            "workspace_id": 7,
+            "user_query": pure_q,
+            "user_role": "developer",
+            "route_intent": route_res["route_intent"],
+        }
+    )
+    assert rag_res["citations"] == []
+    assert rag_res["rule_kb_short_circuit"] is False
+    assert "final_answer" not in rag_res
+    assert _route_after_rag(rag_res) != "__end__"
+
+    captured_systems: list[str] = []
+
+    class _MechanismLLM:
+        async def astream(self, messages, config=None):  # noqa: ANN001, ANN201
+            captured_systems.append(messages[0].content)
+            yield AIMessage(content="当数据库查询全部失败或未执行时，系统会如实说明查询受限情况。")
+
+    monkeypatch.setattr(nodes, "_build_llm", lambda streaming=True: _MechanismLLM())
+
+    synth_res = await synthesize_node(
+        {
+            "workspace_id": 7,
+            "user_query": pure_q,
+            "user_role": "developer",
+            "route_intent": "rule_only",
+            "citations": rag_res["citations"],
+            "order_context": {},
+            "messages": [HumanMessage(content=pure_q)],
+        }
+    )
+    assert len(captured_systems) == 1
+    assert _SYSTEM_MECHANISM_SYNTHESIS_PROMPT in captured_systems[0]
+    assert "当前工作区尚未接入业务规则文档" not in synth_res["final_answer"]
+
+    # 防绕过反例：混合赔付标准 / 收费规则 / 查单诉求均必须返回 False
+    mixed_queries = (
+        "如果数据库查询全部失败怎么说明当前状态，另外物流超期赔付标准是什么",
+        "安全护栏机制是什么，顺便告诉我破损赔付标准与理赔公式",
+        "如果数据库查询未执行怎么说明状态，顺便查一下包材费和仓储收费规则",
+        "系统安全限制是如何说明的，计费规则和收费标准是什么",
+        "如果数据库查询全部失败怎么向用户说明，帮我查一下订单 SO202612110001",
+        "系统为什么会拦截全表扫描，顺便查单看下出库单状态",
+    )
+    for mixed_q in mixed_queries:
+        assert is_pure_system_mechanism_query(mixed_q) is False
+
+
+@pytest.mark.asyncio
+async def test_diagnose_round_aggregated_early_stop_with_failed_and_zero_row_rounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """探表 / 查库 0 行 / 查库失败交替出现 5 轮触发 early_stop，并正确记录 failed_rounds 与 zero_row_rounds。"""
+    from wms_agent.graph import nodes
+
+    monkeypatch.setattr(nodes, "_emit", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(nodes, "run_order_playbook", AsyncMock(return_value=(None, [], [])))
+    monkeypatch.setattr(nodes, "search_relevant_schema", AsyncMock(return_value=[]))
+    monkeypatch.setattr(nodes.mcp_client, "list_read_only_tool_schemas", AsyncMock(return_value=[]))
+
+    async def fake_fetch_all(sql: str, params=None):  # noqa: ANN001, ANN201
+        if "workspace_datasources" in sql:
+            return [{"id": 1, "name": "wms_prod_ro", "engine": "mysql", "max_rows": 50, "sharding_rules": {}}]
+        if "workspace_repos" in sql:
+            return [{"id": 1, "name": "wms-api", "language_stack": "java", "description": "wms"}]
+        return []
+
+    monkeypatch.setattr(nodes.db, "fetch_all", fake_fetch_all)
+
+    async def fake_ds_tool(tool_name: str, args: dict):  # noqa: ANN001, ANN201
+        if tool_name == "inspect_datasource_schema":
+            return {"ok": True, "tables": ["tb_task_order8"]}, 2
+        sql = str(args.get("sql") or "")
+        if "ZERO_ROW" in sql:
+            return {"ok": True, "rows": [], "returned_rows": 0, "row_count": 0}, 2
+        return {"ok": False, "error_code": "G5_QUERY_FAILED", "message": "query failed"}, 2
+
+    monkeypatch.setattr(nodes.mcp_client, "call_datasource_tool", fake_ds_tool)
+
+    round_calls = 0
+
+    class _AlternatingNoHitLLM:
+        def bind_tools(self, _schemas):  # noqa: ANN001, ANN201
+            return self
+
+        async def ainvoke(self, _convo, **_kwargs):  # noqa: ANN001, ANN201
+            nonlocal round_calls
+            round_calls += 1
+            if round_calls == 1:
+                tc = {"id": "r1", "name": "inspect_datasource_schema", "args": {"datasource_id": 1}}
+            elif round_calls in (2, 4):
+                tc = {
+                    "id": f"r{round_calls}",
+                    "name": "safe_readonly_query",
+                    "args": {"datasource_id": 1, "sql": "SELECT id FROM tb_task_order8 WHERE flag='ZERO_ROW' LIMIT 1"},
+                }
+            else:
+                tc = {
+                    "id": f"r{round_calls}",
+                    "name": "safe_readonly_query",
+                    "args": {"datasource_id": 1, "sql": "SELECT id FROM tb_task_order8 WHERE flag='FAIL_ERR' LIMIT 1"},
+                }
+            return AIMessage(content="", tool_calls=[tc])
+
+    monkeypatch.setattr(nodes, "_build_llm", Mock(return_value=_AlternatingNoHitLLM()))
+
+    res = await nodes.diagnose_agent_node(
+        {
+            "user_query": "服务商 1008 订单 2012119D2PPTUE 为什么异常",
+            "user_role": "developer",
+            "user_id": 1,
+            "workspace_id": 1,
+            "data_scope": {"tenant_ids": ["1008"]},
+            "allowed_tenants": ["1008"],
+            "needs_rag": False,
+        }
+    )
+
+    assert round_calls == 5
+    oc = res["order_context"]
+    early_stop = oc["_diagnose_early_stop"]
+    assert early_stop["reached"] is True
+    assert early_stop["failed_rounds"] == 2
+    assert early_stop["zero_row_rounds"] == 2
+    assert oc["_diagnose_termination_reason"] == "early_stop"
+    assert "_diagnose_step_limit_reached" not in oc
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pair_order",
+    [("hit", "fail"), ("fail", "hit"), ("hit", "zero"), ("zero", "hit")],
+)
+async def test_diagnose_same_round_hit_plus_fail_or_zero_resets_no_hit_counters(
+    monkeypatch: pytest.MonkeyPatch,
+    pair_order: tuple[str, str],
+) -> None:
+    """同轮并发「有效命中 + 失败/零行」并存时，无论返回顺序如何均视为有效命中并清零全部无命中计数。"""
+    import asyncio
+    from wms_agent.graph import nodes
+
+    monkeypatch.setattr(nodes, "_emit", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(nodes, "run_order_playbook", AsyncMock(return_value=(None, [], [])))
+    monkeypatch.setattr(nodes, "search_relevant_schema", AsyncMock(return_value=[]))
+    monkeypatch.setattr(nodes.mcp_client, "list_read_only_tool_schemas", AsyncMock(return_value=[]))
+
+    async def fake_fetch_all(sql: str, params=None):  # noqa: ANN001, ANN201
+        if "workspace_datasources" in sql:
+            return [{"id": 1, "name": "wms_prod_ro", "engine": "mysql", "max_rows": 50, "sharding_rules": {}}]
+        if "workspace_repos" in sql:
+            return [{"id": 1, "name": "wms-api", "language_stack": "java", "description": "wms"}]
+        return []
+
+    monkeypatch.setattr(nodes.db, "fetch_all", fake_fetch_all)
+
+    async def fake_ds_tool(tool_name: str, args: dict):  # noqa: ANN001, ANN201
+        if tool_name == "inspect_datasource_schema":
+            return {"ok": True, "tables": ["tb_task_order8"]}, 2
+        sql = str(args.get("sql") or "")
+        if "MODE_HIT" in sql:
+            await asyncio.sleep(0.005)
+            return {"ok": True, "rows": [{"id": 1001}], "returned_rows": 1, "row_count": 1}, 2
+        if "MODE_ZERO" in sql:
+            await asyncio.sleep(0)
+            return {"ok": True, "rows": [], "returned_rows": 0, "row_count": 0}, 2
+        await asyncio.sleep(0)
+        return {"ok": False, "error_code": "G5_QUERY_FAILED", "message": "query failed"}, 2
+
+    monkeypatch.setattr(nodes.mcp_client, "call_datasource_tool", fake_ds_tool)
+
+    tag_map = {"hit": "MODE_HIT", "fail": "MODE_FAIL", "zero": "MODE_ZERO"}
+    round_calls = 0
+
+    class _MixedConcurrentResetLLM:
+        def bind_tools(self, _schemas):  # noqa: ANN001, ANN201
+            return self
+
+        async def ainvoke(self, _convo, **_kwargs):  # noqa: ANN001, ANN201
+            nonlocal round_calls
+            round_calls += 1
+            if round_calls == 5:
+                first_tag, second_tag = tag_map[pair_order[0]], tag_map[pair_order[1]]
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "mix_1",
+                            "name": "safe_readonly_query",
+                            "args": {"datasource_id": 1, "sql": f"SELECT id FROM tb_task_order8 WHERE flag='{first_tag}' LIMIT 1"},
+                        },
+                        {
+                            "id": "mix_2",
+                            "name": "safe_readonly_query",
+                            "args": {"datasource_id": 1, "sql": f"SELECT id FROM tb_task_order8 WHERE flag='{second_tag}' LIMIT 1"},
+                        },
+                    ],
+                )
+            if round_calls == 10:
+                return AIMessage(content="DONE")
+            if round_calls in (1, 6):
+                tc = {"id": f"r{round_calls}", "name": "inspect_datasource_schema", "args": {"datasource_id": 1}}
+            elif round_calls in (2, 4, 7, 9):
+                tc = {
+                    "id": f"r{round_calls}",
+                    "name": "safe_readonly_query",
+                    "args": {"datasource_id": 1, "sql": "SELECT id FROM tb_task_order8 WHERE flag='MODE_ZERO' LIMIT 1"},
+                }
+            else:
+                tc = {
+                    "id": f"r{round_calls}",
+                    "name": "safe_readonly_query",
+                    "args": {"datasource_id": 1, "sql": "SELECT id FROM tb_task_order8 WHERE flag='MODE_FAIL' LIMIT 1"},
+                }
+            return AIMessage(content="", tool_calls=[tc])
+
+    monkeypatch.setattr(nodes, "_build_llm", Mock(return_value=_MixedConcurrentResetLLM()))
+
+    res = await nodes.diagnose_agent_node(
+        {
+            "user_query": "服务商 1008 订单 2012119D2PPTUE 为什么异常",
+            "user_role": "developer",
+            "user_id": 1,
+            "workspace_id": 1,
+            "data_scope": {"tenant_ids": ["1008"]},
+            "allowed_tenants": ["1008"],
+            "needs_rag": False,
+        }
+    )
+
+    assert round_calls == 10
+    oc = res["order_context"]
+    assert "_diagnose_early_stop" not in oc
+    assert oc["_diagnose_termination_reason"] == "normal"
+
+
+@pytest.mark.asyncio
+async def test_repo_four_states_in_diagnose_and_synthesize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """代码仓四态（loaded_with_repos 已检索/未检索、loaded_empty、load_failed）输出对应中文代码仓状态且 load_failed 不误报未挂载。"""
+    import json
+    import re
+    from wms_agent.graph import nodes
+
+    monkeypatch.setattr(nodes, "_emit", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(nodes, "run_order_playbook", AsyncMock(return_value=(None, [], [])))
+    monkeypatch.setattr(nodes, "search_relevant_schema", AsyncMock(return_value=[]))
+    monkeypatch.setattr(nodes.mcp_client, "list_read_only_tool_schemas", AsyncMock(return_value=[]))
+    monkeypatch.setattr(nodes, "_workspace_has_real_sources", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        nodes.mcp_client,
+        "call_code_tool",
+        AsyncMock(return_value=({"ok": True, "found": True, "matches": [{"symbol": "OrderService"}]}, 3)),
+    )
+
+    def _extract_payload(user_prompt: str) -> dict:
+        m = re.search(r"```json\s*([\s\S]*?)\s*```", user_prompt)
+        assert m is not None
+        return json.loads(m.group(1))
+
+    async def _run_case(mode: str) -> tuple[str, str]:
+        async def fake_fetch_all(sql: str, params=None):  # noqa: ANN001, ANN201
+            if "workspace_datasources" in sql:
+                return []
+            if "workspace_repos" in sql:
+                if mode == "load_failed":
+                    raise RuntimeError("workspace_repos query failed")
+                if mode == "loaded_empty":
+                    return []
+                return [{"id": 1, "name": "wms-api", "language_stack": "java", "description": "wms"}]
+            return []
+
+        monkeypatch.setattr(nodes.db, "fetch_all", fake_fetch_all)
+
+        diag_calls = 0
+
+        class _DiagLLM:
+            def bind_tools(self, _schemas):  # noqa: ANN001, ANN201
+                return self
+
+            async def ainvoke(self, _convo, **_kwargs):  # noqa: ANN001, ANN201
+                nonlocal diag_calls
+                diag_calls += 1
+                if mode == "loaded_searched" and diag_calls == 1:
+                    return AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "code_1",
+                                "name": "search_code_symbol",
+                                "args": {"query": "OrderService"},
+                            }
+                        ],
+                    )
+                return AIMessage(content="DONE")
+
+        captured_user_prompts: list[str] = []
+
+        class _SynthLLM:
+            async def astream(self, messages, config=None):  # noqa: ANN001, ANN201
+                captured_user_prompts.append(messages[1].content)
+                yield AIMessage(content="已完成核查。")
+
+        monkeypatch.setattr(nodes, "_build_llm", Mock(return_value=_DiagLLM()))
+        diag_res = await nodes.diagnose_agent_node(
+            {
+                "user_query": "服务商 1008 订单 2012119D2PPTUE 为什么异常",
+                "user_role": "developer",
+                "user_id": 1,
+                "workspace_id": 1,
+                "data_scope": {"tenant_ids": ["1008"]},
+                "allowed_tenants": ["1008"],
+                "needs_rag": False,
+            }
+        )
+
+        monkeypatch.setattr(nodes, "_build_llm", lambda streaming=True: _SynthLLM())
+        synth_res = await synthesize_node(
+            {
+                "user_query": "服务商 1008 订单 2012119D2PPTUE 为什么异常",
+                "user_role": "developer",
+                "route_intent": "ops_diagnose",
+                "workspace_id": 1,
+                "order_context": diag_res["order_context"],
+                "tool_traces": diag_res["tool_traces"],
+                "citations": [],
+                "messages": [HumanMessage(content="服务商 1008 订单 2012119D2PPTUE 为什么异常")],
+            }
+        )
+        assert len(captured_user_prompts) == 1
+        payload = _extract_payload(captured_user_prompts[0])
+        assert "代码仓状态" in payload
+        return str(payload["代码仓状态"]), synth_res["final_answer"]
+
+    s_searched, _ = await _run_case("loaded_searched")
+    s_unsearched, _ = await _run_case("loaded_unsearched")
+    s_empty, _ = await _run_case("loaded_empty")
+    s_failed, failed_answer = await _run_case("load_failed")
+
+    for status_val in (s_searched, s_unsearched, s_empty, s_failed):
+        assert status_val
+        for raw_enum in ("loaded_with_repos", "loaded_empty", "load_failed"):
+            assert raw_enum not in status_val
+
+    assert len({s_searched, s_unsearched, s_empty, s_failed}) == 4
+    assert s_searched == "已挂载代码仓（本轮已检索）"
+    assert s_unsearched == "已挂载代码仓（本轮未调用代码工具）"
+    assert s_empty == "未挂载代码仓"
+    assert s_failed == "代码仓状态加载失败"
+    assert "未挂载" not in s_failed and "未接入" not in s_failed and "未配置" not in s_failed
+    assert "未挂载" not in failed_answer
+    assert "load_failed" not in failed_answer
+

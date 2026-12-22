@@ -244,6 +244,7 @@ def is_pure_system_mechanism_query(query: str) -> bool:
     )
     return bool(
         _SYSTEM_MECHANISM_RE.search(query)
+        and not _CODE_FLOW_RULE_EXCLUDE_RE.search(query)
         and not _REAL_ORDER_NO_RE.search(query)
         and not _BUSINESS_ENTITY_RE.search(query)
         and not _DEMO_ENTITY_RE.search(query)
@@ -552,7 +553,7 @@ _TENANT_SUPPLEMENT_ANCHOR_RE = re.compile(
 
 
 def _extract_tenant_supplement(
-    query: str, bound_tenants: list[str] | None = None
+    query: str, bound_tenants: list[str] | None = None, allow_bare_digits: bool = False
 ) -> str | None:
     """在缺租户拦截后的下一轮中提取服务商/租户补充（兼容手滑漏字或纯数字 ID）。"""
     text = query.strip()
@@ -567,6 +568,10 @@ def _extract_tenant_supplement(
     # 量词防护前置到 bound_tenants 之前（避免“1008条规则”被误吞）
     if _TENANT_MEASURE_GUARD_RE.search(text):
         return None
+    if text.isdigit():
+        if allow_bare_digits and re.fullmatch(r"[0-9]{3,6}", text):
+            return f"服务商 {text}"
+        return None
     # 禁用有歧义的裸 `id 1008`
     if re.match(r"^\s*id\s*[:：=]?\s*[A-Za-z0-9_-]+\s*$", text, re.IGNORECASE):
         return None
@@ -580,7 +585,7 @@ def _extract_tenant_supplement(
             tid = (m_exp.group(1) or m_exp.group(2) or "").strip()
             if tid:
                 return f"服务商 {tid}"
-    if bound_tenants:
+    if bound_tenants and not re.match(r"^(?:在\s*)?[0-9]+\s*/", text):
         candidates = sorted(
             {str(t).strip() for t in bound_tenants if str(t or "").strip()},
             key=len,
@@ -599,6 +604,10 @@ def _extract_tenant_supplement(
     return None
 
 
+_SLASH_ORDER_RE = re.compile(
+    r"(?:在\s*)?([0-9]{4,6})\s*/\s*"
+    r"(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*[0-9])([A-Za-z0-9]{8,})"
+)
 _SLOT_ORDER_RE = re.compile(
     r"\b(CB\d{10,}|TT-\d{8}-\d+|ERP-\d{8}-\d+|API-\d{8}-\d+|OMS-\d{8}-\d+)\b",
     re.IGNORECASE,
@@ -627,23 +636,44 @@ def merge_conversation_slots(
     """合并会话级槽位记忆并在补租户或短指代追问时拼回完整查询。"""
     del role
     slots: dict[str, Any] = dict(prev_slots or {})
+    slots.pop("_unauthorized_tenant", None)
     text = (query or "").strip()
     if not text:
         return slots, text
     if (
-        _FOLLOWUP_RESET_RE.search(text)
-        or is_full_table_scan_request(text)
+        is_full_table_scan_request(text)
+        or _FOLLOWUP_RESET_RE.search(text)
         or is_pure_system_mechanism_query(text)
     ):
         return {}, text
 
     # 1. 继承 tenant_id 时若存在 bound_tenants 白名单必须重验，越权绝不继承
+    allowed_lower = {str(t).strip().lower() for t in bound_tenants or [] if str(t or "").strip()}
     if slots.get("tenant_id") and bound_tenants:
-        allowed_lower = {str(t).strip().lower() for t in bound_tenants if str(t or "").strip()}
         if str(slots["tenant_id"]).strip().lower() not in allowed_lower:
             slots.clear()
 
+    pending = str(slots.get("pending_query") or "").strip()
+    if is_full_table_scan_request(pending):
+        slots.clear()
+        pending = ""
+
+    def merged(effective: str) -> tuple[dict[str, Any], str]:
+        if is_full_table_scan_request(effective):
+            return {}, text
+        slots["pending_query"] = effective
+        return slots, effective
+
     # 2. 提取本轮显式实体与租户
+    slash = _SLASH_ORDER_RE.fullmatch(text)
+    if slash:
+        new_tenant, order_no = slash.groups()
+        if bound_tenants and new_tenant not in allowed_lower:
+            return {"_unauthorized_tenant": new_tenant}, text
+        slots.clear()
+        slots.update(tenant_id=new_tenant, order_no=order_no)
+        return merged(f"服务商 {new_tenant} 订单号 {order_no}")
+
     m_order = _SLOT_ORDER_RE.search(text)
     m_track = _SLOT_TRACKING_RE.search(text)
     m_sku = _SLOT_SKU_RE.search(text)
@@ -658,7 +688,11 @@ def merge_conversation_slots(
     if m_sku:
         slots["sku"] = m_sku.group(1)
 
-    sup_text = _extract_tenant_supplement(text, bound_tenants)
+    sup_text = _extract_tenant_supplement(
+        text, bound_tenants, allow_bare_digits=bool(missing_tenant_prompt_active and pending)
+    )
+    if text.isdigit() and not sup_text:
+        return slots, text
     new_tenant: str | None = None
     if sup_text and sup_text.startswith("服务商 "):
         new_tenant = sup_text[len("服务商 "):].strip()
@@ -672,12 +706,9 @@ def merge_conversation_slots(
             new_tenant = (m_exp.group(1) or m_exp.group(2) or "").strip() or None
 
     if new_tenant:
-        if bound_tenants:
-            allowed_lower = {str(t).strip().lower() for t in bound_tenants if str(t or "").strip()}
-            if new_tenant.lower() in allowed_lower:
-                slots["tenant_id"] = new_tenant
-        else:
-            slots["tenant_id"] = new_tenant
+        if bound_tenants and new_tenant.lower() not in allowed_lower:
+            return {"_unauthorized_tenant": new_tenant}, text
+        slots["tenant_id"] = new_tenant
 
     # 3. 补租户或短指代追问判断
     is_tenant_sup = bool(missing_tenant_prompt_active and sup_text)
@@ -692,12 +723,10 @@ def merge_conversation_slots(
     )
 
     if is_tenant_sup:
-        pending = str(slots.get("pending_query") or "").strip()
         effective = f"{pending}（补充：{sup_text}）" if pending else sup_text
         if not has_new_entity and slots.get("order_no") and str(slots["order_no"]) not in effective:
             effective = f"{effective} {slots['order_no']}".strip()
-        slots["pending_query"] = effective
-        return slots, effective
+        return merged(effective)
 
     if is_short_ref and (slots.get("order_no") or slots.get("sku") or slots.get("tracking_no") or slots.get("tenant_id")):
         parts: list[str] = []
@@ -708,9 +737,7 @@ def merge_conversation_slots(
             if val and str(val) not in text:
                 parts.append(str(val))
         parts.append(text)
-        effective = " ".join(parts).strip()
-        slots["pending_query"] = effective
-        return slots, effective
+        return merged(" ".join(parts).strip())
 
     # 4. 切到公用/规则话题时清空 pending_query；否则新实体或 ops 查询更新 pending_query
     if detect_route_intent(text) == "rule_only" and not is_tenant_sup and not is_short_ref:
@@ -773,6 +800,7 @@ def _hide_operator_technical_details(
     for phrase, replacement in _OPERATOR_SYSTEM_PHRASES:
         cleaned = cleaned.replace(phrase, replacement)
 
+    cleaned = _sanitize_internal_runtime_line(cleaned)
     cleaned = _CODE_PATH_RE.sub("业务规则", cleaned)
     cleaned = _TB_NAME_RE.sub("业务数据", cleaned)
     cleaned = _ERROR_CODE_RE.sub("系统处理受限", cleaned)
@@ -907,6 +935,26 @@ _INTERNAL_STEP_PARAM_RE = re.compile(
     re.IGNORECASE,
 )
 _TECH_SAFE_BREAK_CHARS = frozenset("。！？；，、.!?;,")
+_RUNTIME_LABELS = {
+    "step_limit": "步数上限",
+    "early_stop": "提前收口",
+    "soft_timeout": "超时收口",
+    "G2_SELECT_STAR": "查询列需明确指定",
+    "G2_LIMIT_EXCEEDED": "查询条数超限",
+    "G2_LEADING_WILDCARD": "禁止前导通配符查询",
+    "G3_EXPLAIN_FAILED": "执行计划校验未通过",
+    "G4_TEMPLATE_TABLE_FORBIDDEN": "禁止直接查询分表母表",
+    "G4_SHARD_TABLE_NOT_FOUND": "目标分表不存在",
+    "G5_QUERY_FAILED": "数据库查询未成功",
+    "G5_QUERY_TIMEOUT": "查询超时已安全终止",
+    "G7_SCOPE_DENIED": "数据访问权限受限",
+}
+_RUNTIME_VALUE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:step_limit|early_stop|soft_timeout|G[1-8]_[A-Z0-9_]+)(?![A-Za-z0-9_])"
+)
+_AUDIT_ID = r"(?<![A-Za-z0-9_])`?audit_log_id`?[ \t]*[:：=]?[ \t]*`?\d+`?"
+_AUDIT_ID_RE = re.compile(rf"[（(][ \t]*{_AUDIT_ID}[ \t]*[)）]|{_AUDIT_ID}", re.IGNORECASE)
+_ROW_STATS_RE = re.compile(r"(?<![A-Za-z0-9_])(estimated_rows|returned_rows)[ \t]*=[ \t]*\d+")
 
 
 def _replace_datasource_status_ctx(match: re.Match[str]) -> str:
@@ -921,16 +969,23 @@ def _sanitize_internal_runtime_line(line: str) -> str:
     """对单行非围栏正文执行内部运行态字段与状态值脱敏。"""
     cleaned = _DATASOURCE_STATUS_CTX_RE.sub(_replace_datasource_status_ctx, line)
     cleaned = _DATASOURCE_STATUS_KEY_RE.sub("数据库查询状态", cleaned)
-    cleaned = _INTERNAL_RUNTIME_FIELD_RE.sub("内部状态", cleaned)
+    cleaned = _sanitize_fenced_fields(cleaned)
     return _INTERNAL_STEP_PARAM_RE.sub("排查状态", cleaned)
 
 
 def _sanitize_fenced_fields(text: str) -> str:
-    return _INTERNAL_RUNTIME_FIELD_RE.sub("内部状态", text)
+    cleaned = _INTERNAL_RUNTIME_FIELD_RE.sub("内部状态", text)
+    cleaned = _RUNTIME_VALUE_RE.sub(
+        lambda m: _RUNTIME_LABELS.get(m.group(), "安全护栏已拦截"), cleaned
+    )
+    cleaned = _ROW_STATS_RE.sub(
+        lambda m: "预估行数" if m[1] == "estimated_rows" else "实际返回行数", cleaned
+    )
+    return _AUDIT_ID_RE.sub("", cleaned)
 
 
 def _sanitize_internal_runtime_leak(text: str) -> str:
-    """整段文本脱敏，代码围栏内仅隐藏内部字段名。"""
+    """整段文本脱敏，围栏内保留代码语义并清洗内部运行信息。"""
     if not text:
         return text
     in_fence = False
@@ -945,6 +1000,16 @@ def _sanitize_internal_runtime_leak(text: str) -> str:
         safe_body = _sanitize_fenced_fields(body) if in_fence else _sanitize_internal_runtime_line(body)
         out.append(safe_body + ending)
     return "".join(out)
+
+
+def _split_runtime_buffer(buf: str) -> tuple[str, str]:
+    """只在安全标点后提前发出正文，保留末尾至少 64 字符。"""
+    if len(buf) > 120 and not (buf.count("`") % 2 or buf.lstrip().startswith("`")):
+        search_end = len(buf) - 64
+        for idx in range(search_end - 1, -1, -1):
+            if buf[idx] in _TECH_SAFE_BREAK_CHARS:
+                return buf[:idx + 1], buf[idx + 1:]
+    return "", buf
 
 
 def _flush_tech_line_buffer(
@@ -964,17 +1029,10 @@ def _flush_tech_line_buffer(
         safe_line = _sanitize_fenced_fields(line) if in_fence else _sanitize_internal_runtime_line(line)
         emitted.append(safe_line + "\n")
 
-    if len(buf) > 120 and not flush_all:
-        if not (in_fence or buf.count("`") % 2 == 1 or buf.lstrip().startswith("`")):
-            search_end = len(buf) - 64
-            split_idx = -1
-            for idx in range(search_end - 1, -1, -1):
-                if buf[idx] in _TECH_SAFE_BREAK_CHARS:
-                    split_idx = idx
-                    break
-            if split_idx >= 0:
-                head, buf = buf[: split_idx + 1], buf[split_idx + 1 :]
-                emitted.append(_sanitize_internal_runtime_line(head))
+    if not in_fence and not flush_all:
+        head, buf = _split_runtime_buffer(buf)
+        if head:
+            emitted.append(_sanitize_internal_runtime_line(head))
 
     if flush_all and buf:
         if buf.strip().startswith("```"):
@@ -1040,20 +1098,33 @@ def _flush_support_line_buffer(
     in_fence: bool = False,
     flush_all: bool = False,
 ) -> tuple[str, list[str], bool, bool]:
-    """客服流式完整行级缓冲脱敏。"""
+    """客服流式脱敏，标题、围栏、SQL 和凭证按完整行处理。"""
     if not allow_handoff:
-        remaining, emitted = _flush_operator_line_buffer(
-            buf, state, flush_all=flush_all, is_operator=False
-        )
-        return remaining, emitted, False, False
+        in_handoff = in_fence = False
+
+    def clean(line: str) -> str:
+        nonlocal in_handoff, in_fence
+        if not allow_handoff:
+            return _hide_operator_technical_details(line, state, is_operator=False)
+        safe, in_handoff, in_fence = _step_support_line(line, state, in_handoff, in_fence)
+        return safe
+
     emitted: list[str] = []
     while "\n" in buf:
         line, buf = buf.split("\n", 1)
-        safe, in_handoff, in_fence = _step_support_line(line, state, in_handoff, in_fence)
-        emitted.append(safe + "\n")
+        emitted.append(clean(line) + "\n")
     if flush_all and buf:
-        safe, in_handoff, in_fence = _step_support_line(buf, state, in_handoff, in_fence)
-        emitted.append(safe)
+        emitted.append(clean(buf))
         buf = ""
+    elif not in_fence and len(buf) > 120 and not buf.lstrip().startswith("#"):
+        head, tail = _split_runtime_buffer(buf)
+        if (
+            head and head[-1] != "." and not tail.lstrip().startswith(("#", "```"))
+            and not re.search(r"\bSELECT\b", head, re.IGNORECASE)
+            and not _SQL_ANSWER_RE.search(head)
+            and not _SENSITIVE_CREDENTIAL_RE.search(head)
+        ):
+            emitted.append(clean(head))
+            buf = tail
     return buf, emitted, in_handoff, in_fence
 

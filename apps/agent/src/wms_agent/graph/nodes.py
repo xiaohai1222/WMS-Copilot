@@ -56,6 +56,7 @@ from wms_agent.graph.guards import (
     enforce_route_permissions,
     is_code_flow_query,
     is_followup_live_query,
+    is_pure_system_mechanism_query,
     merge_conversation_slots,
     should_bypass_l1_short_circuit,
 )
@@ -74,6 +75,7 @@ from wms_agent.graph.prompts import (
     _SYNTHESIS_COMMON_BASE,
     _SYNTHESIS_EVIDENCE_RULE,
     _SYNTHESIZE_SYSTEM_PROMPT,
+    _SYSTEM_MECHANISM_SYNTHESIS_PROMPT,
     _TECHNICAL_SYNTHESIS_RULE,
 )
 from wms_agent.mcp_client import (
@@ -514,6 +516,44 @@ async def router_node(
         role,
         bool(state.get("missing_tenant_prompt")),
     )
+    unauthorized_tenant = next_slots.pop("_unauthorized_tenant", None)
+    if unauthorized_tenant:
+        next_slots.clear()
+        allowed_text = (
+            "、".join(f"`{t}`" for t in bound_tenants) if bound_tenants else "已授权范围"
+        )
+        reject_msg = (
+            f"当前账号无权查询服务商/租户 `{unauthorized_tenant}` 的数据，已按租户隔离策略拦截。"
+            f"请仅使用已授权服务商（{allowed_text}）重试。"
+        )
+        _emit(
+            "node_status",
+            {"node": "router_node", "status": "done", "label": "已拦截未授权租户访问"},
+        )
+        _emit("token", {"content": reject_msg})
+        return {
+            "user_query": query,
+            "final_answer": reject_msg,
+            "messages": [AIMessage(content=reject_msg)],
+            "clarify_prompt": reject_msg,
+            "missing_tenant_prompt": None,
+            "diagnose_mode": "full",
+            "route_intent": "rule_only",
+            "route_decision": {
+                "route": "clarify",
+                "source": "tenant_guard",
+                "confidence": 1.0,
+                "reason": "未授权租户越权拦截",
+            },
+            "wants_ticket_action": False,
+            "needs_rag": False,
+            "rule_kb_short_circuit": False,
+            "conversation_slots": {},
+            "order_context": {},
+            "pending_action": None,
+            "approval_decision": None,
+            "execution_result": None,
+        }
 
     if is_followup_live_query(query):
         prev_query = _prev_human_query(state.get("messages"), current_query=query)
@@ -752,6 +792,8 @@ def _estimate_diagnose_max_steps(
     if role == "operator":
         return 4
     if role == "support":
+        if has_datasources and _REAL_ORDER_NO_RE.search(q):
+            return 6
         return 5
     if role in ("admin", "developer"):
         return 6
@@ -830,29 +872,36 @@ async def diagnose_agent_node(
                 if "demo" not in str(v.get("name") or "").lower()
             }
     repos: dict[int, dict[str, Any]] = {}
+    workspace_repos_state = "loaded_empty"
     if can_internal_code_read and workspace_id is not None:
-        repo_rows = await db.fetch_all(
-            """
-            SELECT id, name, language_stack, COALESCE(index_meta->>'description', '') AS description
-            FROM workspace_repos
-            WHERE workspace_id = %s AND is_active = TRUE
-            ORDER BY id
-            """,
-            (workspace_id,),
-        )
-        repos = {
-            int(row["id"]): {
-                "id": int(row["id"]),
-                "name": row["name"],
-                "language_stack": row.get("language_stack") or "auto",
-                "description": str(
-                    row.get("description")
-                    if row.get("description") is not None
-                    else ((row.get("index_meta") or {}).get("description") or "")
-                ),
+        try:
+            repo_rows = await db.fetch_all(
+                """
+                SELECT id, name, language_stack, COALESCE(index_meta->>'description', '') AS description
+                FROM workspace_repos
+                WHERE workspace_id = %s AND is_active = TRUE
+                ORDER BY id
+                """,
+                (workspace_id,),
+            )
+            repos = {
+                int(row["id"]): {
+                    "id": int(row["id"]),
+                    "name": row["name"],
+                    "language_stack": row.get("language_stack") or "auto",
+                    "description": str(
+                        row.get("description")
+                        if row.get("description") is not None
+                        else ((row.get("index_meta") or {}).get("description") or "")
+                    ),
+                }
+                for row in repo_rows
             }
-            for row in repo_rows
-        }
+            workspace_repos_state = "loaded_with_repos" if repos else "loaded_empty"
+        except Exception:
+            logger.warning("查询工作区代码仓失败，标记为 load_failed", exc_info=True)
+            repos = {}
+            workspace_repos_state = "load_failed"
     system_prompt = _DIAGNOSE_SYSTEM_PROMPT
     if datasources:
         datasources_for_prompt = [
@@ -879,7 +928,7 @@ async def diagnose_agent_node(
             "大文本报文只选必要字段，或用 LEFT(col, 800) 截断，严禁用 SELECT * 拉取巨型报文。"
             "优先从日志库核对外部请求入参与执行步骤，用真实数据缩小分支范围，再读对应源码。"
             "\n【真实单号查证优先级】真实业务单号（非 CB2026.../YT.../SKU-WH- 等 Demo 单号）严禁先调用内置 Demo 工具，"
-            "直接查已启用的真实业务数据源；查主订单表返回 0 条时，必须第二步排查 wms_log 日志库对应分表或历史归档表，"
+            "直接查已启用的真实业务数据源；主订单表返回 0 条时，第二步必须优先查 `wms-log` 日志库对应分表（如 `tb_ordertask_log{supplierId % 100}`），再按需查历史归档表，避免在历史表母表或未知字段上空耗步数，"
             "绝不可未查日志表就直接下结论“订单不存在”，更不可在没查明真实表/日志前盲目去代码仓搜无关中文词；"
             "研发/技术角色明确要求“结合代码仓定位方法分支”时，查完日志/库表拿到事实后，应继续按代码定位规则"
             "调用代码工具定位真实方法分支，不要查完日志就直接 DONE。"
@@ -940,8 +989,10 @@ async def diagnose_agent_node(
         "_diagnose_early_stop",
         "_diagnose_step_limit_reached",
         "_diagnose_termination_reason",
+        "_workspace_repos_state",
     ):
         order_context.pop(_stale_key, None)
+    order_context["_workspace_repos_state"] = workspace_repos_state
     if "code_evidences" in order_context:
         order_context["code_evidences"] = list(order_context["code_evidences"])
     if order_context.get("datasource_evidences") is not None:
@@ -1077,7 +1128,11 @@ async def diagnose_agent_node(
     sql_repair_count = 0
     consecutive_empty_code_searches = 0
     consecutive_schema_only_rounds = 0
+    consecutive_no_hit_rounds = 0
+    failed_rounds = 0
+    zero_row_rounds = 0
     schema_steer_reminded = False
+    no_hit_steer_reminded = False
     last_had_tool_calls = False
     for _step in range(max_steps):
         remaining = soft_deadline - time.monotonic()
@@ -1192,7 +1247,9 @@ async def diagnose_agent_node(
 
         # 3. 严格按原始 tool_calls 顺序回发 tool_end、记录轨迹并追加 ToolMessage
         round_has_schema = False
-        round_has_progress = False
+        round_has_effective_hit = False
+        round_has_query_failed = False
+        round_has_query_zero_rows = False
         for (call_id, tool_name, tool_args), (summary, duration_ms) in zip(
             prepared_calls, results, strict=True
         ):
@@ -1234,21 +1291,17 @@ async def diagnose_agent_node(
                 )
             if tool_name == "inspect_datasource_schema":
                 round_has_schema = True
-            else:
-                if tool_name == "safe_readonly_query":
-                    if isinstance(summary, dict) and summary.get("ok") is True:
-                        round_has_progress = True
-                elif tool_name in CODE_READ_TOOLS:
-                    if (
-                        isinstance(summary, dict)
-                        and summary.get("ok") is not False
-                        and summary.get("found") is not False
-                        and not (
-                            isinstance(summary.get("matches"), list)
-                            and not summary.get("matches")
-                        )
-                    ):
-                        round_has_progress = True
+            elif tool_name == "safe_readonly_query":
+                if isinstance(summary, dict) and summary.get("ok") is True:
+                    if _safe_query_row_count(summary) > 0:
+                        round_has_effective_hit = True
+                    else:
+                        round_has_query_zero_rows = True
+                else:
+                    round_has_query_failed = True
+            elif tool_name in CODE_READ_TOOLS:
+                if _is_effective_code_hit(summary):
+                    round_has_effective_hit = True
 
             tool_content = _compact_tool_message(summary)
             if (
@@ -1310,14 +1363,24 @@ async def diagnose_agent_node(
                 )
             )
 
-        if round_has_progress:
+        if round_has_effective_hit:
+            consecutive_no_hit_rounds = 0
             consecutive_schema_only_rounds = 0
+            failed_rounds = 0
+            zero_row_rounds = 0
             schema_steer_reminded = False
-        elif round_has_schema and not round_has_progress:
-            consecutive_schema_only_rounds += 1
+            no_hit_steer_reminded = False
         else:
-            consecutive_schema_only_rounds = 0
-            schema_steer_reminded = False
+            consecutive_no_hit_rounds += 1
+            if round_has_query_failed:
+                failed_rounds += 1
+            if round_has_query_zero_rows:
+                zero_row_rounds += 1
+            if round_has_schema:
+                consecutive_schema_only_rounds += 1
+            else:
+                consecutive_schema_only_rounds = 0
+                schema_steer_reminded = False
 
         if consecutive_schema_only_rounds == 2 and not schema_steer_reminded:
             schema_steer_reminded = True
@@ -1330,12 +1393,31 @@ async def diagnose_agent_node(
                     )
                 )
             )
+        if consecutive_no_hit_rounds == 3 and not no_hit_steer_reminded:
+            no_hit_steer_reminded = True
+            convo.append(
+                HumanMessage(
+                    content=(
+                        f"【系统转向引导】已连续 {consecutive_no_hit_rounds} 轮未获得有效业务数据或代码命中"
+                        f"（其中查询失败 {failed_rounds} 轮、查询返回 0 行 {zero_row_rounds} 轮）。"
+                        "请切换未排查的日志分表、归档线索或准确代码入口；"
+                        "若已穷尽当前可查线索或受护栏限制无法继续，请直接回复 `DONE` 收口，避免空转。"
+                    )
+                )
+            )
 
-        if consecutive_schema_only_rounds >= 4:
+        if consecutive_schema_only_rounds >= 4 or consecutive_no_hit_rounds >= 5:
+            early_stop_reason = (
+                "consecutive_schema_only"
+                if consecutive_schema_only_rounds >= 4
+                else "consecutive_no_hit"
+            )
             order_context["_diagnose_early_stop"] = {
                 "reached": True,
-                "reason": "consecutive_schema_only",
-                "rounds": consecutive_schema_only_rounds,
+                "reason": early_stop_reason,
+                "no_hit_rounds": consecutive_no_hit_rounds,
+                "failed_rounds": failed_rounds,
+                "zero_row_rounds": zero_row_rounds,
                 "collected_tools": len(tool_traces),
             }
             if soft_timed_out:
@@ -1469,7 +1551,18 @@ async def rag_node(
     config: RunnableConfig = {},
 ) -> dict[str, Any]:
     mode_raw = state.get("retrieval_mode") or "hybrid_rerank"
+    is_system_mechanism_q = is_pure_system_mechanism_query(str(state.get("user_query") or ""))
     if await _workspace_has_real_sources(state.get("workspace_id")):
+        if is_system_mechanism_q:
+            _emit(
+                "node_status",
+                {
+                    "node": "rag_node",
+                    "status": "done",
+                    "label": "识别为平台内置机制说明，跳过私有规则库检索",
+                },
+            )
+            return {"citations": [], "rule_kb_short_circuit": False}
         _emit(
             "node_status",
             {"node": "rag_node", "status": "done", "label": "本工作区尚未接入规则文档"},
@@ -2030,6 +2123,109 @@ def _build_degraded_answer(
     return "\n".join(lines)
 
 
+_INTERNAL_ORDER_CONTEXT_KEYS: tuple[str, ...] = (
+    "_diagnose_step_limit_reached",
+    "_diagnose_soft_timeout",
+    "_diagnose_early_stop",
+    "_diagnose_termination_reason",
+    "_workspace_repos_state",
+)
+
+_GUARDRAIL_ERROR_CODE_ZH: dict[str, str] = {
+    "G1_INVALID_DSN": "数据源连接配置无效或不可用",
+    "G1_DATASOURCE_UNAVAILABLE": "数据源未启用或不可用",
+    "G1_POOL_SATURATED": "数据源连接繁忙，请稍后重试",
+    "G1_CONNECTION_FAILED": "数据源连接失败",
+    "G2_NON_SELECT": "查询结构不合法，仅允许安全只读查询",
+    "G2_MULTI_STATEMENT": "不允许一次执行多条查询语句",
+    "G2_SELECT_STAR": "禁止使用通配符全列查询，请显式指定必要字段",
+    "G2_LEADING_WILDCARD": "禁止使用前导通配符模糊匹配",
+    "G2_UNCONSTRAINED_JOIN": "关联查询缺少有效关联条件",
+    "G2_MISSING_OR_TRIVIAL_WHERE": "查询缺少有效过滤条件",
+    "G2_SENSITIVE_COLUMN_FORBIDDEN": "禁止访问敏感凭证列",
+    "G2_LIMIT_EXCEEDED": "返回条数限制缺失或超出数据源上限",
+    "G2_SCOPE_REQUIRED": "查询未限定账号授权范围",
+    "G3_EXPLAIN_FAILED": "无法生成或读取查询执行计划",
+    "G3_EXPLAIN_HIGH_COST": "查询估算扫描行数过高，已被护栏拦截",
+    "G3_EXPLAIN_FULL_SCAN": "检测到高风险全表或全索引扫描，已被护栏拦截",
+    "G3_EXPLAIN_TEMP_TABLE": "查询触发大规模临时表操作，已被护栏拦截",
+    "G4_SHARD_ROUTING_REQUIRED": "分表查询未限定分片键或时间范围",
+    "G4_TOO_MANY_SHARDS": "单次查询涉及过多物理分表",
+    "G4_SHARD_TABLE_NOT_FOUND": "目标物理分表不存在",
+    "G4_TEMPLATE_TABLE_FORBIDDEN": "禁止直接查询未指定分表后缀的模板母表",
+    "G5_RESULT_TOO_LARGE": "查询返回数据体积超出上限",
+    "G5_QUERY_TIMEOUT": "查询执行超时，已安全终止",
+    "G5_QUERY_FAILED": "数据库查询执行失败",
+    "G6_TURN_BUDGET_EXCEEDED": "本轮自动查询次数或耗时已达上限",
+    "G7_PROBE_FAILED": "数据源连通性或权限检查失败",
+    "G7_SCHEMA_FAILED": "表结构读取失败",
+    "G7_SCOPE_DENIED": "无权访问目标数据范围",
+    "G8_AUDIT_UNAVAILABLE": "查询审计服务暂不可用，已安全拦截",
+    "TENANT_ACCESS_DENIED": "无权访问目标租户数据",
+    "PERMISSION_DENIED": "权限不足，查询被拒绝",
+    "TOOL_EXECUTION_ERROR": "查询工具执行异常",
+    "EMPTY_SEARCH_SWITCH_REQUIRED": "连续多次搜索无命中，已提示切换检索维度",
+}
+
+
+def _safe_query_row_count(summary: dict[str, Any]) -> int:
+    """读取只读查询返回行数（兼容 returned_rows 或 rows）。"""
+    returned = summary.get("returned_rows")
+    if isinstance(returned, int) and not isinstance(returned, bool) and returned > 0:
+        return returned
+    rows = summary.get("rows")
+    if isinstance(rows, list):
+        return len(rows)
+    return 0
+
+
+def _is_effective_code_hit(summary: Any) -> bool:
+    """判断代码工具返回是否为有效非空命中。"""
+    if not isinstance(summary, dict):
+        return False
+    if summary.get("ok") is False or summary.get("found") is False:
+        return False
+    if summary.get("matches") or summary.get("definitions"):
+        return True
+    content = summary.get("content")
+    if isinstance(content, str):
+        return bool(content.strip())
+    return bool(content)
+
+
+def _sanitize_query_summary_for_llm(summary: Any) -> Any:
+    """浅拷贝清洗查询摘要：剥离 audit_log_id 并将 error_code 映射为中文说明。"""
+    if not isinstance(summary, dict):
+        return summary
+    cleaned = dict(summary)
+    cleaned.pop("audit_log_id", None)
+    raw_code = cleaned.get("error_code")
+    if isinstance(raw_code, str) and raw_code.strip():
+        code_upper = raw_code.strip().upper()
+        zh_reason = _GUARDRAIL_ERROR_CODE_ZH.get(code_upper)
+        if zh_reason:
+            cleaned["error_code"] = zh_reason
+        elif re.fullmatch(r"G[1-8]_[A-Z0-9_]+", code_upper):
+            cleaned["error_code"] = "安全护栏拦截或查询受限"
+    return cleaned
+
+
+def _sanitize_evidence_list_for_llm(raw_evidences: list[Any]) -> list[Any]:
+    """浅拷贝清洗数据源证据列表中的摘要副本。"""
+    cleaned_evidences: list[Any] = []
+    for ev in raw_evidences:
+        if isinstance(ev, dict):
+            ev_copy = dict(ev)
+            if isinstance(ev_copy.get("summary"), dict):
+                ev_copy["summary"] = _sanitize_query_summary_for_llm(ev_copy["summary"])
+            elif "audit_log_id" in ev_copy or "error_code" in ev_copy:
+                ev_copy = _sanitize_query_summary_for_llm(ev_copy)
+            cleaned_evidences.append(ev_copy)
+        else:
+            cleaned_evidences.append(ev)
+    return cleaned_evidences
+
+
 async def synthesize_node(
     state: AgentState,
     config: RunnableConfig = {},
@@ -2043,7 +2239,12 @@ async def synthesize_node(
     operator_view = role == "operator"
     support_view = role == "support"
     tech_view = role in ("admin", "developer")
-    if support_view:
+    if not (support_view or tech_view):
+        operator_view = True
+    is_system_mechanism_q = is_pure_system_mechanism_query(str(state.get("user_query") or ""))
+    if is_system_mechanism_q:
+        system_prompt = _SYSTEM_MECHANISM_SYNTHESIS_PROMPT
+    elif support_view:
         system_prompt = _SYNTHESIZE_SYSTEM_PROMPT + _SUPPORT_SYNTHESIS_RULE
     elif tech_view:
         # 研发/管理员：只拼公共底座 + 技术视角，彻底避开客服/运营互斥指令
@@ -2056,7 +2257,8 @@ async def synthesize_node(
         system_prompt = _SYNTHESIS_COMMON_BASE + _OPERATOR_SYNTHESIS_RULE
     citations = state.get("citations") or []
     if (
-        state.get("route_intent") == "rule_only"
+        not is_system_mechanism_q
+        and state.get("route_intent") == "rule_only"
         and not citations
         and await _workspace_has_real_sources(state.get("workspace_id"))
     ):
@@ -2091,10 +2293,7 @@ async def synthesize_node(
             and name not in (
                 "datasource_evidences",
                 "code_evidences",
-                "_diagnose_step_limit_reached",
-                "_diagnose_soft_timeout",
-                "_diagnose_early_stop",
-                "_diagnose_termination_reason",
+                *_INTERNAL_ORDER_CONTEXT_KEYS,
                 "playbook_result",
             )
         }
@@ -2135,6 +2334,28 @@ async def synthesize_node(
                     cleaned_rules.append(sanitized_entry)
             if cleaned_rules:
                 tool_facts["业务规则说明"] = cleaned_rules
+    else:
+        tool_facts = {
+            name: value
+            for name, value in order_context.items()
+            if name not in _INTERNAL_ORDER_CONTEXT_KEYS
+        }
+        if isinstance(tool_facts.get("safe_readonly_query"), dict):
+            tool_facts["safe_readonly_query"] = _sanitize_query_summary_for_llm(
+                tool_facts["safe_readonly_query"]
+            )
+        raw_ds_evidences = tool_facts.get("datasource_evidences")
+        if isinstance(raw_ds_evidences, list):
+            tool_facts["datasource_evidences"] = _sanitize_evidence_list_for_llm(
+                raw_ds_evidences
+            )
+        raw_playbook = tool_facts.get("playbook_result")
+        if isinstance(raw_playbook, dict) and isinstance(raw_playbook.get("evidence"), list):
+            playbook_copy = dict(raw_playbook)
+            playbook_copy["evidence"] = _sanitize_evidence_list_for_llm(
+                raw_playbook["evidence"]
+            )
+            tool_facts["playbook_result"] = playbook_copy
     ds_evidences = [
         ev for ev in (order_context.get("datasource_evidences") or [])
         if isinstance(ev, dict) and isinstance(ev.get("summary"), dict)
@@ -2166,6 +2387,16 @@ async def synthesize_node(
     else:
         termination_reason = "normal"
 
+    repos_state = order_context.get("_workspace_repos_state")
+    if repos_state == "load_failed":
+        repo_status_zh = "代码仓状态加载失败"
+    elif repos_state == "loaded_with_repos" and bool(order_context.get("code_evidences")):
+        repo_status_zh = "已挂载代码仓（本轮已检索）"
+    elif repos_state == "loaded_with_repos":
+        repo_status_zh = "已挂载代码仓（本轮未调用代码工具）"
+    else:
+        repo_status_zh = "未挂载代码仓"
+
     evidence_payload: dict[str, Any] = {
         "user_query": state["user_query"],
         "route_intent": state.get("route_intent"),
@@ -2177,6 +2408,7 @@ async def synthesize_node(
             "ok": "正常",
         }.get(datasource_query_status, datasource_query_status),
         "排查终止状态": termination_status_map[termination_reason],
+        "代码仓状态": repo_status_zh,
         "mcp_tool_facts": tool_facts,
         "approval_decision": state.get("approval_decision"),
         "ticket_execution_result": state.get("execution_result"),
@@ -2187,10 +2419,22 @@ async def synthesize_node(
             "严禁归因为单号或服务商编号录入有误。"
         )
     if termination_reason == "early_stop":
-        early_stop_notice = (
-            "本轮因连续探查表结构未定位到目标业务数据而主动提前收口，"
-            "严禁表述为“本轮已查完可用步数”。"
-        )
+        early_stop_meta = order_context.get("_diagnose_early_stop") or {}
+        if early_stop_meta.get("reason") == "consecutive_no_hit":
+            failed_r = int(early_stop_meta.get("failed_rounds") or 0)
+            zero_r = int(early_stop_meta.get("zero_row_rounds") or 0)
+            early_stop_notice = (
+                f"本轮因连续多轮未获得有效业务数据或代码命中而主动提前收口"
+                f"（其中查询失败 {failed_r} 轮、查询返回 0 行 {zero_r} 轮），"
+                "严禁表述为“本轮已查完可用步数”。"
+            )
+            if failed_r > 0 and zero_r == 0 and datasource_query_status != "all_failed":
+                early_stop_notice += " 失败轮次尚未核实单据是否存在，严禁直接判定单据不存在。"
+        else:
+            early_stop_notice = (
+                "本轮因连续探查表结构未定位到目标业务数据而主动提前收口，"
+                "严禁表述为“本轮已查完可用步数”。"
+            )
         if evidence_payload.get("system_notice"):
             evidence_payload["system_notice"] = (
                 f"{evidence_payload['system_notice']} {early_stop_notice}"

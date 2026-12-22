@@ -116,11 +116,60 @@ function pickSql(tool: ToolCallView): string | undefined {
 
 /** 客服等业务角色：不暴露英文护栏代号，统一映射为克制中文提示 */
 const SUPPORT_GUARD_LABELS: Record<string, string> = {
+  G1_CONNECTION_FAILED: "业务数据暂时无法访问，请稍后重试",
+  G1_DATASOURCE_UNAVAILABLE: "业务数据暂时无法访问，请稍后重试",
   G2_SELECT_STAR: "查询语法不符合安全规范，已自动拦截",
+  G2_LEADING_WILDCARD: "查询条件不符合安全规范，已自动拦截",
   G2_LIMIT_EXCEEDED: "查询范围过大，已自动拦截",
+  G2_SCOPE_REQUIRED: "数据访问范围受限，已拦截",
   G3_EXPLAIN_FAILED: "安全校验未通过，已拦截",
+  G4_TEMPLATE_TABLE_FORBIDDEN: "查询对象不可用，已自动拦截",
+  G4_SHARD_TABLE_NOT_FOUND: "未找到对应业务数据，已自动拦截",
   G5_QUERY_TIMEOUT: "查询超时，已安全终止",
+  G5_QUERY_FAILED: "数据查询未成功，请稍后重试",
+  G5_CONNECTION_FAILED: "业务数据暂时无法访问，请稍后重试",
+  G5_RESULT_TOO_LARGE: "查询结果过多，已自动拦截",
+  G6_TURN_BUDGET_EXCEEDED: "本轮查询次数已达上限",
   G7_SCOPE_DENIED: "数据访问权限受限，已拦截",
+  EMPTY_SEARCH_SWITCH_REQUIRED: "多次检索未命中，已调整排查方式",
+  TOOL_EXECUTION_ERROR: "核查步骤执行异常，请稍后重试",
+};
+
+/** 研发与管理员视图：护栏代号对应的精确中文说明，标题条与详情均不裸露英文代号 */
+const GUARD_CODE_LABELS: Record<string, string> = {
+  G1_DATASOURCE_UNAVAILABLE: "数据源不可用",
+  G1_CONNECTION_FAILED: "数据源连接失败",
+  G1_POOL_SATURATED: "数据源连接繁忙",
+  G1_INVALID_DSN: "数据源连接配置无效",
+  G2_NON_SELECT: "仅允许单条只读查询",
+  G2_MULTI_STATEMENT: "仅允许单条查询语句",
+  G2_SELECT_STAR: "需显式指定查询列",
+  G2_LEADING_WILDCARD: "模糊匹配需使用固定前缀",
+  G2_MISSING_OR_TRIVIAL_WHERE: "缺少有效过滤条件",
+  G2_UNCONSTRAINED_JOIN: "关联查询缺少关联条件",
+  G2_SENSITIVE_COLUMN_FORBIDDEN: "禁止访问敏感字段",
+  G2_LIMIT_EXCEEDED: "查询行数超出上限",
+  G2_SCOPE_REQUIRED: "缺少仓库范围过滤",
+  G3_EXPLAIN_FAILED: "执行计划校验失败",
+  G3_EXPLAIN_HIGH_COST: "执行计划估算成本过高",
+  G3_EXPLAIN_FULL_SCAN: "执行计划含全表扫描",
+  G3_EXPLAIN_TEMP_TABLE: "执行计划含大规模临时表",
+  G4_SHARD_ROUTING_REQUIRED: "分表查询需限定分片条件",
+  G4_TOO_MANY_SHARDS: "涉及分表数量超出上限",
+  G4_SHARD_TABLE_NOT_FOUND: "目标分表不存在",
+  G4_TEMPLATE_TABLE_FORBIDDEN: "不可查询分表空模板表",
+  G5_QUERY_TIMEOUT: "查询超时已终止",
+  G5_QUERY_FAILED: "查询执行失败",
+  G5_CONNECTION_FAILED: "数据源连接失败",
+  G5_RESULT_TOO_LARGE: "返回结果过大",
+  G6_TURN_BUDGET_EXCEEDED: "本轮查询次数已达上限",
+  G7_SCOPE_DENIED: "数据访问权限受限",
+  G7_MISSING_SCOPE_KEY: "缺少数据权限范围",
+  G7_PROBE_FAILED: "数据源连通性检查失败",
+  G7_SCHEMA_FAILED: "数据结构读取失败",
+  G8_AUDIT_UNAVAILABLE: "查询审计写入失败",
+  EMPTY_SEARCH_SWITCH_REQUIRED: "连续检索无命中，需更换线索",
+  TOOL_EXECUTION_ERROR: "核查步骤执行异常",
 };
 
 const INTERNAL_TABLE_NAMES = new Set(["datasource_table_catalog"]);
@@ -141,6 +190,11 @@ function supportGuardLabel(code?: string): string {
   return SUPPORT_GUARD_LABELS[code] ?? "安全校验未通过，已拦截";
 }
 
+function guardCodeLabel(code?: string): string {
+  if (!code) return "安全校验未通过";
+  return GUARD_CODE_LABELS[code] ?? "安全校验未通过";
+}
+
 function pickGuardStatus(
   tool: ToolCallView,
   userRole?: UserRole | null,
@@ -156,13 +210,14 @@ function pickGuardStatus(
       return { label: supportGuardLabel(code), tone: "danger" };
     }
     return {
-      label: [code, reason].filter(Boolean).join(" · ") || "护栏拦截",
+      label: [guardCodeLabel(code), reason].filter(Boolean).join(" · "),
       tone: "danger",
     };
   }
   if (decision === "allowed" || summary?.ok === true) {
     if (!privileged) return { label: "已放行", tone: "ok" };
-    return { label: code ? `已放行 · ${code}` : "已放行", tone: "ok" };
+    const allowedNote = code ? GUARD_CODE_LABELS[code] : undefined;
+    return { label: allowedNote ? `已放行 · ${allowedNote}` : "已放行", tone: "ok" };
   }
   if (tool.status === "running") return { label: "执行中", tone: "warn" };
   return { label: "已完成", tone: "neutral" };
@@ -343,7 +398,7 @@ function CodeDetailBody({ tool }: { tool: ToolCallView }) {
         <ul className="space-y-1.5">
           {hits.slice(0, 20).map((hit, idx) => (
             <li
-              key={`${hit.repo}-${hit.file}-${hit.line ?? idx}`}
+              key={`${hit.repo}-${hit.file}-${hit.line ?? ""}-${idx}`}
               className="rounded-md border border-line bg-surface px-2.5 py-1.5 text-[12px] leading-5 text-ink-2"
             >
               {formatCodeHitLine(hit)}
@@ -457,11 +512,11 @@ function queryTargetSummary(
   const privileged = isPrivilegedRole(userRole);
   let metric: string | undefined;
   if (blocked && guardCode) {
-    metric = privileged ? guardCode : supportGuardLabel(guardCode);
+    metric = privileged ? guardCodeLabel(guardCode) : supportGuardLabel(guardCode);
   } else if (returned != null) {
     metric = `${returned} 行`;
-  } else if (guardCode) {
-    metric = privileged ? guardCode : undefined;
+  } else if (guardCode && privileged) {
+    metric = GUARD_CODE_LABELS[guardCode];
   }
   return [tableLabel, metric].filter(Boolean).join(" · ") || undefined;
 }
@@ -744,8 +799,8 @@ export function ToolCallGroupCard({
       </Collapsible.Trigger>
       <Collapsible.Panel>
         <div className="space-y-2 pb-3">
-          {tools.map((tool) => (
-            <ToolCallCard key={tool.callId} tool={tool} userRole={userRole} />
+          {tools.map((tool, idx) => (
+            <ToolCallCard key={`${tool.callId}-${idx}`} tool={tool} userRole={userRole} />
           ))}
         </div>
       </Collapsible.Panel>

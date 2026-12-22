@@ -808,3 +808,42 @@ async def test_trace_prioritizes_index_and_groups_safe_hits(
     git_result = await code_explorer.trace_cross_repo_flow(1, "orderTrace", 1)
     assert git_result["total_hits"] == 1
     assert git_result["flow_stages"]["frontend_entries"][0]["rel_path"] == "Route.vue"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", ["python", "git_grep"])
+@pytest.mark.parametrize("keyword", ["库存不足", "点击刷新"])
+async def test_search_i18n_priority_and_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    engine: str,
+    keyword: str,
+) -> None:
+    """多语言包命中降权排末尾且最多保留 2 条，不挤掉业务源码且不误杀纯前端文案检索。"""
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(code_explorer.shutil, "which", lambda name: name if name == ("git" if engine == "git_grep" else engine) else None)
+    monkeypatch.setattr(
+        code_explorer,
+        "_active_repos",
+        AsyncMock(return_value=[{"id": 1, "name": "wms", "root_path": str(tmp_path), "ignore_patterns": []}]),
+    )
+    langs_dir = tmp_path / "src/i18n/langs"
+    langs_dir.mkdir(parents=True)
+    for idx in range(12):
+        (langs_dir / f"lang{idx:02d}.js").write_text(
+            'export default { error: "库存不足", refresh: "点击刷新" };\n',
+            encoding="utf-8",
+        )
+    java = tmp_path / "src/main/java/StockService.java"
+    java.parent.mkdir(parents=True)
+    java.write_text('class StockService { String error = "库存不足"; }\n', encoding="utf-8")
+
+    result = await code_explorer.search_code_symbol(1, keyword, max_results=5)
+    assert result["ok"] is True
+    assert result["engine"] == engine
+    paths = [hit["rel_path"] for hit in result["matches"]]
+    if keyword == "库存不足":
+        assert paths[:1] == ["src/main/java/StockService.java"]
+        paths = paths[1:]
+    assert 1 <= len(paths) <= 2
+    assert all(path.startswith("src/i18n/langs/") and path.endswith(".js") for path in paths)
