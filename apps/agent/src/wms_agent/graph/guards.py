@@ -789,6 +789,11 @@ def _add_path_identifier(identifiers: set[str], raw_path: Any) -> None:
     if base:
         identifiers.add(base)
 
+_COLUMN_IDENTIFIER_EXEMPT: frozenset[str] = frozenset(
+    {"id", "no", "ok", "sku", "wms", "oms", "tms", "sop"}
+)
+
+
 def _hide_operator_technical_details(
     answer: str, state: AgentState, *, is_operator: bool = True
 ) -> str:
@@ -830,12 +835,19 @@ def _hide_operator_technical_details(
             )
             for column in summary.get("columns") or []:
                 if isinstance(column, str) and column:
-                    identifiers.add(column)
+                    if column.strip().lower() not in _COLUMN_IDENTIFIER_EXEMPT:
+                        identifiers.add(column)
                 elif isinstance(column, dict):
-                    identifiers.update(
-                        name for name in (column.get("table_name"), column.get("column_name"))
-                        if isinstance(name, str) and name
-                    )
+                    t_name = column.get("table_name")
+                    c_name = column.get("column_name")
+                    if isinstance(t_name, str) and t_name:
+                        identifiers.add(t_name)
+                    if (
+                        isinstance(c_name, str)
+                        and c_name
+                        and c_name.strip().lower() not in _COLUMN_IDENTIFIER_EXEMPT
+                    ):
+                        identifiers.add(c_name)
             sql = args.get("sql")
             if isinstance(sql, str):
                 for m in re.finditer(
@@ -905,8 +917,28 @@ def _flush_operator_line_buffer(
 
 _SUPPORT_HANDOFF_HEADING_RE = re.compile(r"^##\s+转研发排查单\s*$")
 _ANY_H2_HEADING_RE = re.compile(r"^##\s+\S")
+_CREDENTIAL_KEY = (
+    r"[`\"']?(?:[A-Za-z0-9_]*?(?:password|passwd|pwd|secret|token|api_key|apikey|access_key))[`\"']?"
+)
+_CLOSED_DQ_VALUE = r'"(?:\\.|[^"\\\r\n])*"'
+_CLOSED_SQ_VALUE = r"'(?:\\.|[^'\\\r\n])*'"
+_CLOSED_BT_VALUE = r"`(?:\\.|[^`\\\r\n])*`"
+_UNCLOSED_DQ_VALUE = r'"(?:\\.|[^"\\\r\n])*[^\r\n]*'
+_UNCLOSED_SQ_VALUE = r"'(?:\\.|[^'\\\r\n])*[^\r\n]*"
+_UNCLOSED_BT_VALUE = r"`(?:\\.|[^`\\\r\n])*[^\r\n]*"
+_UNQUOTED_CREDENTIAL_VALUE = (
+    r"(?:[^\s,;}\]]+|[,;}\]]+(?![\s]|$)(?!\s*[`\"']?[A-Za-z0-9_]+\s*[:：=](?!\s*(?:=|$|\s)))[^\s,;}\]]*)"
+    r"(?:"
+    r"[,;](?!\s*[`\"']?[A-Za-z0-9_]+\s*[:：=](?!\s*(?:=|$|\s)))[^\s,;}\]]*"
+    r"|[}\]]+(?![\s,;}\]]|$)[^\s,;}\]]*"
+    r")*"
+)
 _SENSITIVE_CREDENTIAL_RE = re.compile(
-    r"(?:(?:password|passwd|pwd|secret|token|api_key|apikey|access_key)\s*[:=]\s*\S+|Bearer\s+[A-Za-z0-9._-]+)",
+    rf"(?:{_CREDENTIAL_KEY}\s*[:：=]\s*(?:"
+    rf"{_CLOSED_DQ_VALUE}|{_CLOSED_SQ_VALUE}|{_CLOSED_BT_VALUE}|"
+    rf"{_UNCLOSED_DQ_VALUE}|{_UNCLOSED_SQ_VALUE}|{_UNCLOSED_BT_VALUE}|"
+    rf"{_UNQUOTED_CREDENTIAL_VALUE})"
+    rf"|Bearer\s+[A-Za-z0-9._+/=-]+)",
     re.IGNORECASE,
 )
 _INTERNAL_RUNTIME_FIELD_RE = re.compile(
@@ -931,7 +963,11 @@ _DATASOURCE_STATUS_CTX_RE = re.compile(
 )
 _DATASOURCE_STATUS_KEY_RE = re.compile(r"`?datasource_query_status`?", re.IGNORECASE)
 _INTERNAL_STEP_PARAM_RE = re.compile(
-    r"`?\b(?:reached\s*(?:==|=|:|：)\s*(?:true|false)|max_steps\s*(?:==|=|:|：)\s*\d+)\b`?",
+    r"(?<![A-Za-z0-9_])(?:"
+    r"[`\"']?reached[`\"']?\s*(?:==|=|:|：)\s*[`\"']?(?:true|false)[`\"']?"
+    r"|"
+    r"[`\"']?max_steps[`\"']?\s*(?:==|=|:|：)\s*[`\"']?\d+[`\"']?"
+    r")(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
 _TECH_SAFE_BREAK_CHARS = frozenset("。！？；，、.!?;,")
@@ -952,9 +988,38 @@ _RUNTIME_LABELS = {
 _RUNTIME_VALUE_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:step_limit|early_stop|soft_timeout|G[1-8]_[A-Z0-9_]+)(?![A-Za-z0-9_])"
 )
-_AUDIT_ID = r"(?<![A-Za-z0-9_])`?audit_log_id`?[ \t]*[:：=]?[ \t]*`?\d+`?"
+_AUDIT_ID = (
+    r"(?<![A-Za-z0-9_])[`\"']?audit_log_id[`\"']?[ \t]*[:：=]?[ \t]*[`\"']?\d+[`\"']?"
+)
 _AUDIT_ID_RE = re.compile(rf"[（(][ \t]*{_AUDIT_ID}[ \t]*[)）]|{_AUDIT_ID}", re.IGNORECASE)
-_ROW_STATS_RE = re.compile(r"(?<![A-Za-z0-9_])(estimated_rows|returned_rows)[ \t]*=[ \t]*\d+")
+_ROW_STATS_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[`\"']?(estimated_rows|returned_rows)[`\"']?"
+    r"[ \t]*[:：=][ \t]*[`\"']?\d+[`\"']?",
+    re.IGNORECASE,
+)
+_INTERNAL_TOOL_LABELS: dict[str, str] = {
+    "query_call_graph": "调用链分析",
+    "search_code_symbol": "代码符号检索",
+    "read_code_slice": "源码片段读取",
+    "trace_cross_repo_flow": "跨仓链路追踪",
+    "locate_symbol_definition": "符号定义定位",
+    "trace_table_code_lineage": "表与代码血缘追踪",
+    "safe_readonly_query": "只读数据查询",
+    "inspect_datasource_schema": "数据结构核查",
+    "get_order_detail": "订单详情查询",
+    "get_inventory_ledger": "库存台账查询",
+    "get_billing_diff": "账单差异核对",
+    "get_logistics_tracking": "物流轨迹查询",
+    "list_related_tickets": "关联工单查询",
+    "get_operation_logs": "操作日志查询",
+    "create_compensation_ticket": "工单创建操作",
+}
+_INTERNAL_TOOL_NAME_RE = re.compile(
+    r"`?(?:[A-Za-z0-9_]+\.)?(?P<tool>"
+    + "|".join(re.escape(k) for k in sorted(_INTERNAL_TOOL_LABELS, key=len, reverse=True))
+    + r")`?(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
 
 
 def _replace_datasource_status_ctx(match: re.Match[str]) -> str:
@@ -970,7 +1035,11 @@ def _sanitize_internal_runtime_line(line: str) -> str:
     cleaned = _DATASOURCE_STATUS_CTX_RE.sub(_replace_datasource_status_ctx, line)
     cleaned = _DATASOURCE_STATUS_KEY_RE.sub("数据库查询状态", cleaned)
     cleaned = _sanitize_fenced_fields(cleaned)
-    return _INTERNAL_STEP_PARAM_RE.sub("排查状态", cleaned)
+    cleaned = _INTERNAL_STEP_PARAM_RE.sub("排查状态", cleaned)
+    return _INTERNAL_TOOL_NAME_RE.sub(
+        lambda m: _INTERNAL_TOOL_LABELS.get(m.group("tool").lower(), "内部工具"),
+        cleaned,
+    )
 
 
 def _sanitize_fenced_fields(text: str) -> str:
@@ -979,7 +1048,7 @@ def _sanitize_fenced_fields(text: str) -> str:
         lambda m: _RUNTIME_LABELS.get(m.group(), "安全护栏已拦截"), cleaned
     )
     cleaned = _ROW_STATS_RE.sub(
-        lambda m: "预估行数" if m[1] == "estimated_rows" else "实际返回行数", cleaned
+        lambda m: "预估行数" if m[1].lower() == "estimated_rows" else "实际返回行数", cleaned
     )
     return _AUDIT_ID_RE.sub("", cleaned)
 

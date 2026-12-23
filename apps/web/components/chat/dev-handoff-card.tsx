@@ -154,7 +154,7 @@ export function DevHandoffCard({
               <ul className="space-y-2">
                 {handoff.code_locations.map((loc, index) => (
                   <li
-                    key={`code-${loc.path}-${loc.line ?? index}`}
+                    key={`code-${loc.repo ?? ""}-${loc.path}-${loc.line ?? ""}-${loc.symbol ?? ""}-${index}`}
                     className="rounded-md border border-line bg-surface px-2.5 py-2"
                   >
                     <p className="text-[12px] leading-5 text-ink">

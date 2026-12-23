@@ -269,7 +269,7 @@ async def test_readonly_diagnose_does_not_interrupt_and_matches_eval_contract(
 
 @pytest.fixture
 def demo_workspace() -> Generator[None, None, None]:
-    with patch("wms_agent.graph.nodes._workspace_has_real_sources", return_value=False):
+    with patch("wms_agent.graph.nodes._workspace_has_real_sources", new_callable=AsyncMock, return_value=False):
         yield
 
 

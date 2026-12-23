@@ -2926,3 +2926,390 @@ async def test_repo_four_states_in_diagnose_and_synthesize(
     assert "未挂载" not in failed_answer
     assert "load_failed" not in failed_answer
 
+
+def _stream_tech_chunks(raw: str, parts: list[str]) -> str:
+    from wms_agent.graph.guards import _flush_tech_line_buffer
+
+    buf = ""
+    in_fence = False
+    emitted_all: list[str] = []
+    for part in parts:
+        buf += part
+        buf, emitted, in_fence = _flush_tech_line_buffer(buf, in_fence=in_fence, flush_all=False)
+        emitted_all.extend(emitted)
+    buf, tail, _ = _flush_tech_line_buffer(buf, in_fence=in_fence, flush_all=True)
+    assert buf == ""
+    emitted_all.extend(tail)
+    return "".join(emitted_all)
+
+
+def test_sanitize_quoted_row_stats_audit_and_step_params() -> None:
+    """行数/审计号/步数参数：JSON、冒号、中文冒号、反引号，围栏内外契约。"""
+    from wms_agent.graph.guards import _sanitize_internal_runtime_leak, _sanitize_support_handoff_line
+
+    raw = (
+        'estimated_rows: 20，returned_rows：0；'
+        '"estimated_rows": 20, "returned_rows": 0；'
+        "`estimated_rows`: `20`, `returned_rows`: `0`；"
+        "audit_log_id: 239，audit_log_id：239；"
+        '"audit_log_id": 239, "audit_log_id": "239"；'
+        "`audit_log_id`: `239`；"
+        "reached: true，max_steps: 8；"
+        '"reached": true, "max_steps": 8；'
+        "`reached`: `false`, `max_steps`: `8`。\n"
+        "```json\n"
+        '{"estimated_rows": 20, "returned_rows": 0, "audit_log_id": 239, "reached": true, "max_steps": 8}\n'
+        "```\n"
+        "```python\n"
+        "reached: true\n"
+        "max_steps: 8\n"
+        "datasource_query_status = 'ok'\n"
+        "```\n"
+    )
+    cleaned = _sanitize_internal_runtime_leak(raw)
+    for token in ("estimated_rows", "returned_rows", "audit_log_id"):
+        assert token not in cleaned
+    assert "预估行数" in cleaned
+    assert "实际返回行数" in cleaned
+    # 围栏内步数参数保留普通代码语义
+    assert "reached: true" in cleaned
+    assert "max_steps: 8" in cleaned
+    assert "datasource_query_status = 'ok'" in cleaned
+    # 围栏外步数参数脱敏
+    outside = cleaned.split("```", 1)[0]
+    assert "reached" not in outside
+    assert "max_steps" not in outside
+    assert "排查状态" in outside
+
+    handoff = _sanitize_support_handoff_line(
+        'estimated_rows: 20, returned_rows：0, "audit_log_id": 239, "reached": true, max_steps: 8'
+    )
+    for token in ("estimated_rows", "returned_rows", "audit_log_id", "reached", "max_steps"):
+        assert token not in handoff
+
+
+def test_sensitive_credential_quoted_escape_unclosed_and_adjacent_fields() -> None:
+    """凭证方案 A：闭合/转义引号精确截断并保留相邻字段；未闭合保守到行末零残留。"""
+    from wms_agent.graph.guards import _sanitize_support_handoff_line
+
+    closed_json = '{"password": "s3cret", "order_no": "SO123"}'
+    cleaned_json = _sanitize_support_handoff_line(closed_json)
+    assert "s3cret" not in cleaned_json
+    assert "order_no" in cleaned_json
+    assert "SO123" in cleaned_json
+    assert "[凭证已脱敏]" in cleaned_json
+
+    escaped = r'{password: "a\"b", order_no: SO123}'
+    cleaned_escaped = _sanitize_support_handoff_line(escaped)
+    assert r'a\"b' not in cleaned_escaped
+    assert "order_no" in cleaned_escaped
+    assert "SO123" in cleaned_escaped
+
+    unquoted_inner_quote = '{password: a"b, order_no: SO123}'
+    cleaned_inner = _sanitize_support_handoff_line(unquoted_inner_quote)
+    assert 'a"b' not in cleaned_inner
+    assert "order_no" in cleaned_inner
+    assert "SO123" in cleaned_inner
+
+    colon_cn = "token：abc123，api_key=xyz"
+    cleaned_colon = _sanitize_support_handoff_line(colon_cn)
+    assert "abc123" not in cleaned_colon
+    assert "xyz" not in cleaned_colon
+
+    backtick_cred = "`secret`: `hide-me`"
+    cleaned_bt_closed = _sanitize_support_handoff_line(backtick_cred)
+    assert "hide-me" not in cleaned_bt_closed
+    assert "secret" not in cleaned_bt_closed
+
+    unclosed = 'password: "leak-head leak-tail order_no: SO999'
+    cleaned_unclosed = _sanitize_support_handoff_line(unclosed)
+    assert "leak-head" not in cleaned_unclosed
+    assert "leak-tail" not in cleaned_unclosed
+    assert "SO999" not in cleaned_unclosed
+    assert "[凭证已脱敏]" in cleaned_unclosed
+
+    unclosed_sq = "pwd: 'still-leaking leftover"
+    cleaned_sq = _sanitize_support_handoff_line(unclosed_sq)
+    assert "still-leaking" not in cleaned_sq
+    assert "leftover" not in cleaned_sq
+
+    unclosed_bt = "access_key: `ak-head ak-tail"
+    cleaned_bt = _sanitize_support_handoff_line(unclosed_bt)
+    assert "ak-head" not in cleaned_bt
+    assert "ak-tail" not in cleaned_bt
+
+    bearer = "Authorization Bearer abc.DEF-123+xyz/99= 继续排查"
+    cleaned_bearer = _sanitize_support_handoff_line(bearer)
+    assert "abc.DEF-123+xyz/99=" not in cleaned_bearer
+    assert "继续排查" in cleaned_bearer
+
+    compound_and_comma = "access_token=tok_123, db_password=abc,def 继续"
+    cleaned_cc = _sanitize_support_handoff_line(compound_and_comma)
+    assert "tok_123" not in cleaned_cc
+    assert "abc,def" not in cleaned_cc
+    assert "def" not in cleaned_cc
+    assert "继续" in cleaned_cc
+
+    bracket_cases = (
+        "password=abc]def db_password=abc}xyz {password: s3cret} "
+        "password=,abc123 token=]xyz999 password=,abc123== token=]xyz999= 继续"
+    )
+    cleaned_br = _sanitize_support_handoff_line(bracket_cases)
+    for leaked in ("abc]def", "]def", "abc}xyz", "}xyz", "s3cret", ",abc123", "abc123", "]xyz999", "xyz999"):
+        assert leaked not in cleaned_br
+    assert cleaned_br.endswith("继续")
+
+
+def test_quoted_runtime_and_credential_stream_no_transient_leak() -> None:
+    """流式单字符与固定种子切分：围栏内外运行参数与凭证零泄露。"""
+    import random
+    from wms_agent.graph.guards import (
+        _flush_support_line_buffer,
+        _flush_tech_line_buffer,
+        _sanitize_internal_runtime_leak,
+        _sanitize_support_handoff_line,
+    )
+
+    raw = (
+        '结论："estimated_rows": 20, returned_rows：0, `audit_log_id`: `239`。\n'
+        '"reached": true, max_steps: 8。\n'
+        "```json\n"
+        '{"estimated_rows": 20, "returned_rows": 0, "audit_log_id": 239}\n'
+        "```\n"
+        "收尾。\n"
+    )
+    expected = _sanitize_internal_runtime_leak(raw)
+    forbidden = ("estimated_rows", "returned_rows", "audit_log_id")
+
+    char_streamed = _stream_tech_chunks(raw, list(raw))
+    assert char_streamed == expected
+    for token in forbidden:
+        assert token not in char_streamed
+
+    rng = random.Random(42)
+    parts: list[str] = []
+    idx = 0
+    while idx < len(raw):
+        step = rng.randint(1, 5)
+        parts.append(raw[idx : idx + step])
+        idx += step
+    rand_streamed = _stream_tech_chunks(raw, parts)
+    assert rand_streamed == expected
+    for token in forbidden:
+        assert token not in rand_streamed
+
+    # 发射片段本身也不得瞬时泄露
+    buf = ""
+    in_fence = False
+    for ch in raw:
+        buf += ch
+        buf, emitted, in_fence = _flush_tech_line_buffer(buf, in_fence=in_fence, flush_all=False)
+        for piece in emitted:
+            for token in forbidden:
+                assert token not in piece
+    buf, tail, _ = _flush_tech_line_buffer(buf, in_fence=in_fence, flush_all=True)
+    for piece in tail:
+        for token in forbidden:
+            assert token not in piece
+
+    cred_raw = '{"password": "s3cret", "order_no": "SO123"}\npassword: "leak-head leak-tail\nBearer abc.DEF-123\n'
+    cred_expected_lines = [_sanitize_support_handoff_line(line) for line in cred_raw.splitlines()]
+    cred_forbidden = ("s3cret", "leak-head", "leak-tail", "abc.DEF-123")
+    state: dict = {}
+    buf = ""
+    in_handoff = True
+    in_fence = False
+    emitted_cred: list[str] = []
+    for ch in cred_raw:
+        buf += ch
+        buf, emitted, in_handoff, in_fence = _flush_support_line_buffer(
+            buf, state, allow_handoff=True, in_handoff=in_handoff, in_fence=in_fence, flush_all=False
+        )
+        for piece in emitted:
+            for token in cred_forbidden:
+                assert token not in piece
+        emitted_cred.extend(emitted)
+    buf, tail_cred, _, _ = _flush_support_line_buffer(
+        buf, state, allow_handoff=True, in_handoff=in_handoff, in_fence=in_fence, flush_all=True
+    )
+    emitted_cred.extend(tail_cred)
+    joined_cred = "".join(emitted_cred)
+    for token in cred_forbidden:
+        assert token not in joined_cred
+    assert "SO123" in joined_cred
+    assert "order_no" in joined_cred
+    for line in cred_expected_lines:
+        assert line in joined_cred
+
+
+@pytest.mark.asyncio
+async def test_quoted_runtime_synthesize_and_history_replay_consistency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """synthesize_node 流式/终稿与 get_thread_state 历史回放对引号运行参数保持一致且零泄露。"""
+    from types import SimpleNamespace
+    from wms_agent.api.app import create_app
+    from wms_agent.graph.guards import _sanitize_internal_runtime_leak
+
+    stream_chunks = [
+        '首包："estimated_rows": 20, returned_rows：0, `audit_log_id`: `239`。\n',
+        '"reached": ',
+        "true, max_steps: 8。\n",
+        "```json\n",
+        '{"estimated_rows": 20, "returned_rows": 0, "audit_log_id": 239}\n',
+        "```\n",
+        "收尾完成。",
+    ]
+    raw_full = "".join(stream_chunks)
+    expected = _sanitize_internal_runtime_leak(raw_full)
+    forbidden = ("estimated_rows", "returned_rows", "audit_log_id")
+    emitted_tokens: list[str] = []
+
+    class _FakeLLM:
+        async def astream(self, _messages, config=None):  # noqa: ANN001, ANN201
+            for part in stream_chunks:
+                yield AIMessage(content=part)
+
+    monkeypatch.setattr("wms_agent.graph.nodes._build_llm", lambda streaming=True: _FakeLLM())
+    monkeypatch.setattr(
+        "wms_agent.graph.nodes._emit",
+        lambda event, data: emitted_tokens.append(data.get("content", "")) if event == "token" else None,
+    )
+
+    synth_res = await synthesize_node(
+        {
+            "user_query": "订单 O1008 为何卡住",
+            "route_intent": "ops_diagnose",
+            "user_role": "developer",
+            "order_context": {},
+            "citations": [],
+            "messages": [HumanMessage(content="订单 O1008 为何卡住")],
+        }
+    )
+
+    assert emitted_tokens
+    for piece in emitted_tokens:
+        for token in forbidden:
+            assert token not in piece
+        if "```" not in piece:
+            assert '"reached"' not in piece
+            assert "max_steps" not in piece
+    for token in forbidden:
+        assert token not in synth_res["final_answer"]
+    assert synth_res["final_answer"] == expected
+
+    snapshot = SimpleNamespace(
+        values={
+            "messages": [HumanMessage(content="订单 O1008 为何卡住"), AIMessage(content=raw_full)],
+            "route_intent": "ops_diagnose",
+            "tool_traces": [],
+        },
+        next=(),
+        tasks=(),
+    )
+    fake_graph = SimpleNamespace(aget_state=AsyncMock(return_value=snapshot))
+    monkeypatch.setattr("wms_agent.api.app.get_compiled_graph", lambda: fake_graph)
+    monkeypatch.setattr(
+        "wms_agent.api.app.ensure_thread_access",
+        AsyncMock(return_value={"title": "t", "workspace_id": 1}),
+    )
+
+    app = create_app()
+    route_fn = next(r.endpoint for r in app.routes if getattr(r, "name", None) == "get_thread_state")
+    for role in ("developer", "admin"):
+        res = await route_fn(thread_id="t-quoted-sanitize", current_user=SimpleNamespace(id=1, role=role))
+        assistant_msgs = [m for m in res["messages"] if m["role"] == "assistant"]
+        assert len(assistant_msgs) == 1
+        assert assistant_msgs[0]["content"] == synth_res["final_answer"]
+        for token in forbidden:
+            assert token not in assistant_msgs[0]["content"]
+
+
+def test_column_exempt_preserves_business_id_and_masks_short_tables() -> None:
+    """仅豁免列名白名单（如 id），短表名 t1/tb_x 与敏感列 supplier_id 仍强制脱敏。"""
+    from wms_agent.graph.guards import _hide_operator_technical_details
+
+    state = {
+        "tool_traces": [
+            {
+                "tool": "safe_readonly_query",
+                "summary": {
+                    "tables": ["t1"],
+                    "columns": [
+                        "id",
+                        {"table_name": "tb_x", "column_name": "id"},
+                        {"table_name": "t1", "column_name": "supplier_id"},
+                    ],
+                },
+            }
+        ]
+    }
+    raw = "请补充对应的服务商/租户 ID，禁止访问 t1 与 tb_x 的 supplier_id。"
+    cleaned = _hide_operator_technical_details(raw, state, is_operator=False)
+    assert "服务商/租户 ID" in cleaned
+    assert "t1" not in cleaned
+    assert "tb_x" not in cleaned
+    assert "supplier_id" not in cleaned
+
+
+@pytest.mark.asyncio
+async def test_internal_tool_name_sanitization_stream_and_history_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """正文中的底层 MCP 工具名在流式切分、终稿与历史回放中均转为中文，围栏内保留。"""
+    import random
+    from types import SimpleNamespace
+    from wms_agent.api.app import create_app
+    from wms_agent.graph.guards import _flush_tech_line_buffer, _sanitize_internal_runtime_leak
+
+    raw = (
+        "已通过 query_call_graph、`safe_readonly_query` 和 WMS_MCP.search_code_symbol 完成核查。\n"
+        "```python\n"
+        "res = query_call_graph(symbol='OrderService')\n"
+        "```\n"
+    )
+    expected = _sanitize_internal_runtime_leak(raw)
+    assert "调用链分析" in expected
+    assert "只读数据查询" in expected
+    assert "代码符号检索" in expected
+    assert "res = query_call_graph(symbol='OrderService')" in expected
+    outside = expected.split("```", 1)[0]
+    for tool_name in ("query_call_graph", "safe_readonly_query", "search_code_symbol"):
+        assert tool_name not in outside
+
+    # 单字符与固定种子流式切分
+    for parts in (list(raw),):
+        streamed = _stream_tech_chunks(raw, parts)
+        assert streamed == expected
+
+    rng = random.Random(42)
+    rand_parts: list[str] = []
+    idx = 0
+    while idx < len(raw):
+        step = rng.randint(1, 5)
+        rand_parts.append(raw[idx : idx + step])
+        idx += step
+    assert _stream_tech_chunks(raw, rand_parts) == expected
+
+    # 历史回放一致性
+    snapshot = SimpleNamespace(
+        values={
+            "messages": [HumanMessage(content="查链路"), AIMessage(content=raw)],
+            "route_intent": "ops_diagnose",
+            "tool_traces": [],
+        },
+        next=(),
+        tasks=(),
+    )
+    fake_graph = SimpleNamespace(aget_state=AsyncMock(return_value=snapshot))
+    monkeypatch.setattr("wms_agent.api.app.get_compiled_graph", lambda: fake_graph)
+    monkeypatch.setattr(
+        "wms_agent.api.app.ensure_thread_access",
+        AsyncMock(return_value={"title": "t", "workspace_id": 1}),
+    )
+    app = create_app()
+    route_fn = next(r.endpoint for r in app.routes if getattr(r, "name", None) == "get_thread_state")
+    res = await route_fn(thread_id="t-tool-sanitize", current_user=SimpleNamespace(id=1, role="developer"))
+    content = [m for m in res["messages"] if m["role"] == "assistant"][0]["content"]
+    assert content == expected.strip()
+
