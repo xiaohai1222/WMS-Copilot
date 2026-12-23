@@ -46,8 +46,8 @@ PERMANENT_FORBIDDEN_EXACT = (
     ".agent-hub/local.override.json",
     ".agent-hub/local.override.json.lock",
 )
-PROTECTED_GOVERNANCE_PREFIXES = (".agent-hub", ".agents")
-PROTECTED_GOVERNANCE_EXACT = ("agents.md", "docs/agent_playbook.md")
+PROTECTED_GOVERNANCE_PREFIXES = (".agent-hub", ".agents", ".cursor/rules")
+PROTECTED_GOVERNANCE_EXACT = ("agents.md", "claude.md", "docs/agent_playbook.md")
 
 
 class GrantError(Exception):

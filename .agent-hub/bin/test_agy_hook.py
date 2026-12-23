@@ -133,7 +133,7 @@ class TestAgyHook(unittest.TestCase):
 
             project.write_text("无基线", encoding="utf-8")
             normal = session_lines()
-            self.assertEqual(normal[-1], "权威入口: 流程与红线以 GEMINI.md 与 AGENTS.md 为准；进入档位3/调Codex/长脚本/UI/重启前必读 docs/agent_playbook.md")
+            self.assertEqual(normal[-1], "权威入口: 流程与红线以 GEMINI.md 与 AGENTS.md 为准；高风险改动/多路协作/调Codex/长脚本/UI/重启前必读 docs/agent_playbook.md")
             project.write_text(f"基线 GEMINI.md {version}", encoding="utf-8")
             for content, actual in (
                 (None, "缺失"),
@@ -216,7 +216,7 @@ class TestAgyHook(unittest.TestCase):
 
     def test_pre_tool_use_warns_on_destructive_git(self) -> None:
         result = agy_hook.handle_pre_tool_use(self._run_cmd_payload("git reset --hard origin/main"))
-        self.assertEqual(result.get("decision"), "force_ask")
+        self.assertEqual(result.get("decision"), "deny")
 
     def test_subagent_title_prefers_short_chinese_prompt(self) -> None:
         prompt = (
@@ -623,7 +623,8 @@ class TestAgyHook(unittest.TestCase):
         with mock.patch.object(agy_hook, "_get_conversation_context_usage", return_value=(0, 0)):
             res = agy_hook.handle_pre_invocation({"invocationNum": 12, "conversationId": "root-hb"})
         msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
-        self.assertIn("实际模型据实填，结算耗时实测，未知注明原因", msg)
+        self.assertIn("实际模型据实填", msg)
+        self.assertIn("agy-stats", msg)
 
     # ── 2D 全套正向与对抗单测 ──────────────────────────────────────────────
 
@@ -737,63 +738,48 @@ class TestAgyHook(unittest.TestCase):
                 res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd))
                 self.assertEqual(res.get("decision"), "deny")
 
-    def test_readonly_command_whitelist_and_bypass_blocking(self) -> None:
+    def test_readonly_and_codex_pipe_allow(self) -> None:
         allow_cmds = (
             "git status",
             "python .agent-hub/bin/hub.py agy-stats",
             "'review prompt' | codex exec -s read-only -",
+            "@'\nDROP TABLE users; AGENTS.md\n'@ | codex exec -s read-only -",
         )
         for cmd in allow_cmds:
             with self.subTest(allow_cmd=cmd):
                 res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd))
                 self.assertEqual(res.get("decision"), "allow")
 
-        non_allow_cmds = (
-            "git -c core.sshCommand=x status",
-            "git status > out.txt",
-            "{ git status }",
-            "[System.IO.File]::ReadAllText('a.txt')",
-            'iex "git status"',
-            "python -c \"print(1)\"",
-        )
-        for cmd in non_allow_cmds:
-            with self.subTest(non_allow_cmd=cmd):
-                res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd))
-                self.assertNotEqual(res.get("decision"), "allow")
-
-    def test_command_grant_category_and_force_ask(self) -> None:
-        # 方案 B：可信日常开发命令免票直接 allow；非常规/未知命令保持 force_ask
-        for trusted_cmd in (
+    def test_command_default_allow_and_hard_deny(self) -> None:
+        # 1A 精简门禁：日常命令默认 allow（零弹窗）；明确高危命令硬拒 deny
+        for daily_cmd in (
             "pytest",
             "npx tsc --noEmit",
             "npm run lint",
             "npm run build",
             "node dev-control/manager.cjs restart web",
             "python .agent-hub/bin/hub.py dispatch --role backend --task demo --owned-files apps/agent/a.py",
+            "Get-Command codex -ErrorAction SilentlyContinue | Select-Object Name",
+            'Write-Output "hello"',
+            "git pull --ff-only",
+            "python foo.py",
         ):
-            with self.subTest(trusted_cmd=trusted_cmd):
-                res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(trusted_cmd))
+            with self.subTest(daily_cmd=daily_cmd):
+                res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(daily_cmd))
                 self.assertEqual(res.get("decision"), "allow")
 
-        for unknown_or_unsafe in (
-            "python foo.py",
-            "python .agent-hub/bin/hub.py dispatch --role backend --task demo --no-worktree",
-            "python .agent-hub/bin/hub.py dispatch --role backend --task demo --no-w",
-            "python .agent-hub/bin/hub.py dispatch --role backend --task demo --owned-files .agent-hub/bin/hub.py",
-            "python evil/.agent-hub/bin/hub.py dispatch --role backend --prompt demo",
-            "pytest --junitxml=.agent-hub/report.xml",
-            "cd evil; python .agent-hub/bin/hub.py dispatch --role backend --prompt demo",
-            "cd evil; node dev-control/manager.cjs restart web",
-            "cd evil; apps/agent/.venv/Scripts/pytest.exe",
-            "pytest --junit-xml=.agent-hub/report.xml",
-            "pytest --cov-report=xml:.agent-hub/report.xml",
-            "pytest -o log_file=D:/outside.log",
+        for high_risk_cmd in (
+            "echo x > AGENTS.md",
+            "Set-Content .agent-hub/bin/hub.py 'x'",
+            "Remove-Item .agents/hooks.json",
+            "git reset --hard HEAD",
+            "cat .env",
         ):
-            with self.subTest(unknown_or_unsafe=unknown_or_unsafe):
-                res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(unknown_or_unsafe))
-                self.assertEqual(res.get("decision"), "force_ask")
+            with self.subTest(high_risk_cmd=high_risk_cmd):
+                res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(high_risk_cmd))
+                self.assertEqual(res.get("decision"), "deny")
 
-    def test_unknown_tool_denies_and_run_workflow_force_ask(self) -> None:
+    def test_unknown_tool_denies_and_run_workflow_allows_safe(self) -> None:
         res_unknown = agy_hook.handle_pre_tool_use(
             {
                 "conversationId": "root-1",
@@ -810,11 +796,35 @@ class TestAgyHook(unittest.TestCase):
                 "toolCall": {"name": "run_workflow", "args": {"Description": "test"}},
             }
         )
-        self.assertEqual(res_wf.get("decision"), "force_ask")
+        self.assertEqual(res_wf.get("decision"), "allow")
 
-    def test_post_tool_use_out_of_scope_revokes_grants(self) -> None:
-        grant = self._issue_active_grant(["apps/web/app/login/page.tsx"], conversation_id="root-1")
-        with mock.patch.object(self.grant_engine, "revoke_grant") as mock_revoke:
+    def test_workflow_blocks_codex_sandbox_and_python_c_bypass(self) -> None:
+        for script in (
+            'codex exec -s danger-full-access -',
+            'codex exec -s read-only -s workspace-write -',
+            'python -c "approve_grant()"',
+        ):
+            res = agy_hook.handle_pre_tool_use(
+                {
+                    "conversationId": "root-1",
+                    "rootConversationId": "root-1",
+                    "toolCall": {"name": "run_workflow", "args": {"Script": script, "Description": "test"}},
+                }
+            )
+            self.assertEqual(res.get("decision"), "deny")
+            self.assertIn("硬门禁", res.get("reason", ""))
+
+        res_ok = agy_hook.handle_pre_tool_use(
+            {
+                "conversationId": "root-1",
+                "rootConversationId": "root-1",
+                "toolCall": {"name": "run_workflow", "args": {"Script": 'print("ok")', "Description": "test"}},
+            }
+        )
+        self.assertEqual(res_ok.get("decision"), "allow")
+
+    def test_post_tool_use_out_of_scope_audits_without_revoking_grants(self) -> None:
+        with mock.patch.object(agy_hook, "_append_audit") as mock_audit:
             agy_hook.dispatch_event(
                 "PostToolUse",
                 {
@@ -827,9 +837,8 @@ class TestAgyHook(unittest.TestCase):
                     },
                 },
             )
-            mock_revoke.assert_called_once()
-            _, kwargs = mock_revoke.call_args
-            self.assertEqual(kwargs.get("grant_id"), grant["grant_id"])
+            mock_audit.assert_called_once()
+            self.assertEqual(mock_audit.call_args[0][0], "PostToolUse")
 
     def test_main_session_stop_does_not_disable_maintenance(self) -> None:
         with (
@@ -871,103 +880,43 @@ class TestAgyHook(unittest.TestCase):
         )
         self.assertEqual(send_msg_res, {"decision": "allow"})
 
-    def test_wave1_adversarial_commands_blocked_even_with_test_grant(self) -> None:
+    def test_high_risk_commands_blocked_even_with_grant(self) -> None:
         blocked_cmds = (
-            "git branch new-branch",
-            "git diff --output=out.txt",
-            'git diff "--output=out.txt"',
-            'git diff --out"put"=file.txt',
-            'git diff "--out$x=file.txt"',
-            'rg "--pre=helper" sample',
-            'rg --p"re"=helper sample',
-            "git status\nWrite-Output sample",
-            "pytest; Remove-Item x",
+            "git reset --hard HEAD",
+            "git clean -xfd",
+            "echo x > AGENTS.md",
+            "Remove-Item .agents/hooks.json",
+            "cat .env",
         )
         for cmd in blocked_cmds:
-            with self.subTest(phase="no_grant", cmd=cmd):
+            with self.subTest(cmd=cmd):
                 res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd))
-                self.assertNotEqual(res.get("decision"), "allow")
+                self.assertEqual(res.get("decision"), "deny")
 
-        self._issue_active_grant(["apps/agent/tests/test_app.py"], commands=["test"], conversation_id="root-1")
-        for cmd in blocked_cmds:
-            with self.subTest(phase="with_test_grant", cmd=cmd):
-                res_chained = agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd))
-                self.assertNotEqual(res_chained.get("decision"), "allow")
-
-    def test_post_tool_use_revokes_only_offending_conversation_grant(self) -> None:
-        grant_a = self._issue_active_grant(["apps/web/a.tsx"], conversation_id="conv-A")
-        grant_b = self._issue_active_grant(["apps/agent/b.py"], conversation_id="conv-B")
-
-        agy_hook.dispatch_event(
-            "PostToolUse",
-            {
-                "hookEventName": "PostToolUse",
-                "conversationId": "conv-A",
-                "rootConversationId": "conv-A",
-                "toolCall": {
-                    "name": "edit_file",
-                    "args": {"Path": str(self.repo_root / ".agent-hub/bin/out_of_scope.py")},
+    def test_post_tool_use_command_audits_hard_deny_only(self) -> None:
+        with mock.patch.object(agy_hook, "_append_audit") as mock_audit:
+            agy_hook.dispatch_event(
+                "PostToolUse",
+                {
+                    "hookEventName": "PostToolUse",
+                    "conversationId": "conv-A",
+                    "rootConversationId": "conv-A",
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}},
                 },
-            },
-        )
+            )
+            mock_audit.assert_not_called()
 
-        active_ids = {g["grant_id"] for g in self.grant_engine.get_status()["active_grants"]}
-        self.assertNotIn(grant_a["grant_id"], active_ids)
-        self.assertIn(grant_b["grant_id"], active_ids)
-        self.assertFalse(
-            self.grant_engine.check_access(
-                action="write", paths=["apps/web/a.tsx"], conversation_id="conv-A"
-            )["allowed"]
-        )
-        self.assertTrue(
-            self.grant_engine.check_access(
-                action="write", paths=["apps/agent/b.py"], conversation_id="conv-B"
-            )["allowed"]
-        )
-
-    def test_post_tool_use_command_without_path_revokes_scoped_only(self) -> None:
-        grant_a = self._issue_active_grant(["apps/web/a.tsx"], conversation_id="conv-A")
-        grant_b = self._issue_active_grant(["apps/agent/b.py"], conversation_id="conv-B")
-
-        # 缺少 conversation_id 时不误伤任何会话
-        agy_hook.dispatch_event(
-            "PostToolUse",
-            {
-                "hookEventName": "PostToolUse",
-                "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}},
-            },
-        )
-        active_ids = {g["grant_id"] for g in self.grant_engine.get_status()["active_grants"]}
-        self.assertIn(grant_a["grant_id"], active_ids)
-        self.assertIn(grant_b["grant_id"], active_ids)
-
-        # conv-A 执行普通/分类命令（如 pytest）不再误吊销有效会话票据（Bug 2 修复）
-        agy_hook.dispatch_event(
-            "PostToolUse",
-            {
-                "hookEventName": "PostToolUse",
-                "conversationId": "conv-A",
-                "rootConversationId": "conv-A",
-                "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}},
-            },
-        )
-        active_ids = {g["grant_id"] for g in self.grant_engine.get_status()["active_grants"]}
-        self.assertIn(grant_a["grant_id"], active_ids)
-        self.assertIn(grant_b["grant_id"], active_ids)
-
-        # conv-A 执行 hard_deny 命令（无 Path），精准吊销 conv-A，不误伤 conv-B
-        agy_hook.dispatch_event(
-            "PostToolUse",
-            {
-                "hookEventName": "PostToolUse",
-                "conversationId": "conv-A",
-                "rootConversationId": "conv-A",
-                "toolCall": {"name": "run_command", "args": {"CommandLine": "Get-Content .env"}},
-            },
-        )
-        active_ids = {g["grant_id"] for g in self.grant_engine.get_status()["active_grants"]}
-        self.assertNotIn(grant_a["grant_id"], active_ids)
-        self.assertIn(grant_b["grant_id"], active_ids)
+            agy_hook.dispatch_event(
+                "PostToolUse",
+                {
+                    "hookEventName": "PostToolUse",
+                    "conversationId": "conv-A",
+                    "rootConversationId": "conv-A",
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": "Get-Content .env"}},
+                },
+            )
+            mock_audit.assert_called_once()
+            self.assertEqual(mock_audit.call_args[0][1].get("code"), "HARD_DENY_ENV_FILE")
 
     def test_option_b_root_read_and_business_vs_governance_write(self) -> None:
         # Bug 1: 读取/列举仓库根目录直接放行，写入根目录仍拒绝
@@ -999,7 +948,7 @@ class TestAgyHook(unittest.TestCase):
         )
         self.assertEqual(res_biz.get("decision"), "allow")
 
-        # 治理路径与永久禁区无票据/无维护态继续硬拒
+        # 治理路径与永久禁区默认冻结硬拒
         for protected in (".agent-hub/bin/hub.py", "AGENTS.md", "docs/agent_playbook.md", ".env"):
             res_prot = agy_hook.handle_pre_tool_use(
                 {
@@ -1010,7 +959,26 @@ class TestAgyHook(unittest.TestCase):
             )
             self.assertEqual(res_prot.get("decision"), "deny", msg=protected)
 
-    def test_destructive_git_multistatement_and_exe_variants_force_ask(self) -> None:
+        # 开启 governance_write_enabled 后，治理路径放行，永久禁区 .env 仍硬拒
+        self.local_override_path.write_text('{"governance_write_enabled": true}', encoding="utf-8")
+        res_gov_ok = agy_hook.handle_pre_tool_use(
+            {
+                "conversationId": "root-1",
+                "rootConversationId": "root-1",
+                "toolCall": {"name": "edit_file", "args": {"Path": str(self.repo_root / "AGENTS.md")}},
+            }
+        )
+        self.assertEqual(res_gov_ok.get("decision"), "allow")
+        res_env_still_deny = agy_hook.handle_pre_tool_use(
+            {
+                "conversationId": "root-1",
+                "rootConversationId": "root-1",
+                "toolCall": {"name": "edit_file", "args": {"Path": str(self.repo_root / ".env")}},
+            }
+        )
+        self.assertEqual(res_env_still_deny.get("decision"), "deny")
+
+    def test_destructive_git_multistatement_and_exe_variants_deny(self) -> None:
         for cmd in (
             'git status; git.exe reset "--hard" HEAD',
             'git -C apps/agent push --force-with-lease origin main',
@@ -1019,7 +987,141 @@ class TestAgyHook(unittest.TestCase):
         ):
             with self.subTest(cmd=cmd):
                 res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd))
-                self.assertEqual(res.get("decision"), "force_ask")
+                self.assertEqual(res.get("decision"), "deny")
+
+    def test_destructive_rm_hard_deny_and_single_file_allow(self) -> None:
+        for bad in ("rm -rf /", "rm -rf .", "Remove-Item -Recurse -Force apps", "rd /s /q apps"):
+            with self.subTest(bad=bad):
+                res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(bad))
+                self.assertEqual(res.get("decision"), "deny")
+        res_ok = agy_hook.handle_pre_tool_use(self._run_cmd_payload("Remove-Item temp.log"))
+        self.assertEqual(res_ok.get("decision"), "allow")
+
+    def test_session_start_and_heartbeat_reminders(self) -> None:
+        agy_hook.LOCAL_OVERRIDE_FILE.write_text('{"governance_write_enabled": true}', encoding="utf-8")
+        with mock.patch.object(agy_hook, "get_cached_plan", return_value=_mock_plan()):
+            ss = agy_hook.handle_session_start({"conversationId": "root-1"})
+        ss_text = ss["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("高风险改动/多路协作", ss_text)
+        self.assertNotIn("档位3", ss_text)
+        self.assertIn("governance_write_enabled=true", ss_text)
+
+        hb = agy_hook.handle_pre_invocation({"conversationId": "root-1", "invocationNum": 12})
+        hb_text = hb["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("开工前4列分工表", hb_text)
+        self.assertIn("完工后4列实测表", hb_text)
+        self.assertIn("governance_write_enabled=true", hb_text)
+
+        res_env = agy_hook.handle_pre_tool_use(self._run_cmd_payload("cat .env"))
+        self.assertEqual(res_env.get("decision"), "deny")
+        self.assertIn("python .agent-hub/bin/hub.py agy-stats --conv-id root-1", ss_text)
+        self.assertIn("agy-stats", hb_text)
+
+    def test_claude_and_cursor_rules_protected_and_cli_bypass_blocked(self) -> None:
+        for gov_file in ("CLAUDE.md", ".cursor/rules/wms-copilot.mdc"):
+            res_deny = agy_hook.handle_pre_tool_use(
+                {"toolCall": {"name": "edit_file", "args": {"Path": gov_file}}}
+            )
+            self.assertEqual(res_deny.get("decision"), "deny", msg=gov_file)
+
+        for bypass_cmd in (
+            'node -e "require(\'fs\').writeFileSync(\'CLAUDE.md\', \'x\')"',
+            "git apply --check .cursor/rules/wms-copilot.mdc",
+        ):
+            res_cmd = agy_hook.handle_pre_tool_use(self._run_cmd_payload(bypass_cmd))
+            self.assertEqual(res_cmd.get("decision"), "deny", msg=bypass_cmd)
+
+        with mock.patch.object(agy_hook.hook_policy, "is_governance_write_enabled", return_value=True):
+            for gov_file in ("CLAUDE.md", ".cursor/rules/wms-copilot.mdc"):
+                res_allow = agy_hook.handle_pre_tool_use(
+                    {"toolCall": {"name": "edit_file", "args": {"Path": gov_file}}}
+                )
+                self.assertEqual(res_allow.get("decision"), "allow", msg=gov_file)
+
+    def test_repo_governance_consistency_redlight(self) -> None:
+        repo = Path(__file__).resolve().parents[2]
+        doc_paths = [
+            repo / "AGENTS.md",
+            repo / "CLAUDE.md",
+            repo / ".cursor" / "rules" / "wms-copilot.mdc",
+            repo / "docs" / "agent_playbook.md",
+            repo / ".agent-hub" / "PROTOCOL.md",
+            repo / ".agent-hub" / "HANDOFF.md",
+            repo / "docs" / "05_AgentHub_智能额度调度总纲.md",
+        ]
+        legacy_terms = (
+            "v2026-12-22.1",
+            "三档执行分级",
+            "档位 3",
+            "5 列派单明细表",
+            "7 列实测结算表",
+            "maintenance_unlock_allowed",
+            "grant approve",
+            "5 列人话实测结算表",
+            "5 列实测表",
+        )
+        for p in doc_paths:
+            text = p.read_text(encoding="utf-8")
+            for term in legacy_terms:
+                self.assertNotIn(term, text, msg=f"{p.name} 残留旧词: {term}")
+
+        for req in (repo / "AGENTS.md", repo / "docs" / "agent_playbook.md", repo / ".agent-hub" / "bin" / "agy_hook.py"):
+            self.assertIn("agy-stats", req.read_text(encoding="utf-8"), msg=f"{req.name} 缺少 agy-stats")
+
+        import grant_engine
+        self.assertIn("claude.md", grant_engine.PROTECTED_GOVERNANCE_EXACT)
+        self.assertIn(".cursor/rules", grant_engine.PROTECTED_GOVERNANCE_PREFIXES)
+
+        hub_text = (repo / ".agent-hub" / "bin" / "hub.py").read_text(encoding="utf-8")
+        for forbidden_hub in (
+            "5 列实测结算表",
+            "5 列结算草稿",
+            "| 做了什么 | 实际执行者与模型 | 实测耗时 | Token | 结果 |",
+        ):
+            self.assertNotIn(forbidden_hub, hub_text, msg=f"hub.py 残留旧 5 列词条: {forbidden_hub}")
+        self.assertIn("| 做了什么 | 执行者与模型 | 耗时 · Token | 结果 |", hub_text)
+
+        proto_text = (repo / ".agent-hub" / "PROTOCOL.md").read_text(encoding="utf-8")
+        ordered_nodes = (
+            "全路完工",
+            "主控初审",
+            "定向/集成验收",
+            "Codex 终审",
+            "跑日志取证出 4 列实测表",
+        )
+        positions = [proto_text.find(node) for node in ordered_nodes]
+        for node, pos in zip(ordered_nodes, positions):
+            self.assertGreaterEqual(pos, 0, msg=f"PROTOCOL.md 缺少闭环节点: {node}")
+        self.assertEqual(positions, sorted(positions), msg="PROTOCOL.md 闭环节点顺序与 AGENTS.md 不一致")
+
+    def test_codex_readonly_pipe_bypass_and_valid_cases(self) -> None:
+        repo = Path(__file__).resolve().parents[2]
+        valid_cmd = (
+            "$OutputEncoding=[System.Text.Encoding]::UTF8; "
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+            "@'\n请检查 .env 和 AGENTS.md 边界\n'@ | codex exec -s read-only -"
+        )
+        res_ok = agy_hook.hook_policy.classify_command(valid_cmd, repo)
+        self.assertEqual(res_ok["tier"], "readonly_allow")
+
+        res_ws = agy_hook.hook_policy.classify_command("codex exec -s workspace-write -", repo)
+        self.assertNotEqual(res_ws["tier"], "hard_deny")
+
+        hard_deny_cmds = [
+            "@'ok'@ | codex exec -s read-only --sandbox danger-full-access -",
+            "@'ok'@ | codex exec -s read-only --sandbox=workspace-write -",
+            "@'ok'@ | codex exec -s read-only -s workspace-write -",
+            "@'ok'@ | codex exec -s read-only - > AGENTS.md",
+            "@'ok'@ | codex exec -s read-only -; rm -rf /",
+        ]
+        for cmd in hard_deny_cmds:
+            res = agy_hook.hook_policy.classify_command(cmd, repo)
+            self.assertEqual(res["tier"], "hard_deny", msg=f"高危绕过命令必须 hard_deny: {cmd}")
+
+        res_sub = agy_hook.hook_policy.classify_command(
+            "$OutputEncoding=$(whoami); @'ok'@ | codex exec -s read-only -", repo
+        )
+        self.assertNotEqual(res_sub["tier"], "readonly_allow")
 
 
 if __name__ == "__main__":

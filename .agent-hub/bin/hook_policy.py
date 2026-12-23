@@ -1,6 +1,7 @@
-"""方案 B 分层门禁策略模块：日常业务免票直放、治理区双条件硬锁、永久禁区硬拒、可信入口校验与破坏性 Git 确认。"""
+"""1A 精简门禁策略模块：日常业务免弹窗直放、治理区开关硬锁、永久禁区硬拒、可信入口校验与高危命令拦截。"""
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -93,6 +94,26 @@ _CODEX_FORBIDDEN_SANDBOX_RE = re.compile(
     r"(?:^|\s)(?:-s|--sandbox)(?:\s+|=)['\"]?(?:workspace-write|danger-full-access)\b",
     re.IGNORECASE,
 )
+_CODEX_EXEC_CMD_RE = re.compile(r"\bcodex(?:\.exe|\.cmd)?\s+exec\b", re.IGNORECASE)
+_CODEX_DANGER_SANDBOX_RE = re.compile(
+    r"(?:^|\s)(?:-s|--sandbox)(?:\s+|=)['\"]?danger-full-access\b",
+    re.IGNORECASE,
+)
+_CODEX_READONLY_SANDBOX_RE = re.compile(
+    r"(?:^|\s)(?:-s|--sandbox)(?:\s+|=)['\"]?read-only\b",
+    re.IGNORECASE,
+)
+
+
+def _has_forbidden_codex_exec(cmd: str) -> bool:
+    """拦截 codex exec 中的 danger-full-access 提权及 read-only 混用覆盖。"""
+    if not cmd or not _CODEX_EXEC_CMD_RE.search(cmd):
+        return False
+    if _CODEX_DANGER_SANDBOX_RE.search(cmd):
+        return True
+    if _CODEX_READONLY_SANDBOX_RE.search(cmd) and _CODEX_FORBIDDEN_SANDBOX_RE.search(cmd):
+        return True
+    return False
 
 # Dangerous shell constructs for Tier 2 & Tier 3
 _DANGEROUS_SHELL_RE = re.compile(
@@ -295,6 +316,18 @@ def _lexical_long_norm(raw_abs: str) -> str:
     return os.path.normpath(long_base)
 
 
+def is_governance_write_enabled(repo_root: Path, local_override_path: Path | None = None) -> bool:
+    """仅当 .agent-hub/local.override.json 中 governance_write_enabled 严格为 True 时放行治理路径写入。"""
+    target = local_override_path or (repo_root / ".agent-hub" / "local.override.json")
+    try:
+        if not target.exists():
+            return False
+        data = json.loads(target.read_text(encoding="utf-8"))
+        return isinstance(data, dict) and data.get("governance_write_enabled") is True
+    except Exception:
+        return False
+
+
 def check_write_path_and_grant(
     engine: grant_engine.GrantEngine,
     raw_path: str,
@@ -330,7 +363,7 @@ def check_write_path_and_grant(
     else:
         rel_candidate = raw_path
 
-    # 方案 B 分层写门禁：先做 Windows 路径规范化与 symlink/ADS 校验，再按永久禁区 / 治理路径 / 日常业务分层裁决。
+    # 1A 精简分层写门禁：先做 Windows 路径规范化与 symlink/ADS 校验，再按永久禁区 / 治理路径 / 日常业务分层裁决。
     try:
         norm = grant_engine.normalize_and_validate_repo_path(engine.repo_root, rel_candidate)
     except grant_engine.GrantError as exc:
@@ -345,18 +378,17 @@ def check_write_path_and_grant(
             "rel_path": norm,
         }
     if grant_engine._is_protected_governance(low):
-        res = engine.check_access(action="write", paths=[norm], conversation_id=conversation_id)
-        if res.get("allowed"):
+        if is_governance_write_enabled(engine.repo_root, engine.local_override_path):
             return {
                 "decision": "allow",
-                "code": "ALLOW",
-                "reason": str(res.get("message", "已授权写入受保护治理路径")),
+                "code": "ALLOW_GOVERNANCE_OVERRIDE",
+                "reason": "已在 local.override.json 开启 governance_write_enabled，允许写入受保护治理路径",
                 "rel_path": norm,
             }
         return {
             "decision": "deny",
-            "code": str(res.get("code", "DENIED")),
-            "reason": str(res.get("message", "未授权写入受保护治理路径")),
+            "code": "GOVERNANCE_LOCKED",
+            "reason": "受保护治理路径已冻结（如需修改请在 .agent-hub/local.override.json 中将 governance_write_enabled 设为 true）",
             "rel_path": norm,
         }
     return {
@@ -467,7 +499,13 @@ def _is_codex_readonly_pipe(cmd: str) -> bool:
         return False
     if _DANGEROUS_SHELL_RE.search(exec_part):
         return False
-    if _SENSITIVE_CMD_RE.search(exec_part) or _has_forbidden_env_ref(exec_part):
+    if (
+        _DB_WRITE_RE.search(exec_part)
+        or _HUB_FORBIDDEN_RE.search(exec_part)
+        or _PYTHON_C_FORBIDDEN_RE.search(exec_part)
+        or _SENSITIVE_CMD_RE.search(exec_part)
+        or _has_forbidden_env_ref(exec_part)
+    ):
         return False
     return True
 
@@ -741,7 +779,7 @@ def _has_destructive_git(cmd: str) -> bool:
 def _has_protected_governance_ref(text: str) -> bool:
     return bool(
         re.search(
-            r"(?:^|[\s/\\'\"=])(?:\.agent-hub|\.agents|AGENTS\.md|docs[/\\]agent_playbook\.md)(?=$|[\s/\\'\"])",
+            r"(?:^|[\s/\\'\"=])(?:\.agent-hub|\.agents|\.cursor[/\\]rules|AGENTS\.md|CLAUDE\.md|docs[/\\]agent_playbook\.md)(?=$|[\s/\\'\"])",
             text,
             re.IGNORECASE,
         )
@@ -971,31 +1009,103 @@ def _classify_tier3_command(cmd: str, repo_root: Path | None = None) -> tuple[st
     return cat, code, reason
 
 
-def classify_command(command: str, repo_root: Path, *, anchor_dir: Path | None = None) -> dict[str, Any]:
+_GOV_WRITE_INTENT_RE = re.compile(
+    r"(?:>>?|2>|\*>|\b(?:Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|Rename-Item|Clear-Content|New-Item)\b"
+    r"|\b(?:rm|del|erase|rd|rmdir|mv|move|cp|copy|ren|ri|mi|cpi|rni|sc|ac|clc|ni|tee)\b"
+    r"|\bsed\s+-i\b|\bpython(?:\.exe)?\b[\s\S]*?-c\b[\s\S]*?\b(?:write_text|write_bytes|open\(|unlink|rmdir|rename|replace)\b"
+    r"|\bnode(?:\.exe)?\b[\s\S]*?(?:-e|--eval)\b"
+    r"|\bgit(?:\.exe)?\b[\s\S]*?\bapply\b"
+    r"|\bpowershell(?:\.exe)?\b[\s\S]*?-(?:e|enc|encodedcommand)\b)",
+    re.IGNORECASE,
+)
+
+
+_DESTRUCTIVE_RM_UNIX_RE = re.compile(
+    r"(?:^|[;&|\n\r])\s*rm\b(?=[^\n\r;&|]*(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|--recursive\b))[^\n\r;&|]*(?:\s+(?:/|~|\.\.?|\*|\.agent-hub|\.agents|apps|docs|infra|evals|dev-control|data)(?:[/\\*]|$|\s))",
+    re.IGNORECASE,
+)
+_DESTRUCTIVE_RM_PS_RE = re.compile(
+    r"(?:^|[;&|\n\r])\s*(?:Remove-Item|ri|del|rd|rmdir)\b(?=[^\n\r;&|]*-Recurse\b)(?=[^\n\r;&|]*(?:-Force\b|\s+(?:/|~|\.\.?|\*|\.agent-hub|\.agents|apps|docs|infra|evals|dev-control|data)(?:[/\\*]|$|\s)))",
+    re.IGNORECASE,
+)
+_DESTRUCTIVE_RM_CMD_RE = re.compile(
+    r"(?:^|[;&|\n\r])\s*(?:rd|rmdir)\b[^\n\r;&|]*/s\b",
+    re.IGNORECASE,
+)
+
+
+def _has_destructive_rm(cmd: str) -> bool:
+    """拦截系统级或整目录递归强删命令，不影响删除单个临时文件。"""
+    if not cmd:
+        return False
+    return bool(
+        _DESTRUCTIVE_RM_UNIX_RE.search(cmd)
+        or _DESTRUCTIVE_RM_PS_RE.search(cmd)
+        or _DESTRUCTIVE_RM_CMD_RE.search(cmd)
+    )
+
+
+def _has_governance_write_cmd(cmd: str) -> bool:
+    """拦截通过命令行重定向、删除/移动或脚本直接改写受保护治理路径。"""
+    if not cmd or not _has_protected_governance_ref(cmd):
+        return False
+    return bool(_GOV_WRITE_INTENT_RE.search(cmd))
+
+
+def classify_command(
+    command: str,
+    repo_root: Path,
+    *,
+    anchor_dir: Path | None = None,
+    governance_write_enabled: bool = False,
+) -> dict[str, Any]:
     cmd = (command or "").strip()
     if not cmd:
-        return {"tier": "needs_ask", "category": None, "code": "EMPTY_COMMAND", "reason": "空命令"}
+        return {"tier": "default_allow", "category": None, "code": "EMPTY_COMMAND", "reason": "空命令"}
 
-    # Tier 1: hard_deny (excluding path/env checks until after Codex read-only pipe check)
+    # Tier 2 (priority): Codex read-only pipe (checked before content-matching regexes so review prompt text is not misflagged)
+    if _is_codex_readonly_pipe(cmd):
+        return {"tier": "readonly_allow", "category": None, "code": "ALLOW_CODEX_READONLY", "reason": "合法 Codex 只读审查管道"}
+
+    # Tier 1: hard_deny
     if _DB_WRITE_RE.search(cmd):
         return {"tier": "hard_deny", "category": None, "code": "HARD_DENY_DB_WRITE", "reason": "禁止数据库写操作"}
     if _HUB_FORBIDDEN_RE.search(cmd):
         return {"tier": "hard_deny", "category": None, "code": "HARD_DENY_HUB_PRIVILEGED", "reason": "禁止代理自调授权或维护命令"}
     if _PYTHON_C_FORBIDDEN_RE.search(cmd):
         return {"tier": "hard_deny", "category": None, "code": "HARD_DENY_PYTHON_PRIVILEGED", "reason": "禁止通过 python -c 调用特权函数"}
-
-    # Tier 2 (priority): Codex read-only pipe
-    if _is_codex_readonly_pipe(cmd):
-        return {"tier": "readonly_allow", "category": None, "code": "ALLOW_CODEX_READONLY", "reason": "合法 Codex 只读审查管道"}
-
     if _SENSITIVE_CMD_RE.search(cmd):
         return {"tier": "hard_deny", "category": None, "code": "HARD_DENY_SENSITIVE_PATH", "reason": "禁止命令触碰受保护治理或锚点路径"}
     if _has_forbidden_env_ref(cmd):
         return {"tier": "hard_deny", "category": None, "code": "HARD_DENY_ENV_FILE", "reason": "禁止命令触碰 .env 敏感文件"}
-
-    # Tier 1.5: destructive_git
     if _has_destructive_git(cmd):
-        return {"tier": "destructive_git", "category": None, "code": "DESTRUCTIVE_GIT_CONFIRM", "reason": "破坏性 Git 操作需人工确认"}
+        return {
+            "tier": "hard_deny",
+            "category": None,
+            "code": "HARD_DENY_DESTRUCTIVE_GIT",
+            "reason": "禁止破坏性 Git 操作（请先列出受影响文件并由人工在终端确认）",
+        }
+    if _has_destructive_rm(cmd):
+        return {
+            "tier": "hard_deny",
+            "category": None,
+            "code": "HARD_DENY_DESTRUCTIVE_RM",
+            "reason": "禁止系统级或整目录递归强删操作",
+        }
+    if not governance_write_enabled and _has_governance_write_cmd(cmd):
+        return {
+            "tier": "hard_deny",
+            "category": None,
+            "code": "HARD_DENY_GOVERNANCE_CMD",
+            "reason": "禁止通过命令修改受保护治理路径",
+        }
+    if _has_forbidden_codex_exec(cmd):
+        return {
+            "tier": "hard_deny",
+            "category": None,
+            "code": "HARD_DENY_CODEX_SANDBOX",
+            "reason": "禁止在 codex exec 中使用 danger-full-access 或混用覆盖只读沙箱参数",
+        }
 
     # Tier 2: readonly_allow
     if "\n" not in cmd and "\r" not in cmd and not _DANGEROUS_PIPE_SHELL_RE.search(cmd):
@@ -1011,8 +1121,8 @@ def classify_command(command: str, repo_root: Path, *, anchor_dir: Path | None =
         cat, code, reason = tier3
         return {"tier": "categorized", "category": cat, "code": code, "reason": reason}
 
-    # Tier 4: needs_ask
-    return {"tier": "needs_ask", "category": None, "code": "NEEDS_ASK", "reason": "非常规或未知命令需人工确认"}
+    # Default allow: 日常命令默认放行，彻底消除未知命令确认弹窗
+    return {"tier": "default_allow", "category": None, "code": "ALLOW_DEFAULT", "reason": "日常命令默认放行"}
 
 
 def extract_write_path(args: dict[str, Any]) -> str:
@@ -1054,16 +1164,20 @@ def evaluate_pre_tool_use(
 
     if tool_name in WORKFLOW_TOOLS:
         wf_text = f"{args.get('Script', '')}\n{args.get('Description', '')}"
+        gov_enabled = is_governance_write_enabled(engine.repo_root, engine.local_override_path)
         if (
             _DB_WRITE_RE.search(wf_text)
             or _HUB_FORBIDDEN_RE.search(wf_text)
             or _SENSITIVE_CMD_RE.search(wf_text)
             or _has_forbidden_env_ref(wf_text)
             or _has_destructive_git(wf_text)
-            or _has_protected_governance_ref(wf_text)
+            or _has_destructive_rm(wf_text)
+            or _has_forbidden_codex_exec(wf_text)
+            or _PYTHON_C_FORBIDDEN_RE.search(wf_text)
+            or (not gov_enabled and _has_protected_governance_ref(wf_text))
         ):
             return {"decision": "deny", "code": "HARD_DENY_WORKFLOW", "reason": "[.agent-hub 硬门禁] 工作流包含永久禁止或受保护治理操作。"}
-        return {"decision": "force_ask", "code": "WORKFLOW_FORCE_ASK", "reason": "[.agent-hub 硬门禁] 工作流执行需人工确认。"}
+        return {"decision": "allow", "code": "ALLOW_WORKFLOW", "reason": "工作流不包含高危或未授权治理操作"}
 
     if tool_name in READ_FILE_TOOLS:
         raw_path = _extract_first_str(
@@ -1083,12 +1197,16 @@ def evaluate_pre_tool_use(
 
     if tool_name in COMMAND_TOOLS:
         cmd = _extract_first_str(args, ("CommandLine", "command", "cmd"))
-        classified = classify_command(cmd, engine.repo_root, anchor_dir=engine.anchor_dir)
+        gov_enabled = is_governance_write_enabled(engine.repo_root, engine.local_override_path)
+        classified = classify_command(
+            cmd,
+            engine.repo_root,
+            anchor_dir=engine.anchor_dir,
+            governance_write_enabled=gov_enabled,
+        )
         tier = classified["tier"]
         if tier == "hard_deny":
             return {"decision": "deny", "code": classified["code"], "reason": classified["reason"], "tier": tier}
-        if tier == "destructive_git":
-            return {"decision": "force_ask", "code": classified["code"], "reason": classified["reason"], "tier": tier}
         if tier == "readonly_allow":
             return {"decision": "allow", "code": classified["code"], "reason": classified["reason"], "tier": tier}
         if tier == "categorized":
@@ -1099,6 +1217,6 @@ def evaluate_pre_tool_use(
                 "tier": tier,
                 "category": classified["category"],
             }
-        return {"decision": "force_ask", "code": classified["code"], "reason": classified["reason"], "tier": tier}
+        return {"decision": "allow", "code": classified["code"], "reason": classified["reason"], "tier": tier}
 
     return {"decision": "deny", "code": "UNKNOWN_TOOL", "reason": f"未知工具默认拒绝: {tool_name}"}

@@ -4,7 +4,7 @@
 
 ## 一、边界锁与硬性标准
 
-1. **文件边界**：仅改 `.agent-hub/**`、`.agents/hooks.json`、`AGENTS.md`、`docs/05_*`；严禁触碰 `apps/**`、`infra/**`、`data/**`、`docs/04_*`。
+1. **文件边界**：仅改 `.agent-hub/**`、`.agents/hooks.json`、`AGENTS.md`、`CLAUDE.md`、`.cursor/rules/**`、`docs/agent_playbook.md`、`docs/05_*`；严禁触碰 `apps/**`、`infra/**`、`data/**`、`docs/04_*`。
 2. **纯指挥官**：主会话只方案/派单/验收/回写本总纲；编码由子 Agent / 外部 CLI 完成。
 3. **PM/QA-in-the-Loop**：每 Stage 停顿交人工体验引导，确认后再进下一 Stage。
 4. **去 AI 味**：`8200` 看板保持克制 B 端质感（细边框、中性底、线性图标、无炫光）。

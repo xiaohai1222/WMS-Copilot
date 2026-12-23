@@ -5,8 +5,8 @@ alwaysApply: true
 
 # Cursor 在 WMS-Copilot 项目中的协作规范
 
-1. **唯一权威与底线继承**：项目流程与红线以根目录 `AGENTS.md` 为唯一权威（全局基线 `GEMINI.md v2026-12-22.1`）；若未自动加载全局规则，须直接遵守 `AGENTS.md` 继承的默认只读授权锁、实证不虚报、风险分级双审与已有阻塞禁超时降级底线；专项细则按 `AGENTS.md` 触发条件必读 `docs/agent_playbook.md`。
+1. **唯一权威与底线继承**：项目流程与红线以根目录 `AGENTS.md` 为唯一权威（全局基线 `GEMINI.md v2026-12-22.2`）；若未自动加载全局规则，须直接遵守 `AGENTS.md` 继承的默认只读授权锁、实证不虚报、风险分级双审与已有阻塞禁超时降级底线；专项细则按 `AGENTS.md` 触发条件必读 `docs/agent_playbook.md`。
 2. **运行模式边界**：
    - **Worker 模式（被派单，默认 `frontend`）**：严格只在派单指定目录（默认 `apps/web/**`）内修改代码，禁止越界修改后端、评测或 `docs/04_*`。
-   - **Commander 模式（用户直接以 Cursor 作总控）**：先读 `.agent-hub/PROTOCOL.md`（仅作 CLI 调度机制参考）并跑 `python .agent-hub/bin/hub.py plan --host cursor` 动态派单或按 `AGENTS.md` 分级执行，验收后按档位要求回写大纲（仅大阶段或档位 3 适用）。
+   - **Commander 模式（用户直接以 Cursor 作总控）**：先读 `.agent-hub/PROTOCOL.md`（仅作 CLI 调度机制参考）并跑 `python .agent-hub/bin/hub.py plan --host cursor` 动态派单或按 `AGENTS.md` 分级执行，验收后按 `AGENTS.md` 串行闭环要求回写大纲。
 3. **前端契约（改动 `apps/web/**` 时适用）**：核对 `docs/architecture.md` 严守 SSE 事件协议与端口（前端 `3001` / 网关 `8100`）；保留 Mock/Real 一键切换；全中文脱敏，视觉遵循 `docs/agent_playbook.md` 去 AI 味细则。

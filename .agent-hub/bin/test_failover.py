@@ -217,7 +217,8 @@ class TestCodexWindowsShellGuard(unittest.TestCase):
         registry = json.loads(registry_path.read_text(encoding="utf-8"))
         cmd = registry["agents"]["codex"]["dispatch_cmd"]
         self.assertIn("-s", cmd)
-        self.assertIn("danger-full-access", cmd)
+        self.assertIn("workspace-write", cmd)
+        self.assertNotIn("danger-full-access", cmd)
         self.assertIn("notify=[]", cmd)
         self.assertIn("--ephemeral", cmd)
 

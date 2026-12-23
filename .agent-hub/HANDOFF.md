@@ -6,31 +6,19 @@
 
 ---
 
-## 一、本次已完成：安全隔离与方案 B 门禁体系
+## 一、本次已完成：1A 精简门禁与跨工具治理收敛
 
-1. **阶段 2A~2D、波次 1~2 已落地**：
-   - Cursor 动态选模、Worktree 物理隔离与防漂移/越界合并门禁、HMAC 哈希链防回滚授权引擎（`grant_engine.py`）、策略引擎（`hook_policy.py`）、生命周期钩子（`agy_hook.py`）。
-   - 上下文膨胀预警改为按模型窗口 `70% / 85% / 95%` + 5% 迟滞防抖；主会话 `Stop` 不再误关维护态。
-2. **方案 B 与 3 项收尾 Bug**：
-   - **日常零打扰**：仓内业务文件写入、仓库根目录只读（Bug 1）、可信测试/检查/构建/重启/合规隔离派单、纯业务文件 `merge_worktree` 均免 PowerShell 票据直放。
-   - **底线硬锁**：永久禁区（`.env*`/`.git`/状态库/锚点）硬拒；治理路径（`.agent-hub/`、`.agents/`、`AGENTS.md`、`docs/agent_playbook.md`）直接写入或合回都必须双条件维护态 + 有效票据（独立于 `require_grant` 开关）；破坏性 Git、工作流、非常规脚本需人工确认；关闭长参数缩写，跟踪 `cd` 工作目录，拦截测试输出参数写入治理目录/仓外。
-   - **Bug 2**：`PostToolUse` 不再误吊销正常/分类命令的票据（只在 `hard_deny` 时吊销）。
-   - **Bug 3**：`hub.py` 中 `_record_host_task` / `_finish_failed_task` 两处 `run_id` 未定义已修复。
-3. **验证结果**：`test_grant_engine.py` 13/13、`test_agy_hook.py` 36/36、`test_hub_scheduler.py` 定向门禁与防缩写 2/2，全部通过。
-4. **独立审查**：Codex 方案前置审 2 轮 + 交付终审 2 轮，指出的阻塞已全部修复并补了对抗单测；第 3 轮终审因 Codex 额度耗尽中断（未检出新阻塞），**Codex 第 3 轮未完成（原因：额度耗尽）**。
+1. **1A 精简门禁体系落地**：
+   - **日常零打扰**：仓内业务文件写入与常规命令默认免弹窗放行；保留数据库写、破坏性 Git、整目录递归强删、`.env` 敏感文件与命令行改写治理路径硬拒。
+   - **治理路径双开关保护**：受保护治理路径（`.agent-hub/`、`.agents/`、`AGENTS.md`、`CLAUDE.md`、`.cursor/rules/`、`docs/agent_playbook.md`）默认冻结，仅当 `.agent-hub/local.override.json` 中 `"governance_write_enabled": true` 时放行；外部 CLI 独立进程靠 `--owned-files` + Worktree + `merge_worktree` 合并门禁兜底。
+   - **全链路结算取证**：`AGENTS.md`、`docs/agent_playbook.md` 与 `agy_hook.py` 统一要求全部工作结束后跑 `hub.py agy-stats` / `hub.py summary` 取证出 4 列实测表。
 
 ---
 
-## 二、明天公司首要事项（先把这一套收完并封箱，再推进主线）
+## 二、封箱前确认事项
 
-1. **可选复核**：Codex 额度恢复后，可补跑 1 次只读终审确认（重点核对 `hook_policy.py` 的可信入口与输出参数拦截）。
-2. **公司机亲测**：`git pull` 后简单体验——改业务文件、跑测试是否零弹窗；尝试改 `.agent-hub/` 是否被拦。如有规则微调一并收口。
-3. **公司机首次使用注意**：`.agent-hub/local.override.json` 与 state 目录不入 Git，公司机按 `local.override.example.json` 本地生成即可；授权锚点在仓外（`LOCALAPPDATA`），首次使用会自动初始化。
-4. **一键封箱命令（确认满意后在项目根目录 PowerShell 执行）**：
-   ```powershell
-   python .agent-hub/bin/hub.py grant revoke --all --reason "方案B收尾封箱"; python .agent-hub/bin/hub.py maintenance disable --reason "方案B收尾封箱"; python -c "import json; from pathlib import Path; p=Path('.agent-hub/local.override.json'); d=json.loads(p.read_text(encoding='utf-8')); d['maintenance_unlock_allowed']=False; p.write_text(json.dumps(d, ensure_ascii=False, indent=2)+'\n', encoding='utf-8'); print('SEALED OK')"
-   ```
-   > 封箱后**新开一个会话**，切回 WMS-Copilot 主线。
+1. **恢复双开关**：确认 `.agents/hooks.json` 中 `"enabled": true`，且 `.agent-hub/local.override.json` 中 `"governance_write_enabled": false`。
+2. **真机实测与提交**：实测写业务文件免弹窗、写治理文件硬拒、跑 `agy-stats` 免弹窗通过后，再确认封箱并提交；封箱后**新开一个会话**，切回 WMS-Copilot 主线。
 
 ---
 

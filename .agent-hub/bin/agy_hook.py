@@ -630,7 +630,12 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
         total_slots = sum(int(s) for s in pool.values() if isinstance(s, (int, float)) and s > 0)
         if total_slots > 0:
             lines.append(f"并发池: 共 {total_slots} 槽位（{', '.join(details)}），并发派单必传 --owned-files")
-    lines.append("权威入口: 流程与红线以 GEMINI.md 与 AGENTS.md 为准；进入档位3/调Codex/长脚本/UI/重启前必读 docs/agent_playbook.md")
+    lines.append("权威入口: 流程与红线以 GEMINI.md 与 AGENTS.md 为准；高风险改动/多路协作/调Codex/长脚本/UI/重启前必读 docs/agent_playbook.md")
+    conv_id = str(payload.get("conversationId") or "").strip()
+    if conv_id:
+        lines.append(f"本会话取证命令: python .agent-hub/bin/hub.py agy-stats --conv-id {conv_id}")
+    if hook_policy.is_governance_write_enabled(hub.REPO_ROOT, LOCAL_OVERRIDE_FILE):
+        lines.append("[治理开关提醒] 当前 local.override.json 中 governance_write_enabled=true，改完治理文件后请及时改回 false。")
     if warning := _global_rules_warning():
         lines.append(warning)
     return {
@@ -1102,10 +1107,6 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     if tool_name in RUN_COMMAND_TOOL_NAMES:
         cmd = str(args.get("CommandLine") or args.get("command") or args.get("cmd") or "")
         reminders = _dispatch_reminders(cmd)
-        if not is_subagent and _DESTRUCTIVE_GIT_RE.search(cmd):
-            reminders.append(
-                "破坏性 Git 操作提醒：执行前请确认已向用户列出全部受影响的未提交文件清单，并优先做可恢复备份（如 git stash -u）。"
-            )
         if reminders:
             return {"decision": "allow", "reason": " ".join(reminders)}
         return {"decision": "allow"}
@@ -1192,30 +1193,6 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     return {"decision": "allow"}
 
 
-def _revoke_conversation_grants(
-    engine: grant_engine.GrantEngine,
-    root_conv_id: str | None,
-    reason: str,
-) -> tuple[list[str], str, str]:
-    """Revoke active grants scoped strictly to root_conv_id; skip if conversation_id missing."""
-    if not root_conv_id:
-        return ([], "", "missing_conversation_id")
-    revoked_ids: list[str] = []
-    try:
-        st = engine.get_status()
-        for g in st.get("active_grants") or []:
-            if g.get("conversation_id") == root_conv_id:
-                r = engine.revoke_grant(
-                    grant_id=g["grant_id"],
-                    reason=reason,
-                    revoked_by="hook-post-tool-use",
-                )
-                revoked_ids.extend(r.get("revoked_ids") or [])
-        return (revoked_ids, "", "")
-    except Exception as exc:
-        return (revoked_ids, str(exc), "")
-
-
 def handle_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     """Handle PostToolUse: defense-in-depth revocation scoped to current conversation."""
     tool_call = payload.get("toolCall") or {}
@@ -1235,9 +1212,6 @@ def handle_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
             return {}
         res = hook_policy.check_write_path_and_grant(engine, raw_path, conversation_id=root_conv_id)
         if res.get("decision") != "allow":
-            revoked_ids, revoke_error, skipped = _revoke_conversation_grants(
-                engine, root_conv_id, f"PostToolUse 检测到越界写入自动吊销: {res.get('code')}"
-            )
             _append_audit(
                 "PostToolUse",
                 {
@@ -1245,24 +1219,24 @@ def handle_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                     "path": raw_path,
                     "code": res.get("code"),
                     "conversation_id": root_conv_id,
-                    "revoked_ids": revoked_ids,
-                    "revoke_error": revoke_error,
-                    "revoke_skipped": skipped,
                 },
             )
         return {}
 
-    # 命令事后审计（Bug 2 修复）：仅命中 hard_deny 时按当前会话吊销票据，不再误伤正常或分类命令。
+    # 命令事后审计：仅记录 hard_deny 命令，不再触发旧票据吊销。
     cmd = str(args.get("CommandLine") or args.get("command") or args.get("cmd") or "").strip()
     if not cmd:
         return {}
-    classified = hook_policy.classify_command(cmd, engine.repo_root, anchor_dir=engine.anchor_dir)
+    gov_enabled = hook_policy.is_governance_write_enabled(engine.repo_root, engine.local_override_path)
+    classified = hook_policy.classify_command(
+        cmd,
+        engine.repo_root,
+        anchor_dir=engine.anchor_dir,
+        governance_write_enabled=gov_enabled,
+    )
     tier = classified.get("tier")
     if tier == "hard_deny":
         violated_code = str(classified.get("code") or "HARD_DENY")
-        revoked_ids, revoke_error, skipped = _revoke_conversation_grants(
-            engine, root_conv_id, f"PostToolUse 检测到越界命令自动吊销: {violated_code}"
-        )
         _append_audit(
             "PostToolUse",
             {
@@ -1270,9 +1244,6 @@ def handle_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                 "code": violated_code,
                 "tier": tier,
                 "conversation_id": root_conv_id,
-                "revoked_ids": revoked_ids,
-                "revoke_error": revoke_error,
-                "revoke_skipped": skipped,
             },
         )
     return {}
@@ -1370,8 +1341,10 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     if should_nudge:
         lines.append(_format_quota_summary(compact=True))
         lines.append(
-            "红线锚点：未获授权主控与子任务一律禁写，已批范围内执行，越界或返工重确认；方案与交付双审按主规则执行；实际模型据实填，结算耗时实测，未知注明原因；按需重启并真机实测，严禁虚报；给用户只讲中文人话。"
+            "红线锚点：未获授权主控与子任务一律禁写，已批范围内执行，越界或返工重确认；高风险/多路必出开工前4列分工表与完工后4列实测表+收尾清单；完工出4列表前必跑 hub.py agy-stats / summary 取证，禁不查日志填未知；方案与交付双审按主规则执行；实际模型据实填，按需重启并真机实测，严禁虚报；给用户只讲中文人话。"
         )
+        if hook_policy.is_governance_write_enabled(hub.REPO_ROOT, LOCAL_OVERRIDE_FILE):
+            lines.append("[治理开关提醒] 当前 local.override.json 中 governance_write_enabled=true，改完治理文件后请及时改回 false。")
     if should_warn_ctx:
         pct_text = f"{usage_pct:.1f}%"
         if current_tier >= 95:

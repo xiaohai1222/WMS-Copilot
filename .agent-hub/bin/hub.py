@@ -3568,7 +3568,7 @@ def merge_worktree(
                 "error": f"Worktree 改动越界（超出 owned_files）: {', '.join(out_of_scope)}",
             }
 
-        # 方案 B 合回门禁：无论 require_grant 开关如何，永久禁区无条件拒绝，治理路径强制双条件授权核验，纯业务文件免票合回。
+        # 1A 精简合回门禁：永久禁区无条件拒绝，治理路径强制治理开关核验，纯业务文件免票合回。
         try:
             import grant_engine
 
@@ -3592,17 +3592,14 @@ def merge_worktree(
                 norm_merged.append(norm_p)
 
             if governance_files:
-                grant_res = grant_engine.GrantEngine(root).check_access(
-                    action="write",
-                    paths=governance_files,
-                    conversation_id=run.get("conversation_id"),
-                )
-                if not grant_res.get("allowed"):
+                import hook_policy
+
+                if not hook_policy.is_governance_write_enabled(root):
                     return {
                         "ok": False,
                         "error_code": "GRANT_CHECK_FAILED",
-                        "grant_code": grant_res.get("code"),
-                        "error": f"合回受保护治理路径未通过授权核验: {grant_res.get('message', '')}",
+                        "grant_code": "GOVERNANCE_LOCKED",
+                        "error": "受保护治理路径已冻结（如需合回请在 .agent-hub/local.override.json 中将 governance_write_enabled 设为 true）",
                     }
         except Exception as exc:
             return {
@@ -6894,7 +6891,7 @@ def reconcile_batch(
     until_ts: float | None = None,
     brain_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """按三级编号聚合批次执行记录，检出漏记/悬挂/未入账文件，生成 5 列结算草稿。"""
+    """按三级编号聚合批次执行记录，检出漏记/悬挂/未入账文件，生成 4 列紧凑结算草稿。"""
     clean_batch = str(batch_id or "").strip()
     events, anomalies = load_ledger_events(batch_id=clean_batch)
     items_map: dict[str, dict[str, dict[str, Any]]] = {}
@@ -7106,13 +7103,21 @@ def reconcile_batch(
             "message": f"批次 {clean_batch or '-'} 在账本中无任何执行记录且无有效会话日志",
         })
 
+    def _md_cell(val: Any) -> str:
+        text = str(val if val is not None else "")
+        return text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("|", "\\|").strip()
+
     md_lines = [
-        "| 做了什么 | 实际执行者与模型 | 实测耗时 | Token | 结果 |",
-        "| :--- | :--- | :--- | :--- | :--- |",
+        "| 做了什么 | 执行者与模型 | 耗时 · Token | 结果 |",
+        "| :--- | :--- | :--- | :--- |",
     ]
     for r in rows:
+        title_cell = _md_cell(r["title"])
+        exec_cell = _md_cell(f"{r['executor']} ({r['model']})")
+        metric_cell = _md_cell(f"{r['duration_display']} / {r['tokens_display']}")
+        status_cell = _md_cell(r["status"])
         md_lines.append(
-            f"| {r['title']} | {r['executor']} ({r['model']}) | {r['duration_display']} | {r['tokens_display']} | {r['status']} |"
+            f"| {title_cell} | {exec_cell} | {metric_cell} | {status_cell} |"
         )
     blocking = [a for a in anomalies if a.get("blocking")]
     wall_duration = round(_merged_intervals_duration(intervals), 2)
@@ -7154,7 +7159,7 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
         print("\n[异常与去重明细]")
         for a in res["anomalies"]:
             print(f"  - [{a['code']}] {a['message']}")
-    print("\n[5 列实测结算表草稿]")
+    print("\n[4 列实测结算表草稿]")
     print(res["settlement_markdown"])
     return 0 if res["ok"] else 1
 
@@ -7345,7 +7350,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sum.add_argument("--json", action="store_true", help="以 JSON 格式输出")
     p_sum.set_defaults(func=cmd_summary)
 
-    p_rec = sub.add_parser("reconcile", help="按 batch_id 自动对账并生成 5 列结算草稿")
+    p_rec = sub.add_parser("reconcile", help="按 batch_id 自动对账并生成 4 列紧凑结算草稿")
     p_rec.add_argument("--batch", required=True, help="批次 ID")
     p_rec.add_argument("--expected-items", default=None, help="预期计划项 ID（逗号分隔）")
     p_rec.add_argument("--check-git", action="store_true", help="核对当前 git 改动是否全部入账")

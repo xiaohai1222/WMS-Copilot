@@ -1591,7 +1591,24 @@ class TestLedgerAutoAccountingAndReconcile(unittest.TestCase):
             self.assertIn("done", str(items_by_id["P01"].get("status") or ""))
 
             markdown = str(res.get("settlement_markdown") or "")
-            self.assertIn("| 做了什么 | 实际执行者与模型 | 实测耗时 | Token | 结果 |", markdown)
+            self.assertIn("| 做了什么 | 执行者与模型 | 耗时 · Token | 结果 |", markdown)
+            for md_line in markdown.splitlines():
+                cells = [c for c in md_line.replace("\\|", "<PIPE>").split("|")[1:-1]]
+                self.assertEqual(len(cells), 4, msg=f"每行必须严格 4 列: {md_line}")
+
+        with self._isolated_ledger_env():
+            b_pipe = hub.generate_batch_id()
+            hub.append_ledger_event({
+                "batch_id": b_pipe, "plan_item_id": "P99", "attempt_id": "A01",
+                "phase": "finish", "title": "含|竖线与\n换行", "executor": "codex",
+                "model": "gpt-6.3-astra", "status": "done", "duration_seconds": 3.0, "total_tokens": 100,
+            })
+            r_pipe = hub.reconcile_batch(b_pipe)
+            md_pipe = str(r_pipe.get("settlement_markdown") or "")
+            self.assertEqual(len(md_pipe.splitlines()), 3)
+            data_row = md_pipe.splitlines()[2]
+            self.assertIn("含\\|竖线与 换行", data_row)
+            self.assertEqual(len(data_row.replace("\\|", "<PIPE>").split("|")[1:-1]), 4)
 
     def test_reconcile_batch_detects_dangling_unaccounted_and_missing_items(self) -> None:
         # 1) DANGLING_ATTEMPT: 有 start 无 finish
@@ -1781,7 +1798,24 @@ class TestLedgerAutoAccountingAndReconcile(unittest.TestCase):
             self.assertIn("未知", tok_display)
             self.assertNotIn(tok_display.strip(), ("0", ""))
             markdown = str(res.get("settlement_markdown") or "")
-            self.assertIn("| 做了什么 | 实际执行者与模型 | 实测耗时 | Token | 结果 |", markdown)
+            self.assertIn("| 做了什么 | 执行者与模型 | 耗时 · Token | 结果 |", markdown)
+            for md_line in markdown.splitlines():
+                cells = [c for c in md_line.replace("\\|", "<PIPE>").split("|")[1:-1]]
+                self.assertEqual(len(cells), 4, msg=f"每行必须严格 4 列: {md_line}")
+
+        with self._isolated_ledger_env():
+            b_pipe = hub.generate_batch_id()
+            hub.append_ledger_event({
+                "batch_id": b_pipe, "plan_item_id": "P99", "attempt_id": "A01",
+                "phase": "finish", "title": "含|竖线与\n换行", "executor": "codex",
+                "model": "gpt-6.3-astra", "status": "done", "duration_seconds": 3.0, "total_tokens": 100,
+            })
+            r_pipe = hub.reconcile_batch(b_pipe)
+            md_pipe = str(r_pipe.get("settlement_markdown") or "")
+            self.assertEqual(len(md_pipe.splitlines()), 3)
+            data_row = md_pipe.splitlines()[2]
+            self.assertIn("含\\|竖线与 换行", data_row)
+            self.assertEqual(len(data_row.replace("\\|", "<PIPE>").split("|")[1:-1]), 4)
             self.assertIn("未知", markdown)
 
     def test_reconcile_batch_rejects_empty_batch(self) -> None:
@@ -2349,6 +2383,17 @@ class TestWorktreeIsolationAndMergeGate(unittest.TestCase):
             self.assertEqual((repo / "src" / "other.py").read_text(encoding="utf-8"), "other-v1\n")
             self.assertEqual((repo / "src" / "allowed.py").read_text(encoding="utf-8"), "allowed-v1\n")
             self.assertEqual(self._git(["status", "--porcelain"], cwd=repo).stdout.strip(), "")
+
+            # 3) CLAUDE.md / .cursor/rules/ 受治理锁保护，Worktree 合并越界直接拦截
+            run_id_c = "run_gate_gov_rules_1"
+            created_c = hub.create_worktree(run_id_c, ["CLAUDE.md"], repo_root=repo)
+            self.assertTrue(created_c["ok"], msg=str(created_c))
+            self._register_worktree_run(run_id_c, created_c, repo=repo, owned_files=["CLAUDE.md"])
+            wt_c = Path(created_c["worktree_path"])
+            (wt_c / "CLAUDE.md").write_text("tampered\n", encoding="utf-8")
+            res_c = hub.merge_worktree(run_id_c, repo_root=repo, require_grant=False)
+            self.assertFalse(res_c["ok"])
+            self.assertEqual(res_c.get("error_code"), "GRANT_CHECK_FAILED")
 
     def test_merge_worktree_blocks_base_drift_and_catches_self_commit(self) -> None:
         with self._isolated_worktree_env() as repo:
