@@ -1,36 +1,39 @@
-# WMS-Copilot 会话交接快照（2026-12-22 22:35）
+# 跨电脑无缝交接快照（HANDOFF）
 
-- **当前分支**：`feat/rca-engine-refactor`（已推送至 `origin/feat/rca-engine-refactor`）
-- **本地服务状态**：`:8100`（agent）、`:8101`（mcp）、`:3001`（web）仍运行旧代码，尚未重启。
-- **护栏状态**：**暂未封箱**。明天在公司最终确认无误后再一键封箱，然后新开会话推进主线。
+- **交接时间**：2026-12-23 17:01:19
+- **来源机器**：WIN-KF3R785BE8T
+- **上一任总控主体**：antigravity
+- **Git 分支 / 最近提交**：`feat/rca-engine-refactor` / `7cd51cc chore(rules): 补充单路优先、分工表必填项与正则审阅降噪口径`
 
----
+## 交接说明（下一台电脑的任意总控直接从这里接班）
 
-## 一、本次已完成：1A 精简门禁与跨工具治理收敛
+## 一、今日已完成（2026-12-23 公司机收官）
 
-1. **1A 精简门禁体系落地**：
-   - **日常零打扰**：仓内业务文件写入与常规命令默认免弹窗放行；保留数据库写、破坏性 Git、整目录递归强删、`.env` 敏感文件与命令行改写治理路径硬拒。
-   - **治理路径双开关保护**：受保护治理路径（`.agent-hub/`、`.agents/`、`AGENTS.md`、`CLAUDE.md`、`.cursor/rules/`、`docs/agent_playbook.md`）默认冻结，仅当 `.agent-hub/local.override.json` 中 `"governance_write_enabled": true` 时放行；外部 CLI 独立进程靠 `--owned-files` + Worktree + `merge_worktree` 合并门禁兜底。
-   - **全链路结算取证**：`AGENTS.md`、`docs/agent_playbook.md` 与 `agy_hook.py` 统一要求全部工作结束后跑 `hub.py agy-stats` / `hub.py summary` 取证出 4 列实测表。
+- **当前分支**：`feat/rca-engine-refactor`（已推送至 `origin/feat/rca-engine-refactor`，治理基线已封箱 `governance_write_enabled=false`）。
+- **业务收尾（`f99198d`）**：
+  - `apps/agent/tests/test_graph_and_api.py`：`demo_workspace` 夹具改为显式 `AsyncMock`。
+  - `apps/agent/src/wms_agent/graph/guards.py`：加固 JSON/中英文冒号/转义引号/未闭合引号保守脱敏（方案 A）/括号与 Base64 `=` 填充凭据边界；按来源区分列名白名单（保留 `服务商/租户 ID`，短表名仍强脱敏）；屏蔽正文底层英文 MCP 工具名（如 `query_call_graph` → `调用链分析`，代码围栏内保留）。
+  - `apps/web/components/chat/dev-handoff-card.tsx`：修复代码定位列表重复 `key`。
+  - `docs/04_V2_AI执行大纲与阶段任务清单.md` 与 `docs/interview_qa.md`：已更新 Step 2.3 收尾进度与双视角流式脱敏/防扫表早停面试复盘。
+- **规则优化（`7cd51cc`）**：
+  - `AGENTS.md` 与 `docs/agent_playbook.md`：补充单路优先、分工表必填体量与工具/模型、正则审阅降噪口径。
+- **已实测证据**：
+  - `test_role_views_and_tenant_guard.py` **67/67 passed**、`test_code_explorer.py` **38/38 passed**、前端 `tsc` + `lint` **0 errors**。
+  - 公司机 `mcp`/`agent`/`web` 探活 **200**；非流式 403 越权、跨租户拦截、全表扫描硬拦截与跨轮防继承、纯系统机制放行、客服多轮补租户与正文脱敏、历史回放一致性全部通过。
 
----
+## 二、未验证边界（留待回家全量库）
 
-## 二、封箱前确认事项
+- 公司机 MySQL 缺少全量订单 `2012119D2PPTUE` 与 41GB `wms_log` 大日志库；本地 PG 亦未导入 V1 Demo 知识库切片（`test_rule_only_skips_mcp_tools` 缺 `citations`）。
 
-1. **恢复双开关**：确认 `.agents/hooks.json` 中 `"enabled": true`，且 `.agent-hub/local.override.json` 中 `"governance_write_enabled": false`。
-2. **真机实测与提交**：实测写业务文件免弹窗、写治理文件硬拒、跑 `agy-stats` 免弹窗通过后，再确认封箱并提交；封箱后**新开一个会话**，切回 WMS-Copilot 主线。
+## 三、回家后 4 步实操清单
 
----
+1. **同步代码**：`git pull --ff-only`（今日零新增依赖、零新增 SQL 迁移、零新增 `.env` 变量，无需重装环境）。
+2. **重启三端**：`node dev-control/manager.cjs restart mcp; node dev-control/manager.cjs restart agent; node dev-control/manager.cjs restart web`。
+3. **全量库验收**：用 `dev_li` 实测服务商 `1008` 订单 `2012119D2PPTUE`（核验日志库命中、跨仓源码定位与研发定位浮框），并设置 `$env:E2E_PASSWORD` 后运行 `apps/agent/.venv/Scripts/python.exe evals/e2e_role_acceptance.py`。
+4. **合入 `main` 与后续排期**：验收通过后合入 `main`（12/25 功能硬冻结）；12/26~12/28 全量跑 `eval_dataset.jsonl` + A0 对比、更新 `README.md`、录 3 分钟演示视频并打 `v2.0-final`；12/29~12/31 面试 STAR 话术与 `docs/interview_qa.md` 模拟追问。
 
-## 三、WMS-Copilot 主线进度与下一步
+## 交接时工作区状态参考
 
-- **总体进度**：Phase 2.1 / 2.2 已验收结项；Phase 2.3（多工程读码引擎 + Safe Multi-DB MCP）与 Phase 2.4（双视角输出与研发定位浮框）核心代码已落地；当前停在 **Step 2.3 收尾（研发判定与排障早停改造）**，82 项定向单测曾全绿，待真机实测收官。
-- **8 个业务文件**（已作为独立 `wip` 提交推送，内容未做任何改动）：
-  - `apps/agent/src/wms_agent/graph/{guards,nodes,prompts}.py` + `apps/agent/tests/test_role_views_and_tenant_guard.py`：全表扫描硬拦截（禁继承历史租户绕过）、纯机制提问放行、80 字长追问收口、连续探表 2 轮引导 / 4 轮强制早停、四级终止状态汉化；
-  - `apps/mcp-server/src/wms_mcp/tools/code_explorer.py` + `apps/mcp-server/tests/test_code_explorer.py`：读码与索引边界加固；
-  - `apps/web/components/chat/{activity-capsule,tool-call-card}.tsx`：活动胶囊与工具卡片状态展示优化。
-- **封箱后主线 4 步待办（按顺序）**：
-  1. 修复 `demo_workspace` 测试夹具，跑通 `apps/agent/.venv/Scripts/pytest.exe apps/agent/tests/test_role_views_and_tenant_guard.py` 与 `apps/mcp-server/.venv/Scripts/pytest.exe apps/mcp-server/tests/test_code_explorer.py`；
-  2. 加固 `guards.py` 的 JSON / 冒号格式脱敏边界（属于脱敏护栏，高风险，需走 Codex 前置审 + 终审）；
-  3. 修复 `apps/web` 中 `dev-handoff-card.tsx:157` 重复 key，并跑 `cd apps/web; npx tsc --noEmit; npm run lint`；
-  4. 按顺序重启探活（`node dev-control/manager.cjs restart mcp` → `agent` → `web`），执行 **S5 真机 5 题流式实测**（覆盖正常 / 异常 / 越权 / 多轮追问，校验首包与增量、防瞬时泄露、终稿与历史回放）及研发/客服双角色亲测；通过后回写 `docs/04_V2_AI执行大纲与阶段任务清单.md`，并整理面试复盘到 `docs/interview_qa.md`。
+```text
+(工作区干净)
+```
