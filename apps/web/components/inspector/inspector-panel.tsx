@@ -274,12 +274,15 @@ function SupportCheckPanel({ records }: { records: DatasourceQueryRecord[] }) {
 }
 
 function PrivilegedDatasourceList({ records }: { records: DatasourceQueryRecord[] }) {
+  const [openByKey, setOpenByKey] = useState<Record<string, boolean>>({});
   if (records.length === 0) return null;
   return (
     <section>
       <h3 className="mb-2 px-2 font-medium">数据源查证</h3>
       <div className="space-y-2 px-1">
         {records.map((record, idx) => {
+          const recordKey = `${record.datasource_name || "ds"}-${idx}`;
+          const isOpen = openByKey[recordKey] ?? idx === records.length - 1;
           const cols = record.columns.length > 0 ? record.columns : Object.keys(record.rows[0] ?? {});
           const rowSummary =
             record.rows.length < record.row_count
@@ -288,8 +291,11 @@ function PrivilegedDatasourceList({ records }: { records: DatasourceQueryRecord[
           const sortedRows = sortRowsChronologically(record.rows);
           return (
             <Collapsible.Root
-              key={idx}
-              defaultOpen={idx === records.length - 1}
+              key={recordKey}
+              open={isOpen}
+              onOpenChange={(nextOpen) =>
+                setOpenByKey((prev) => ({ ...prev, [recordKey]: nextOpen }))
+              }
               className="rounded-[10px] border border-line bg-canvas px-3"
             >
               <Collapsible.Trigger className="group flex w-full items-center gap-2 py-2.5 text-left">

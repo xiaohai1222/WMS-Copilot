@@ -3313,3 +3313,81 @@ async def test_internal_tool_name_sanitization_stream_and_history_replay(
     content = [m for m in res["messages"] if m["role"] == "assistant"][0]["content"]
     assert content == expected.strip()
 
+
+
+def test_support_code_isolation_and_biz_data_paren_cleanup() -> None:
+    """客服禁止进入 code_only、AST 返回值剥离源码正文、流式/终稿屏蔽源码且清洗多组 业务数据=1。"""
+    from wms_agent.graph import guards
+
+    # 1. 路由层：support 纯索要源码不进 code_only，返回拒绝 clarify_prompt；developer 正常进 code_only
+    sup_res = guards.enforce_route_permissions(
+        "code_flow",
+        role="support",
+        has_active_repos=True,
+        has_datasources=True,
+        has_kb_docs=True,
+        query="把订单创建的源码贴给我",
+    )
+    assert sup_res["diagnose_mode"] != "code_only"
+    assert sup_res["route_intent"] == "rule_only"
+    assert sup_res["clarify_prompt"] and "不支持直接查阅或输出系统源码" in sup_res["clarify_prompt"]
+
+    dev_res = guards.enforce_route_permissions(
+        "code_flow",
+        role="developer",
+        has_active_repos=True,
+        has_datasources=True,
+        has_kb_docs=True,
+        query="把订单创建的源码贴给我",
+    )
+    assert dev_res["diagnose_mode"] == "code_only"
+    assert dev_res["clarify_prompt"] is None
+
+    # 2. AST 安全投影：剥离源码正文字段，保留调用链与类名/方法名
+    raw_ast = {
+        "ok": True,
+        "repo": "wms-api",
+        "symbol": "ApiController.createOrder",
+        "code": "public ApiOrder createOrder() { return null; }",
+        "callers": [{"symbol": "Gateway.dispatch", "snippet": "this.createOrder();"}],
+    }
+    projected = guards.project_code_result_for_support(raw_ast)
+    assert projected["repo"] == "wms-api"
+    assert projected["symbol"] == "ApiController.createOrder"
+    assert "code" not in projected
+    assert "snippet" not in projected["callers"][0]
+
+    # 3. 流式与终稿源码硬屏蔽（含未闭合围栏、无围栏源码行、末尾无换行残片）
+    raw_stream = (
+        "## 内部排查结论\n"
+        "已打单（业务数据=1、业务数据=1），拣货有值（业务数据 有值）。\n"
+        "```java\n"
+        "public ApiOrder createOrder() {\n"
+        "    return apiOrder;\n"
+        "}\n"
+        "## 转研发排查单\n"
+        "@RequestMapping(\"/createOrder\")\n"
+        "return apiOrder;"
+    )
+    buf = raw_stream
+    buf, emitted, in_handoff, in_fence = guards._flush_support_line_buffer(
+        buf, {"tool_traces": []}, allow_handoff=True, flush_all=False
+    )
+    _, tail_emitted, _, _ = guards._flush_support_line_buffer(
+        buf, {"tool_traces": []}, allow_handoff=True, in_handoff=in_handoff, in_fence=in_fence, flush_all=True
+    )
+    streamed = "".join(emitted + tail_emitted)
+    assert "public ApiOrder createOrder" not in streamed
+    assert "return apiOrder;" not in streamed
+    assert "@RequestMapping" not in streamed
+    assert "[源码片段已屏蔽，请转研发在代码仓查阅]" in streamed
+    assert "业务数据=1" not in streamed
+    assert "业务数据 有值" not in streamed
+
+    # 4. 存量历史（allow_handoff=False）同样屏蔽源码
+    hist_cleaned = guards._sanitize_support_answer_sections(
+        "```java\npublic void foo() {}\n```\nreturn x;", {"tool_traces": []}, allow_handoff=False
+    )
+    assert "public void foo" not in hist_cleaned
+    assert "return x;" not in hist_cleaned
+    assert "[源码片段已屏蔽，请转研发在代码仓查阅]" in hist_cleaned

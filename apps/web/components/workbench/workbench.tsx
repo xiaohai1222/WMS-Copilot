@@ -267,6 +267,8 @@ export function Workbench() {
           />
         ) : (
           <MessageList
+            sessionId={desk.activeSession?.id ?? null}
+            historyLoaded={desk.activeSession?.historyLoaded ?? true}
             messages={messages}
             userRole={user?.role}
             caseActionBusy={caseActionBusy}

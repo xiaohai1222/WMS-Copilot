@@ -665,7 +665,8 @@ export function useWorkbench() {
   const [threadsLoading, setThreadsLoading] = useState(false);
   const [threadsError, setThreadsError] = useState<string | null>(null);
   const threadsErrorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
+  const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const scopeVersionRef = useRef(0);
 
   const reportThreadsError = useCallback((message: string | null) => {
     if (threadsErrorTimerRef.current) {
@@ -761,9 +762,10 @@ export function useWorkbench() {
 
   // 切换模式 / 账号 / 工作区：中止请求、清空内存态，再按作用域重新加载
   useEffect(() => {
-    abortRef.current?.abort();
+    scopeVersionRef.current += 1;
+    abortControllersRef.current.forEach((ctrl) => ctrl.abort());
+    abortControllersRef.current.clear();
     historyAbortRef.current?.abort();
-    abortRef.current = null;
     historyAbortRef.current = null;
     scopeKeyRef.current = scopeKey;
 
@@ -819,6 +821,9 @@ export function useWorkbench() {
     return () => {
       cancelled = true;
       listController.abort();
+      scopeVersionRef.current += 1;
+      abortControllersRef.current.forEach((ctrl) => ctrl.abort());
+      abortControllersRef.current.clear();
     };
   }, [authStatus, mode, token, workspaceId, user?.id, scopeKey, loadRemoteThreads, reportThreadsError]);
 
@@ -840,12 +845,13 @@ export function useWorkbench() {
   }, [hydrated, mode, sessions, user?.id]);
 
   const consume = useCallback(async (sessionId: string, messageId: string, request: Parameters<typeof openEventStream>[0]) => {
-    abortRef.current?.abort();
+    const scopeVersion = scopeVersionRef.current;
+    abortControllersRef.current.get(sessionId)?.abort();
     const controller = new AbortController();
-    abortRef.current = controller;
+    abortControllersRef.current.set(sessionId, controller);
     try {
       for await (const event of openEventStream(request, modeRef.current, controller.signal)) {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || scopeVersion !== scopeVersionRef.current) return;
         setSessions((current) =>
           sortSessions(
             current.map((session) =>
@@ -855,7 +861,7 @@ export function useWorkbench() {
         );
       }
     } catch (error) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || scopeVersion !== scopeVersionRef.current) return;
       const message = error instanceof Error ? error.message : "流式输出中断";
       setSessions((current) =>
         current.map((session) =>
@@ -868,11 +874,16 @@ export function useWorkbench() {
         ),
       );
     } finally {
-      setSessions((current) =>
-        current.map((session) =>
-          session.id === sessionId ? finishStreaming(session, messageId) : session,
-        ),
-      );
+      if (abortControllersRef.current.get(sessionId) === controller) {
+        abortControllersRef.current.delete(sessionId);
+      }
+      if (scopeVersion === scopeVersionRef.current) {
+        setSessions((current) =>
+          current.map((session) =>
+            session.id === sessionId ? finishStreaming(session, messageId) : session,
+          ),
+        );
+      }
     }
   }, []);
 
@@ -1035,8 +1046,7 @@ export function useWorkbench() {
   );
 
   const newChat = useCallback(() => {
-    abortRef.current?.abort();
-    // Lazy Draft：不插入空会话，进入右侧欢迎页，首条消息发送时再真正建 Session
+    // Lazy Draft：不插入空会话，进入右侧欢迎页，首条消息发送时再真正建 Session（不中止后台仍在接收的旧会话）
     setActiveId(null);
     activeIdRef.current = null;
   }, []);
@@ -1155,6 +1165,8 @@ export function useWorkbench() {
 
   const deleteSession = useCallback(
     async (sessionId: string) => {
+      abortControllersRef.current.get(sessionId)?.abort();
+      abortControllersRef.current.delete(sessionId);
       const wasActive = activeId === sessionId;
       let removed: Session | undefined;
       setSessions((current) => {
@@ -1211,9 +1223,11 @@ export function useWorkbench() {
       const prevActiveId = activeIdRef.current;
       const wasActive = prevActiveId !== null && idSet.has(prevActiveId);
 
+      idSet.forEach((id) => {
+        abortControllersRef.current.get(id)?.abort();
+        abortControllersRef.current.delete(id);
+      });
       if (wasActive) {
-        abortRef.current?.abort();
-        abortRef.current = null;
         historyAbortRef.current?.abort();
         historyAbortRef.current = null;
         setActiveId(null);

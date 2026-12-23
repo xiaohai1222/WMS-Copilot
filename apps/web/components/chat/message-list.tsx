@@ -1,6 +1,7 @@
 "use client";
 
-import { BookmarkPlus } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ArrowDown, BookmarkPlus } from "lucide-react";
 import { ActivityCapsule } from "@/components/chat/activity-capsule";
 import { CaseHitBanner } from "@/components/chat/case-hit-banner";
 import { DevHandoffCard } from "@/components/chat/dev-handoff-card";
@@ -61,6 +62,8 @@ function hasTurnEvidence(message: AssistantMessage): boolean {
 }
 
 export function MessageList({
+  sessionId,
+  historyLoaded = true,
   messages,
   userRole,
   activeCite,
@@ -76,6 +79,8 @@ export function MessageList({
   onBypassCaseHit,
   onCaptureCase,
 }: {
+  sessionId?: string | null;
+  historyLoaded?: boolean;
   messages: ChatMessage[];
   userRole?: UserRole | null;
   activeCite?: number | null;
@@ -96,8 +101,52 @@ export function MessageList({
     suggestion: CaseSuggestionData;
   }) => void;
 }) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef(true);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
+
+  const lastMessage = messages[messages.length - 1];
+  const lastContentLen = lastMessage?.content.length ?? 0;
+
+  // 切换会话或历史记录加载完成时，立即滚动到底部
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !historyLoaded || messages.length === 0) return;
+    el.scrollTop = el.scrollHeight;
+    isNearBottomRef.current = true;
+    setShowScrollBottom(false);
+  }, [sessionId, historyLoaded, messages.length]);
+
+  // 流式输出或新增消息时，仅当用户停在底部附近才自动跟随
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !isNearBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [messages.length, lastContentLen]);
+
+  function handleScroll() {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    isNearBottomRef.current = distanceFromBottom < 80;
+    setShowScrollBottom(distanceFromBottom > 160);
+  }
+
+  function scrollToBottom() {
+    const el = scrollRef.current;
+    if (!el) return;
+    isNearBottomRef.current = true;
+    setShowScrollBottom(false);
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+  }
+
   return (
-    <div className="thin-scroll min-h-0 flex-1 overflow-y-auto border-b border-line scroll-pb-4">
+    <div className="relative flex min-h-0 flex-1 flex-col">
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        className="thin-scroll min-h-0 flex-1 overflow-y-auto border-b border-line scroll-pb-4"
+      >
       <div
         className="mx-auto flex w-full flex-col gap-7 px-6 pt-6 pb-12"
         style={{ maxWidth: CONTENT_MAX_WIDTH }}
@@ -227,5 +276,17 @@ export function MessageList({
         })}
       </div>
     </div>
+    {showScrollBottom ? (
+      <button
+        type="button"
+        onClick={scrollToBottom}
+        aria-label="直达底部"
+        title="直达底部"
+        className="absolute bottom-4 left-1/2 z-10 flex size-8 -translate-x-1/2 items-center justify-center rounded-full border border-line bg-canvas text-muted shadow-sm transition-colors hover:border-line-strong hover:text-ink"
+      >
+        <ArrowDown className="size-4" />
+      </button>
+    ) : null}
+  </div>
   );
 }

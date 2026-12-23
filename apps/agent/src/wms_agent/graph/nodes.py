@@ -50,6 +50,9 @@ from wms_agent.graph.guards import (
     _resolve_bound_tenants,
     _sanitize_internal_runtime_leak,
     _sanitize_support_answer_sections,
+    SOURCE_BODY_CODE_TOOLS,
+    SUPPORT_ALLOWED_CODE_TOOLS,
+    project_code_result_for_support,
     classify_fast_route,
     detect_route_intent,
     detect_wants_ticket_action,
@@ -593,7 +596,7 @@ async def router_node(
             }
         else:
             if (
-                role in ("admin", "developer", "support")
+                role in ("admin", "developer")
                 and has_active_repos
                 and is_code_flow_query(query)
             ):
@@ -817,7 +820,7 @@ async def diagnose_agent_node(
     workspace_id = state.get("workspace_id")
     scope_context = state.get("data_scope")
     role = (config.get("metadata") or {}).get("user_role", state.get("user_role"))
-    can_direct_code_only = role in ("admin", "developer", "support")
+    can_direct_code_only = role in ("admin", "developer")
     can_internal_code_read = (
         role in ("admin", "developer", "support", "operator")
         and workspace_id is not None
@@ -929,6 +932,7 @@ async def diagnose_agent_node(
             "优先从日志库核对外部请求入参与执行步骤，用真实数据缩小分支范围，再读对应源码。"
             "\n【真实单号查证优先级】真实业务单号（非 CB2026.../YT.../SKU-WH- 等 Demo 单号）严禁先调用内置 Demo 工具，"
             "直接查已启用的真实业务数据源；主订单表返回 0 条时，第二步必须优先查 `wms-log` 日志库对应分表（如 `tb_ordertask_log{supplierId % 100}`），再按需查历史归档表，避免在历史表母表或未知字段上空耗步数，"
+            "查询物流轨迹/签收/退回状态时，若订单主表或历史表（`tb_trackinfo*`）返回 0 条，必须优先查 `wms-log` 的轨迹日志分表 `tb_get_trackinfo_log{supplierId % 100}`（严格携带 `supplierId` 租户精确过滤与单号/运单号精确条件），"
             "绝不可未查日志表就直接下结论“订单不存在”，更不可在没查明真实表/日志前盲目去代码仓搜无关中文词；"
             "研发/技术角色明确要求“结合代码仓定位方法分支”时，查完日志/库表拿到事实后，应继续按代码定位规则"
             "调用代码工具定位真实方法分支，不要查完日志就直接 DONE。"
@@ -970,10 +974,23 @@ async def diagnose_agent_node(
             "② 纯问流程且暂无表名时，可先用模块名或英文入口关键词定位；"
             "③ 连续 2 次搜索返回空结果时必须立即切换搜索维度（真实表名 → 英文类名/方法名 → 接口路径/错误码），严禁原地重复搜同类中文耗尽步数。"
         )
+        visible_code_schemas = (
+            [*CODE_CHAT_TOOL_SCHEMAS]
+            if role in ("admin", "developer")
+            else (
+                [
+                    s
+                    for s in CODE_CHAT_TOOL_SCHEMAS
+                    if (s.get("function") or {}).get("name") in SUPPORT_ALLOWED_CODE_TOOLS
+                ]
+                if role == "support"
+                else []
+            )
+        )
         if code_only_mode:
-            read_schemas = [*CODE_CHAT_TOOL_SCHEMAS]
+            read_schemas = visible_code_schemas
         else:
-            read_schemas = [*read_schemas, *CODE_CHAT_TOOL_SCHEMAS]
+            read_schemas = [*read_schemas, *visible_code_schemas]
     llm = _build_llm(streaming=False, temperature=0.0, max_tokens=1024).bind_tools(read_schemas)
 
     allowed_tenants = list(state.get("allowed_tenants") or [])
@@ -1041,6 +1058,13 @@ async def diagnose_agent_node(
                 summary, duration_ms = await mcp_client.call_datasource_tool(tool_name, arguments)
                 return {**summary, "datasource_name": datasources[datasource_id]["name"]}, duration_ms
             if tool_name in CODE_READ_TOOLS:
+                if role == "operator":
+                    return {"ok": False, "message": "当前角色不支持代码检索。"}, 1
+                if role == "support" and tool_name in SOURCE_BODY_CODE_TOOLS:
+                    return {
+                        "ok": False,
+                        "message": "当前角色仅允许使用调用链与符号定位，不支持读取源码正文。",
+                    }, 1
                 if workspace_id is None or not repos:
                     return {"ok": False, "message": "当前工作区未启用代码仓库。"}, 1
                 arguments = {
@@ -1053,6 +1077,8 @@ async def diagnose_agent_node(
                     return {"ok": False, "message": "该代码仓库未在当前工作区启用。"}, 1
                 arguments["workspace_id"] = workspace_id
                 summary, duration_ms = await mcp_client.call_code_tool(tool_name, arguments)
+                if role == "support":
+                    summary = project_code_result_for_support(summary)
                 return summary, duration_ms
             summary, duration_ms = await mcp_client.call_tool(
                 tool_name, tool_args, allow_write=False

@@ -289,7 +289,7 @@ def classify_fast_route(
     if (
         has_strong_tech
         and not has_entity_or_order
-        and role in ("admin", "developer", "support")
+        and role in ("admin", "developer")
         and has_active_repos
     ):
         return _fast_route("code_flow")
@@ -313,7 +313,7 @@ def enforce_route_permissions(
     clarify_question: str | None = None,
 ) -> dict[str, Any]:
     """全出口统一权限校正。无代码仓或无读码权限时严禁落入 code_only。"""
-    can_access_code = role in ("admin", "developer", "support")
+    can_access_code = role in ("admin", "developer")
     if raw_route == "clarify":
         prompt = (clarify_question or "").strip() or DEFAULT_CLARIFY_PROMPT
         return {
@@ -338,6 +338,17 @@ def enforce_route_permissions(
                 "route_intent": "ops_diagnose",
                 "diagnose_mode": "full",
                 "clarify_prompt": None,
+            }
+        if role in ("operator", "support") and re.search(
+            r"源码|源代码|代码贴|贴代码|方法体|贴给我|代码实现", query
+        ):
+            return {
+                "route_intent": "rule_only",
+                "diagnose_mode": "full",
+                "clarify_prompt": (
+                    "当前账号角色不支持直接查阅或输出系统源码；如需排查具体订单或业务异常，"
+                    "请提供服务商 ID 与单号，我会为您核查业务数据并在必要时生成转研发排查单。"
+                ),
             }
         if has_kb_docs:
             return {
@@ -777,8 +788,62 @@ _TB_NAME_RE = re.compile(r"\btb_[a-z0-9_]+\b", re.IGNORECASE)
 _ERROR_CODE_RE = re.compile(
     r"\b(?:G[1-8]_[A-Z0-9_]+|LLM_TIMEOUT|AGENT_EXECUTION_ERROR|REQUEST_TIMEOUT|TENANT_ACCESS_DENIED)\b"
 )
-_BIZ_DATA_PAREN_RE = re.compile(r"[（(]\s*业务数据\s*[=:：]\s*[A-Za-z0-9_-]+\s*[)）]")
+_BIZ_DATA_PAREN_RE = re.compile(
+    r"[（(]\s*业务数据(?:\s*[=:：]\s*[A-Za-z0-9_-]+|\s+有值)(?:\s*[、,，]\s*业务数据(?:\s*[=:：]\s*[A-Za-z0-9_-]+|\s+有值))*\s*[)）]"
+)
 _OPERATOR_ESCALATION_RE = re.compile(r"(?:或转研发排查|或转技术排查|转研发排查|转技术排查)(?!单)")
+
+SUPPORT_ALLOWED_CODE_TOOLS = frozenset(
+    {
+        "query_call_graph",
+        "trace_table_code_lineage",
+        "trace_cross_repo_flow",
+        "search_code_symbol",
+    }
+)
+SOURCE_BODY_CODE_TOOLS = frozenset(
+    {
+        "read_code_slice",
+        "locate_symbol_definition",
+    }
+)
+_SUPPORT_STRIPPED_CODE_KEYS = frozenset(
+    {
+        "code",
+        "source",
+        "source_code",
+        "snippet",
+        "content",
+        "body",
+        "lines",
+        "line_text",
+        "raw_code",
+        "method_body",
+    }
+)
+_SUPPORT_CODE_MASK = "[源码片段已屏蔽，请转研发在代码仓查阅]"
+_SUPPORT_SOURCE_IMPL_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:public|private|protected)\s+(?:static\s+|final\s+|synchronized\s+)*[\w<>?\[\],.\s]+\([^)]*\)\s*\{?"
+    r"|@(?:RequestMapping|PostMapping|GetMapping|PutMapping|DeleteMapping|Service|Component|Override|Transactional|DS)\b"
+    r"|(?:if|else\s+if|for|while|switch|try|catch)\s*\([^)]*\)\s*\{"
+    r"|return\s+[^;]+;\s*$"
+    r"|(?:this\.|[A-Za-z_]\w*\.)[A-Za-z_]\w*\([^)]*\);\s*$"
+    r")"
+)
+
+
+def project_code_result_for_support(result: Any) -> Any:
+    """对客服调用的 AST 代码工具返回值做安全投影，剥离任何源码正文字段，仅保留元数据与调用关系。"""
+    if isinstance(result, dict):
+        return {
+            k: project_code_result_for_support(v)
+            for k, v in result.items()
+            if str(k).lower() not in _SUPPORT_STRIPPED_CODE_KEYS
+        }
+    if isinstance(result, list):
+        return [project_code_result_for_support(item) for item in result]
+    return result
 
 def _add_path_identifier(identifiers: set[str], raw_path: Any) -> None:
     if not isinstance(raw_path, str) or not raw_path.strip():
@@ -1130,11 +1195,13 @@ def _step_support_line(
     stripped = line.strip()
     if stripped.startswith("```"):
         in_fence = not in_fence
-    elif not in_fence:
-        if _SUPPORT_HANDOFF_HEADING_RE.match(stripped) and not line.lstrip().startswith(">"):
-            in_handoff = True
-        elif _ANY_H2_HEADING_RE.match(stripped):
-            in_handoff = False
+        return _SUPPORT_CODE_MASK, in_handoff, in_fence
+    if in_fence or _SUPPORT_SOURCE_IMPL_RE.match(line):
+        return _SUPPORT_CODE_MASK, in_handoff, in_fence
+    if _SUPPORT_HANDOFF_HEADING_RE.match(stripped) and not line.lstrip().startswith(">"):
+        in_handoff = True
+    elif _ANY_H2_HEADING_RE.match(stripped):
+        in_handoff = False
     safe = (
         _sanitize_support_handoff_line(line)
         if in_handoff
@@ -1145,16 +1212,24 @@ def _step_support_line(
 def _sanitize_support_answer_sections(
     answer: str, state: AgentState, *, allow_handoff: bool
 ) -> str:
-    """客服分段脱敏：allow_handoff=False 时全文脱敏；为 True 时仅转研发排查单段落保留技术细节。"""
-    if not allow_handoff:
-        return _hide_operator_technical_details(answer, state, is_operator=False)
+    """客服分段脱敏：allow_handoff=False 时全文脱敏；为 True 时仅转研发排查单段落保留技术细节；全段均屏蔽源码片段。"""
     in_handoff = False
     in_fence = False
     out: list[str] = []
     for line in answer.splitlines(keepends=True):
         ending = "\n" if line.endswith("\n") else ""
         body = line[:-1] if ending else line
-        safe, in_handoff, in_fence = _step_support_line(body, state, in_handoff, in_fence)
+        if allow_handoff:
+            safe, in_handoff, in_fence = _step_support_line(body, state, in_handoff, in_fence)
+        else:
+            stripped = body.strip()
+            if stripped.startswith("```"):
+                in_fence = not in_fence
+                safe = _SUPPORT_CODE_MASK
+            elif in_fence or _SUPPORT_SOURCE_IMPL_RE.match(body):
+                safe = _SUPPORT_CODE_MASK
+            else:
+                safe = _hide_operator_technical_details(body, state, is_operator=False)
         out.append(safe + ending)
     return "".join(out)
 
@@ -1167,16 +1242,22 @@ def _flush_support_line_buffer(
     in_fence: bool = False,
     flush_all: bool = False,
 ) -> tuple[str, list[str], bool, bool]:
-    """客服流式脱敏，标题、围栏、SQL 和凭证按完整行处理。"""
+    """客服流式脱敏，标题、围栏、SQL 和凭证按完整行处理，严禁源码片段透出。"""
     if not allow_handoff:
-        in_handoff = in_fence = False
+        in_handoff = False
 
     def clean(line: str) -> str:
         nonlocal in_handoff, in_fence
-        if not allow_handoff:
-            return _hide_operator_technical_details(line, state, is_operator=False)
-        safe, in_handoff, in_fence = _step_support_line(line, state, in_handoff, in_fence)
-        return safe
+        if allow_handoff:
+            safe, in_handoff, in_fence = _step_support_line(line, state, in_handoff, in_fence)
+            return safe
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            return _SUPPORT_CODE_MASK
+        if in_fence or _SUPPORT_SOURCE_IMPL_RE.match(line):
+            return _SUPPORT_CODE_MASK
+        return _hide_operator_technical_details(line, state, is_operator=False)
 
     emitted: list[str] = []
     while "\n" in buf:
