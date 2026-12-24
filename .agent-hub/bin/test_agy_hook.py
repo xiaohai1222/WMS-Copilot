@@ -190,33 +190,14 @@ class TestAgyHook(unittest.TestCase):
         self.assertLessEqual(len(msg.splitlines()), 5)
         self.assertLessEqual(len(msg), 400)
 
-    def test_destructive_git_commands(self) -> None:
+    def test_pre_tool_use_allows_git_commands(self) -> None:
         for cmd in (
-            "reset --hard", "reset HEAD~1 --hard", "checkout -- .", "restore .", "restore --worktree .",
-            "branch -D feat", "branch -r -D origin/feat", '-C "my repo" branch -D feat',
-            "clean -f", "clean -df", "clean -fd", "clean -xdf", "clean --force",
-            "clean -d -f", "clean -x --force -d",
-            "push --force origin main", "push origin --force main", "push origin main --force",
-            "push --force-with-lease origin main", "push origin main --force-with-lease",
-            "push origin --force-with-lease=main:abc main",
-            "push -f origin main", "push origin -f main", "push origin main -f",
-            "push -fu origin main", "-C repo push --force origin main", "-C repo branch -D feat",
-            '-C "my repo" push --force origin main', 'push origin "+main"', "push origin '+HEAD:main'",
-            "push origin +main", "push origin +HEAD:main", "push origin main +feat",
+            'git add README.md; if ($?) { git commit -m "docs" }; if ($?) { git push origin main }',
+            "git reset --hard origin/main",
         ):
             with self.subTest(cmd=cmd):
-                self.assertRegex("git " + cmd, agy_hook._DESTRUCTIVE_GIT_RE)
-        for cmd in (
-            "push origin main", "branch -d feat", "clean -n", "restore foo.py", "reset HEAD~1",
-            '-C "my repo" push origin main', "restore .gitignore", "push origin feature-f", "push origin --force-if-includes",
-            "push origin main && other -f", "clean -n; other --force",
-        ):
-            with self.subTest(cmd=cmd):
-                self.assertNotRegex("git " + cmd, agy_hook._DESTRUCTIVE_GIT_RE)
-
-    def test_pre_tool_use_warns_on_destructive_git(self) -> None:
-        result = agy_hook.handle_pre_tool_use(self._run_cmd_payload("git reset --hard origin/main"))
-        self.assertEqual(result.get("decision"), "deny")
+                result = agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd))
+                self.assertEqual(result.get("decision"), "allow")
 
     def test_subagent_title_prefers_short_chinese_prompt(self) -> None:
         prompt = (
@@ -772,7 +753,6 @@ class TestAgyHook(unittest.TestCase):
             "echo x > AGENTS.md",
             "Set-Content .agent-hub/bin/hub.py 'x'",
             "Remove-Item .agents/hooks.json",
-            "git reset --hard HEAD",
             "cat .env",
         ):
             with self.subTest(high_risk_cmd=high_risk_cmd):
@@ -882,8 +862,6 @@ class TestAgyHook(unittest.TestCase):
 
     def test_high_risk_commands_blocked_even_with_grant(self) -> None:
         blocked_cmds = (
-            "git reset --hard HEAD",
-            "git clean -xfd",
             "echo x > AGENTS.md",
             "Remove-Item .agents/hooks.json",
             "cat .env",
@@ -978,7 +956,7 @@ class TestAgyHook(unittest.TestCase):
         )
         self.assertEqual(res_env_still_deny.get("decision"), "deny")
 
-    def test_destructive_git_multistatement_and_exe_variants_deny(self) -> None:
+    def test_git_variants_allow_but_compound_other_guards_still_deny(self) -> None:
         for cmd in (
             'git status; git.exe reset "--hard" HEAD',
             'git -C apps/agent push --force-with-lease origin main',
@@ -986,6 +964,16 @@ class TestAgyHook(unittest.TestCase):
             'git clean -xfd',
         ):
             with self.subTest(cmd=cmd):
+                res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd))
+                self.assertEqual(res.get("decision"), "allow")
+
+        for cmd in (
+            "git add .env",
+            "git status; rm -rf /",
+            'git status; psql -c "DELETE FROM orders"',
+            "git apply --check .cursor/rules/wms-copilot.mdc",
+        ):
+            with self.subTest(compound_deny=cmd):
                 res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd))
                 self.assertEqual(res.get("decision"), "deny")
 

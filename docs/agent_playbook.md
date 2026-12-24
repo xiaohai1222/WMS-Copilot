@@ -49,7 +49,7 @@
   - 开局注入仅输出 4–5 行紧凑动态状态与权威入口锚点；
   - 保留数据库写操作安全红线、并发文件租约防撞车锁；
   - 保留按当前模型上下文窗口百分比的三档压缩预警（`70% / 85% / 95%`，附 `5%` 迟滞防抖；`70%` 轻提醒、`85%` 建议 `/compact`、`95%` 强烈建议交接或开新会话）；
-  - 1A 精简门禁边界：日常业务文件写入与常规命令默认免弹窗放行；数据库写、破坏性 Git、整目录递归强删、`.env` 敏感文件与命令行改写治理路径直接硬拒；受保护治理路径（`.agent-hub/`、`.agents/`、`AGENTS.md`、`CLAUDE.md`、`.cursor/rules/`、`docs/agent_playbook.md`）默认冻结，仅当 `.agent-hub/local.override.json` 中 `"governance_write_enabled": true` 时放行；外部 CLI 独立进程不走反重力 Hook，靠 `--owned-files` + Worktree + `merge_worktree` 合并门禁兜底；
+  - 1A 精简门禁边界：日常业务文件写入与常规命令（含 Git 提交/推送）默认免弹窗放行；数据库写、整目录递归强删、`.env` 敏感文件与命令行改写治理路径直接硬拒；受保护治理路径（`.agent-hub/`、`.agents/`、`AGENTS.md`、`CLAUDE.md`、`.cursor/rules/`、`docs/agent_playbook.md`）默认冻结，仅当 `.agent-hub/local.override.json` 中 `"governance_write_enabled": true` 时放行；外部 CLI 独立进程不走反重力 Hook，靠 `--owned-files` + Worktree + `merge_worktree` 合并门禁兜底；
   - 每 12 步注入 2 行防漂移心跳（第 1 行为实时水位摘要，第 2 行为核心红线提醒）。
 
 ## 5. 「去 AI 味」UI / 交互 / 文案验收细则

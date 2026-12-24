@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 450" width="960" height="450" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#64748B"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#2563EB"/>
+    </marker>
+  </defs>
+
+  <!-- 背景 -->
+  <rect width="960" height="450" fill="#FFFFFF" rx="8"/>
+  <rect x="1" y="1" width="958" height="448" fill="none" stroke="#E2E8F0" stroke-width="1" rx="8"/>
+
+  <!-- 标题 -->
+  <text x="28" y="34" font-size="15" font-weight="700" fill="#0F172A">Agent Hub 多智能体调度与治理闭环</text>
+  <text x="28" y="54" font-size="12" fill="#64748B">默认只读授权锁 · 额度感知与 429 切流 · Pre-tool Hook 硬拦截 · 分级双审与账本取证</text>
+  <line x1="28" y1="68" x2="932" y2="68" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- 上半程标签 -->
+  <text x="28" y="92" font-size="11.5" font-weight="600" fill="#2563EB">上半程：授权分级 → 智能路由 → 安全执行</text>
+
+  <!-- 卡片 01 -->
+  <rect x="28" y="104" width="276" height="114" rx="6" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="44" y="128" font-size="13" font-weight="700" fill="#0F172A">01. 接入与分级授权</text>
+  <line x1="44" y1="138" x2="288" y2="138" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="44" y="158" font-size="11.5" fill="#334155">• 任务接入 / HANDOFF.md 跨机接班</text>
+  <text x="44" y="178" font-size="11.5" fill="#334155">• 低风险：出方案 → 用户批准直改</text>
+  <text x="44" y="198" font-size="11.5" fill="#334155">• 高风险：查因 → Codex 前置审 → 批准</text>
+
+  <!-- 卡片 02 -->
+  <rect x="342" y="104" width="276" height="114" rx="6" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="358" y="128" font-size="13" font-weight="700" fill="#0F172A">02. 额度感知与调度</text>
+  <line x1="358" y1="138" x2="602" y2="138" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="358" y="158" font-size="11.5" fill="#334155">• 探测在线 CLI 与 5H/24H 配额水位</text>
+  <text x="358" y="178" font-size="11.5" fill="#334155">• 复杂度匹配，命中 429 冷却 30m 切流</text>
+  <text x="358" y="198" font-size="11.5" fill="#334155">• 单路优先；写边界互斥按文件锁并发</text>
+
+  <!-- 卡片 03 -->
+  <rect x="656" y="104" width="276" height="114" rx="6" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1"/>
+  <text x="672" y="128" font-size="13" font-weight="700" fill="#1E3A8A">03. 执行期 Hook 硬门禁</text>
+  <line x1="672" y1="138" x2="916" y2="138" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="672" y="158" font-size="11.5" fill="#1E40AF">• 默认只读，获批范围内允许写入</text>
+  <text x="672" y="178" font-size="11.5" fill="#1E40AF">• 硬拒写库 / 破坏性 Git / .env / 冻结配置</text>
+  <text x="672" y="198" font-size="11.5" fill="#1E40AF">• 上下文 70% / 85% / 95% 压缩预警</text>
+
+  <!-- 上半程连线 -->
+  <line x1="304" y1="161" x2="340" y2="161" stroke="#64748B" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="618" y1="161" x2="654" y2="161" stroke="#64748B" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- 折返连线：03 -> 04（x=276 避开左侧下半程标题） -->
+  <path d="M 794 218 L 794 240 L 276 240 L 276 270" fill="none" stroke="#2563EB" stroke-width="1.5" marker-end="url(#arrow-blue)"/>
+
+  <!-- 下半程标签 -->
+  <text x="28" y="262" font-size="11.5" font-weight="600" fill="#2563EB">下半程：分级验收 → 双审闭环 → 账本取证</text>
+
+  <!-- 卡片 04 -->
+  <rect x="28" y="274" width="276" height="114" rx="6" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="44" y="298" font-size="13" font-weight="700" fill="#0F172A">04. 分级验收与终审</text>
+  <line x1="44" y1="308" x2="288" y2="308" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="44" y="328" font-size="11.5" fill="#334155">• 低风险：执行者自检 + 定向测试</text>
+  <text x="44" y="348" font-size="11.5" fill="#334155">• 高风险：主控初审 → 定向/集成验收</text>
+  <text x="44" y="368" font-size="11.5" fill="#334155">• 高风险交付前须过 Codex 只读终审</text>
+
+  <!-- 卡片 05 -->
+  <rect x="342" y="274" width="276" height="114" rx="6" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="358" y="298" font-size="13" font-weight="700" fill="#0F172A">05. 高风险专属：阻塞与实测</text>
+  <line x1="358" y1="308" x2="602" y2="308" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="358" y="328" font-size="11.5" fill="#334155">• 无阻塞超 90s 可降级；有阻塞禁降级</text>
+  <text x="358" y="348" font-size="11.5" fill="#334155">• ≤2 轮修复重审，&gt;2 轮交用户裁决</text>
+  <text x="358" y="368" font-size="11.5" fill="#334155">• 通过后按需重启探活 &amp; 真机端到端实测</text>
+
+  <!-- 卡片 06 -->
+  <rect x="656" y="274" width="276" height="114" rx="6" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="672" y="298" font-size="13" font-weight="700" fill="#0F172A">06. 账本取证与交接</text>
+  <line x1="672" y1="308" x2="916" y2="308" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="672" y="328" font-size="11.5" fill="#334155">• 查真实日志账本结算耗时与 Token</text>
+  <text x="672" y="348" font-size="11.5" fill="#334155">• 同步更新 :8200 Web 调度看板</text>
+  <text x="672" y="368" font-size="11.5" fill="#334155">• 生成 HANDOFF.md 跨机无缝交接</text>
+
+  <!-- 下半程连线 -->
+  <line x1="304" y1="331" x2="340" y2="331" stroke="#64748B" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="322" y="323" text-anchor="middle" font-size="10" fill="#475569">高风险</text>
+  <line x1="618" y1="331" x2="654" y2="331" stroke="#64748B" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- 低风险直达旁路 -->
+  <path d="M 166 388 L 166 420 L 794 420 L 794 390" fill="none" stroke="#94A3B8" stroke-width="1.3" stroke-dasharray="5 3" marker-end="url(#arrow)"/>
+  <rect x="418" y="410" width="124" height="20" fill="#FFFFFF"/>
+  <text x="480" y="424" text-anchor="middle" font-size="11" fill="#64748B">低风险自检通过直达</text>
+</svg>

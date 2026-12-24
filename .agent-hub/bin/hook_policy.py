@@ -1078,13 +1078,6 @@ def classify_command(
         return {"tier": "hard_deny", "category": None, "code": "HARD_DENY_SENSITIVE_PATH", "reason": "禁止命令触碰受保护治理或锚点路径"}
     if _has_forbidden_env_ref(cmd):
         return {"tier": "hard_deny", "category": None, "code": "HARD_DENY_ENV_FILE", "reason": "禁止命令触碰 .env 敏感文件"}
-    if _has_destructive_git(cmd):
-        return {
-            "tier": "hard_deny",
-            "category": None,
-            "code": "HARD_DENY_DESTRUCTIVE_GIT",
-            "reason": "禁止破坏性 Git 操作（请先列出受影响文件并由人工在终端确认）",
-        }
     if _has_destructive_rm(cmd):
         return {
             "tier": "hard_deny",

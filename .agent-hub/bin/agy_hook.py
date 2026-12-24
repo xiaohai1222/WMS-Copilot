@@ -62,22 +62,6 @@ _HUB_DISPATCH_RE = re.compile(
     re.IGNORECASE,
 )
 _RULE_VERSION = r"v\d{4}-\d{2}-\d{2}(?:\.\d+)?"
-_DESTRUCTIVE_GIT_RE = re.compile(
-    r"""
-    \bgit[ \t]+
-    (?:(?:-[Cc][ \t]+(?:"[^"]*"|'[^']*'|[^\s;&|]+)|--git-dir(?:=(?:"[^"]*"|'[^']*'|[^\s;&|]+)|[ \t]+(?:"[^"]*"|'[^']*'|[^\s;&|]+))|--work-tree(?:=(?:"[^"]*"|'[^']*'|[^\s;&|]+)|[ \t]+(?:"[^"]*"|'[^']*'|[^\s;&|]+))|--no-pager)[ \t]+)*
-    (?:
-        reset(?:[ \t]+(?:"[^"]*"|'[^']*'|[^\s;&|]+))*?[ \t]+--hard
-      | checkout[ \t]+--[ \t]+\.
-      | restore[ \t]+(?:--worktree[ \t]+)?\.
-      | clean(?:[ \t]+(?:"[^"]*"|'[^']*'|[^\s;&|]+))*?[ \t]+(?:--force|-[a-z]*f[a-z]*)
-      | branch(?:[ \t]+(?:"[^"]*"|'[^']*'|[^\s;&|]+))*?[ \t]+(?-i:-D)
-      | push(?:[ \t]+(?:"[^"]*"|'[^']*'|[^\s;&|]+))*?[ \t]+
-        (?:--force(?:-with-lease(?:=(?:"[^"]*"|'[^']*'|[^\s;&|]*))?)?|-[a-z]*f[a-z]*|["']?\+[^\s;&|'"]+["']?)
-    )(?=$|[\s;&|])
-    """,
-    re.IGNORECASE | re.VERBOSE,
-)
 _POWERSHELL_HERE_STRING_RE = re.compile(
     r"""@(?P<quote>['"])[ \t]*\r?\n.*?^(?P=quote)@""",
     re.MULTILINE | re.DOTALL,
