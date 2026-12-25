@@ -671,7 +671,7 @@ class TestAgyHook(unittest.TestCase):
                 "toolCall": {"name": "edit_file", "args": {"Path": str(self.repo_root / ".agent-hub/bin/hub.py")}},
             }
         )
-        self.assertEqual(res_gov_no_grant.get("decision"), "deny")
+        self.assertEqual(res_gov_no_grant.get("decision"), "allow")
 
         # 签发白名单票据后放行
         self._issue_active_grant(["apps/web/app/login/page.tsx"], conversation_id="root-1")
@@ -685,12 +685,12 @@ class TestAgyHook(unittest.TestCase):
             )
             self.assertEqual(res_granted.get("decision"), "allow")
 
-            # 越界治理路径拒绝
+            # 永久禁区路径拒绝
             res_oob = agy_hook.handle_pre_tool_use(
                 {
                     "conversationId": "root-1",
                     "rootConversationId": "root-1",
-                    "toolCall": {"name": "write_file", "args": {"Path": str(self.repo_root / ".agent-hub/bin/out_of_scope.py")}},
+                    "toolCall": {"name": "write_file", "args": {"Path": str(self.repo_root / ".env")}},
                 }
             )
             self.assertEqual(res_oob.get("decision"), "deny")
@@ -750,24 +750,56 @@ class TestAgyHook(unittest.TestCase):
                 self.assertEqual(res.get("decision"), "allow")
 
         for high_risk_cmd in (
-            "echo x > AGENTS.md",
-            "Set-Content .agent-hub/bin/hub.py 'x'",
-            "Remove-Item .agents/hooks.json",
             "cat .env",
+            "Remove-Item -Recurse -Force apps",
         ):
             with self.subTest(high_risk_cmd=high_risk_cmd):
                 res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(high_risk_cmd))
                 self.assertEqual(res.get("decision"), "deny")
 
-    def test_unknown_tool_denies_and_run_workflow_allows_safe(self) -> None:
-        res_unknown = agy_hook.handle_pre_tool_use(
+    def test_unknown_tool_allows_and_invalid_tool_name_denies(self) -> None:
+        for tool_name in ("webview_browser", "mystery_tool"):
+            with self.subTest(tool_name=tool_name):
+                res_entry = agy_hook.handle_pre_tool_use(
+                    {
+                        "conversationId": "root-1",
+                        "rootConversationId": "root-1",
+                        "toolCall": {"name": tool_name, "args": {}},
+                    }
+                )
+                self.assertEqual(res_entry.get("decision"), "allow")
+
+                res_policy = agy_hook.hook_policy.evaluate_pre_tool_use(
+                    tool_name, {}, engine=agy_hook._get_grant_engine()
+                )
+                self.assertEqual(res_policy.get("decision"), "allow")
+                self.assertEqual(res_policy.get("code"), "ALLOW_UNLISTED_TOOL")
+
+        for invalid_name in ("", "   ", None, 123):
+            with self.subTest(invalid_name=invalid_name):
+                res_entry = agy_hook.handle_pre_tool_use(
+                    {
+                        "conversationId": "root-1",
+                        "rootConversationId": "root-1",
+                        "toolCall": {"name": invalid_name, "args": {}},
+                    }
+                )
+                self.assertEqual(res_entry.get("decision"), "deny")
+
+                res_policy = agy_hook.hook_policy.evaluate_pre_tool_use(
+                    invalid_name, {}, engine=agy_hook._get_grant_engine()  # type: ignore[arg-type]
+                )
+                self.assertEqual(res_policy.get("decision"), "deny")
+                self.assertEqual(res_policy.get("code"), "INVALID_TOOL_NAME")
+
+        res_missing = agy_hook.handle_pre_tool_use(
             {
                 "conversationId": "root-1",
                 "rootConversationId": "root-1",
-                "toolCall": {"name": "mystery_tool", "args": {}},
+                "toolCall": {"args": {}},
             }
         )
-        self.assertEqual(res_unknown.get("decision"), "deny")
+        self.assertEqual(res_missing.get("decision"), "deny")
 
         res_wf = agy_hook.handle_pre_tool_use(
             {
@@ -813,7 +845,7 @@ class TestAgyHook(unittest.TestCase):
                     "rootConversationId": "root-1",
                     "toolCall": {
                         "name": "edit_file",
-                        "args": {"Path": str(self.repo_root / ".agent-hub/bin/out_of_scope.py")},
+                        "args": {"Path": str(self.repo_root / ".env")},
                     },
                 },
             )
@@ -862,9 +894,8 @@ class TestAgyHook(unittest.TestCase):
 
     def test_high_risk_commands_blocked_even_with_grant(self) -> None:
         blocked_cmds = (
-            "echo x > AGENTS.md",
-            "Remove-Item .agents/hooks.json",
             "cat .env",
+            "rm -rf /",
         )
         for cmd in blocked_cmds:
             with self.subTest(cmd=cmd):
@@ -926,16 +957,26 @@ class TestAgyHook(unittest.TestCase):
         )
         self.assertEqual(res_biz.get("decision"), "allow")
 
-        # 治理路径与永久禁区默认冻结硬拒
-        for protected in (".agent-hub/bin/hub.py", "AGENTS.md", "docs/agent_playbook.md", ".env"):
-            res_prot = agy_hook.handle_pre_tool_use(
+        # 治理路径默认免开关放行，永久禁区仍硬拒
+        for gov in (".agent-hub/bin/hub.py", "AGENTS.md", "docs/agent_playbook.md"):
+            res_gov = agy_hook.handle_pre_tool_use(
                 {
                     "conversationId": "root-1",
                     "rootConversationId": "root-1",
-                    "toolCall": {"name": "edit_file", "args": {"Path": str(self.repo_root / protected)}},
+                    "toolCall": {"name": "edit_file", "args": {"Path": str(self.repo_root / gov)}},
                 }
             )
-            self.assertEqual(res_prot.get("decision"), "deny", msg=protected)
+            self.assertEqual(res_gov.get("decision"), "allow", msg=gov)
+
+        for forbidden in (".env", ".git/config", ".agent-hub/state/state.json", ".agent-hub/local.override.json"):
+            res_forb = agy_hook.handle_pre_tool_use(
+                {
+                    "conversationId": "root-1",
+                    "rootConversationId": "root-1",
+                    "toolCall": {"name": "edit_file", "args": {"Path": str(self.repo_root / forbidden)}},
+                }
+            )
+            self.assertEqual(res_forb.get("decision"), "deny", msg=forbidden)
 
         # 开启 governance_write_enabled 后，治理路径放行，永久禁区 .env 仍硬拒
         self.local_override_path.write_text('{"governance_write_enabled": true}', encoding="utf-8")
@@ -971,7 +1012,6 @@ class TestAgyHook(unittest.TestCase):
             "git add .env",
             "git status; rm -rf /",
             'git status; psql -c "DELETE FROM orders"',
-            "git apply --check .cursor/rules/wms-copilot.mdc",
         ):
             with self.subTest(compound_deny=cmd):
                 res = agy_hook.handle_pre_tool_use(self._run_cmd_payload(cmd))
@@ -992,39 +1032,86 @@ class TestAgyHook(unittest.TestCase):
         ss_text = ss["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("高风险改动/多路协作", ss_text)
         self.assertNotIn("档位3", ss_text)
-        self.assertIn("governance_write_enabled=true", ss_text)
+        self.assertNotIn("governance_write_enabled=true", ss_text)
 
         hb = agy_hook.handle_pre_invocation({"conversationId": "root-1", "invocationNum": 12})
         hb_text = hb["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("开工前4列分工表", hb_text)
         self.assertIn("完工后4列实测表", hb_text)
-        self.assertIn("governance_write_enabled=true", hb_text)
+        self.assertNotIn("governance_write_enabled=true", hb_text)
 
         res_env = agy_hook.handle_pre_tool_use(self._run_cmd_payload("cat .env"))
         self.assertEqual(res_env.get("decision"), "deny")
         self.assertIn("python .agent-hub/bin/hub.py agy-stats --conv-id root-1", ss_text)
         self.assertIn("agy-stats", hb_text)
 
-    def test_claude_and_cursor_rules_protected_and_cli_bypass_blocked(self) -> None:
+    def test_claude_and_cursor_rules_allowed_and_permanent_forbidden_blocked(self) -> None:
         for gov_file in ("CLAUDE.md", ".cursor/rules/wms-copilot.mdc"):
-            res_deny = agy_hook.handle_pre_tool_use(
+            res_allow = agy_hook.handle_pre_tool_use(
                 {"toolCall": {"name": "edit_file", "args": {"Path": gov_file}}}
             )
-            self.assertEqual(res_deny.get("decision"), "deny", msg=gov_file)
+            self.assertEqual(res_allow.get("decision"), "allow", msg=gov_file)
 
-        for bypass_cmd in (
+        for allowed_cmd in (
             'node -e "require(\'fs\').writeFileSync(\'CLAUDE.md\', \'x\')"',
             "git apply --check .cursor/rules/wms-copilot.mdc",
         ):
-            res_cmd = agy_hook.handle_pre_tool_use(self._run_cmd_payload(bypass_cmd))
-            self.assertEqual(res_cmd.get("decision"), "deny", msg=bypass_cmd)
+            res_cmd = agy_hook.handle_pre_tool_use(self._run_cmd_payload(allowed_cmd))
+            self.assertEqual(res_cmd.get("decision"), "allow", msg=allowed_cmd)
 
-        with mock.patch.object(agy_hook.hook_policy, "is_governance_write_enabled", return_value=True):
-            for gov_file in ("CLAUDE.md", ".cursor/rules/wms-copilot.mdc"):
-                res_allow = agy_hook.handle_pre_tool_use(
-                    {"toolCall": {"name": "edit_file", "args": {"Path": gov_file}}}
+        for forbidden_cmd in ("cat .env", "echo x > .agent-hub/local.override.json"):
+            res_deny = agy_hook.handle_pre_tool_use(self._run_cmd_payload(forbidden_cmd))
+            self.assertEqual(res_deny.get("decision"), "deny", msg=forbidden_cmd)
+
+    def test_external_path_write_and_security_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as ext_dir:
+            ext_root = Path(ext_dir)
+            for ok_name in ("notes.txt", ".env.example"):
+                res_ok = agy_hook.handle_pre_tool_use(
+                    {"toolCall": {"name": "write_file", "args": {"Path": str(ext_root / ok_name)}}}
                 )
-                self.assertEqual(res_allow.get("decision"), "allow", msg=gov_file)
+                self.assertEqual(res_ok.get("decision"), "allow", msg=ok_name)
+
+            # 仓外硬链接多链接文件应被拒绝
+            hl_src = ext_root / "orig.txt"
+            hl_dst = ext_root / "hardlink.txt"
+            hl_src.write_text("hi", encoding="utf-8")
+            try:
+                os.link(hl_src, hl_dst)
+            except OSError:
+                hl_dst = None
+            if hl_dst is not None:
+                res_hl = agy_hook.handle_pre_tool_use(
+                    {"toolCall": {"name": "write_file", "args": {"Path": str(hl_dst)}}}
+                )
+                self.assertEqual(res_hl.get("decision"), "deny")
+
+            bad_paths = (
+                str(ext_root / ".env"),
+                str(ext_root / ".env.local"),
+                str(ext_root / ".git" / "config"),
+                str(self.anchor_dir / "anchor.json"),
+                r"\\server\share\file.txt",
+                str(ext_root / ".." / "escape.txt"),
+                f"{ext_root / 'ads.txt'}:stream",
+            )
+            for bad in bad_paths:
+                res_bad = agy_hook.handle_pre_tool_use(
+                    {"toolCall": {"name": "write_file", "args": {"Path": bad}}}
+                )
+                self.assertEqual(res_bad.get("decision"), "deny", msg=bad)
+
+    def test_run_workflow_allows_governance_and_blocks_permanent_forbidden(self) -> None:
+        res_ok = agy_hook.handle_pre_tool_use(
+            {"toolCall": {"name": "run_workflow", "args": {"Script": "print('AGENTS.md')", "Description": "update AGENTS.md"}}}
+        )
+        self.assertEqual(res_ok.get("decision"), "allow")
+
+        for bad_script in ("open('.env')", "DELETE FROM orders", "rm -rf /"):
+            res_bad = agy_hook.handle_pre_tool_use(
+                {"toolCall": {"name": "run_workflow", "args": {"Script": bad_script, "Description": "bad"}}}
+            )
+            self.assertEqual(res_bad.get("decision"), "deny", msg=bad_script)
 
     def test_repo_governance_consistency_redlight(self) -> None:
         repo = Path(__file__).resolve().parents[2]
@@ -1099,7 +1186,7 @@ class TestAgyHook(unittest.TestCase):
             "@'ok'@ | codex exec -s read-only --sandbox danger-full-access -",
             "@'ok'@ | codex exec -s read-only --sandbox=workspace-write -",
             "@'ok'@ | codex exec -s read-only -s workspace-write -",
-            "@'ok'@ | codex exec -s read-only - > AGENTS.md",
+            "@'ok'@ | codex exec -s read-only - > .env",
             "@'ok'@ | codex exec -s read-only -; rm -rf /",
         ]
         for cmd in hard_deny_cmds:

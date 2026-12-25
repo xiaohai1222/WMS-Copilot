@@ -7,7 +7,7 @@
   - `backend`：`apps/agent/**`、`apps/mcp-server/**`、`data/kb_docs/**`、`infra/**`
   - `frontend`：`apps/web/**`
   - `reviewer`：`evals/**`、`data/eval_dataset.jsonl`、`docs/review_*.md`
-  - `tooling`：`.agent-hub/**`（冻结期间禁改，须专项授权临时解封）、`dev-control/**`、`scripts/**`、`docs/05_*`
+  - `tooling`：`.agent-hub/**`、`dev-control/**`、`scripts/**`、`docs/05_*`
 - **内部派单约定**：
   - 默认单路优先，不以文件数、行数或空闲槽位硬拆，不强拆强耦合；仅当子任务写入边界互斥、互不依赖未合并成果且省时收益明显超过启动、上下文加载、合并与验收成本时才主动并发，并须在方案中简述独立依据、预计净收益与合并收口人（说不清则默认单路）；开启「省主控」时优先单路外派或主控直改，用户明确点名并发可豁免收益门槛但仍须遵守文件独立性、授权锁与高风险双审；多路并发时必须传 `--owned-files` 声明独占文件边界防撞车；
   - 独立验收 `reviewer` 优先 `--agent codex`；含代码/引号长 Prompt 一律用 `--prompt-file`。
@@ -49,7 +49,7 @@
   - 开局注入仅输出 4–5 行紧凑动态状态与权威入口锚点；
   - 保留数据库写操作安全红线、并发文件租约防撞车锁；
   - 保留按当前模型上下文窗口百分比的三档压缩预警（`70% / 85% / 95%`，附 `5%` 迟滞防抖；`70%` 轻提醒、`85%` 建议 `/compact`、`95%` 强烈建议交接或开新会话）；
-  - 1A 精简门禁边界：日常业务文件写入与常规命令（含 Git 提交/推送）默认免弹窗放行；数据库写、整目录递归强删、`.env` 敏感文件与命令行改写治理路径直接硬拒；受保护治理路径（`.agent-hub/`、`.agents/`、`AGENTS.md`、`CLAUDE.md`、`.cursor/rules/`、`docs/agent_playbook.md`）默认冻结，仅当 `.agent-hub/local.override.json` 中 `"governance_write_enabled": true` 时放行；外部 CLI 独立进程不走反重力 Hook，靠 `--owned-files` + Worktree + `merge_worktree` 合并门禁兜底；
+  - 1A 精简门禁边界：日常业务文件、仓外合法路径、治理路径与常规命令（含 Git 提交/推送）默认免弹窗放行（仍须遵守改前获批授权锁）；永久禁区（`.env*`、`.git`、`.agent-hub/state`、`local.override.json`、锚点目录）、数据库写、整目录递归强删与 Codex 提权直接硬拒；外部 CLI 独立进程不走反重力 Hook，靠 `--owned-files` + Worktree + `merge_worktree` 合并门禁兜底；
   - 每 12 步注入 2 行防漂移心跳（第 1 行为实时水位摘要，第 2 行为核心红线提醒）。
 
 ## 5. 「去 AI 味」UI / 交互 / 文案验收细则

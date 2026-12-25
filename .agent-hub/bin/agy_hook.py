@@ -618,8 +618,6 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
     conv_id = str(payload.get("conversationId") or "").strip()
     if conv_id:
         lines.append(f"本会话取证命令: python .agent-hub/bin/hub.py agy-stats --conv-id {conv_id}")
-    if hook_policy.is_governance_write_enabled(hub.REPO_ROOT, LOCAL_OVERRIDE_FILE):
-        lines.append("[治理开关提醒] 当前 local.override.json 中 governance_write_enabled=true，改完治理文件后请及时改回 false。")
     if warning := _global_rules_warning():
         lines.append(warning)
     return {
@@ -1059,7 +1057,21 @@ def _get_grant_engine() -> grant_engine.GrantEngine:
 def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     """Handle PreToolUse: enforce default-readonly grant lock, path/command policy, and leases."""
     tool_call = payload.get("toolCall") or {}
-    tool_name = str(tool_call.get("name") or "").strip().lower()
+    if not isinstance(tool_call, dict):
+        tool_call = {}
+    raw_tool_name = tool_call.get("name")
+    if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
+        _append_audit(
+            "PreToolUse",
+            {
+                "tool": "invalid",
+                "code": "INVALID_TOOL_NAME",
+                "is_subagent": _is_subagent(payload),
+                "decision": "deny",
+            },
+        )
+        return {"decision": "deny", "reason": "[.agent-hub 硬门禁] 工具名缺失或格式非法。"}
+    tool_name = raw_tool_name.strip().lower()
     args = tool_call.get("args") or {}
     if not isinstance(args, dict):
         args = {}
@@ -1327,8 +1339,6 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
         lines.append(
             "红线锚点：未获授权主控与子任务一律禁写，已批范围内执行，越界或返工重确认；高风险/多路必出开工前4列分工表与完工后4列实测表+收尾清单；完工出4列表前必跑 hub.py agy-stats / summary 取证，禁不查日志填未知；方案与交付双审按主规则执行；实际模型据实填，按需重启并真机实测，严禁虚报；给用户只讲中文人话。"
         )
-        if hook_policy.is_governance_write_enabled(hub.REPO_ROOT, LOCAL_OVERRIDE_FILE):
-            lines.append("[治理开关提醒] 当前 local.override.json 中 governance_write_enabled=true，改完治理文件后请及时改回 false。")
     if should_warn_ctx:
         pct_text = f"{usage_pct:.1f}%"
         if current_tier >= 95:

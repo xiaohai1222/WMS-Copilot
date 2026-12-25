@@ -64,6 +64,7 @@ class ProgressMonitorTestBase(unittest.TestCase):
     def _handler(self, path: str, body: dict | None = None) -> tuple[mock.Mock, ui_server.HubUIHandler]:
         handler = ui_server.HubUIHandler.__new__(ui_server.HubUIHandler)
         handler.path = path
+        handler.headers = {}
         handler._read_json_body = mock.Mock(return_value=body if body is not None else {})
         handler._send_json = mock.Mock()
         return handler._send_json, handler

@@ -10,8 +10,10 @@ import {
 import type { WorkspaceOut } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Input, Textarea } from "@/components/ui/input";
+import { useActionDialog } from "@/components/ui/action-dialog";
 
 export function WorkspacesPanel() {
+  const dialog = useActionDialog();
   const [workspaces, setWorkspaces] = useState<WorkspaceOut[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -59,7 +61,12 @@ export function WorkspacesPanel() {
   }
 
   async function onRename(ws: WorkspaceOut) {
-    const name = window.prompt("工作区名称", ws.name);
+    const name = await dialog.prompt({
+      title: "重命名工作区",
+      defaultValue: ws.name,
+      placeholder: "输入工作区名称",
+      required: true,
+    });
     if (!name || name === ws.name) return;
     try {
       await adminPatchWorkspace(ws.id, { name: name.trim() });
@@ -74,7 +81,13 @@ export function WorkspacesPanel() {
       setError("默认工作区不可删除");
       return;
     }
-    if (!window.confirm(`确认删除工作区「${ws.name}」？`)) return;
+    const ok = await dialog.confirm({
+      title: "删除工作区",
+      description: `确认删除工作区「${ws.name}」？`,
+      confirmText: "删除",
+      destructive: true,
+    });
+    if (!ok) return;
     try {
       await adminDeleteWorkspace(ws.id);
       await reload();

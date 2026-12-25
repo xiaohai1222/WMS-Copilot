@@ -14,6 +14,7 @@ import type { WorkspaceOut, WorkspaceRepo, WorkspaceRepoInput } from "@/lib/type
 import { Button } from "@/components/ui/button";
 import { Input, Textarea } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
+import { useActionDialog } from "@/components/ui/action-dialog";
 
 const LANGUAGE_STACK_OPTIONS: { value: string; label: string }[] = [
   { value: "auto", label: "auto（自动识别）" },
@@ -420,6 +421,7 @@ function RepoFormDialog({
 }
 
 export function ReposPanel() {
+  const dialog = useActionDialog();
   const [workspaces, setWorkspaces] = useState<WorkspaceOut[]>([]);
   const [workspaceId, setWorkspaceId] = useState<number | null>(null);
   const [repos, setRepos] = useState<WorkspaceRepo[]>([]);
@@ -511,7 +513,13 @@ export function ReposPanel() {
 
   async function onDelete(repo: WorkspaceRepo) {
     if (workspaceId == null) return;
-    if (!window.confirm(`确认删除代码仓库「${repo.name}」？`)) return;
+    const ok = await dialog.confirm({
+      title: "删除代码仓库",
+      description: `确认删除代码仓库「${repo.name}」？`,
+      confirmText: "删除",
+      destructive: true,
+    });
+    if (!ok) return;
     setError(null);
     setNotice(null);
     try {

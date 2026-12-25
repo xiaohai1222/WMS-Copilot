@@ -13,6 +13,7 @@ import type { UserDataScope, UserOut, UserRole } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
+import { useActionDialog } from "@/components/ui/action-dialog";
 
 const ROLES: UserRole[] = ["admin", "developer", "support", "operator"];
 
@@ -120,6 +121,7 @@ function formatDataScopeSummary(user: UserOut): string {
 }
 
 export function UsersPanel() {
+  const dialog = useActionDialog();
   const [users, setUsers] = useState<UserOut[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -400,8 +402,14 @@ export function UsersPanel() {
                             size="sm"
                             variant="ghost"
                             disabled={busyId === user.id}
-                            onClick={() => {
-                              const password = window.prompt("输入新密码（至少 6 位，不能为纯数字）", "");
+                            onClick={async () => {
+                              const password = await dialog.prompt({
+                                title: "重置用户密码",
+                                description: "输入新密码（至少 6 位，不能为纯数字）",
+                                inputType: "password",
+                                placeholder: "请输入新密码",
+                                required: true,
+                              });
                               if (!password) return;
                               void patch(user.id, { password });
                             }}

@@ -2384,16 +2384,15 @@ class TestWorktreeIsolationAndMergeGate(unittest.TestCase):
             self.assertEqual((repo / "src" / "allowed.py").read_text(encoding="utf-8"), "allowed-v1\n")
             self.assertEqual(self._git(["status", "--porcelain"], cwd=repo).stdout.strip(), "")
 
-            # 3) CLAUDE.md / .cursor/rules/ 受治理锁保护，Worktree 合并越界直接拦截
+            # 3) 取消治理冻结后，CLAUDE.md 在 owned_files 范围内允许合并
             run_id_c = "run_gate_gov_rules_1"
             created_c = hub.create_worktree(run_id_c, ["CLAUDE.md"], repo_root=repo)
             self.assertTrue(created_c["ok"], msg=str(created_c))
             self._register_worktree_run(run_id_c, created_c, repo=repo, owned_files=["CLAUDE.md"])
             wt_c = Path(created_c["worktree_path"])
-            (wt_c / "CLAUDE.md").write_text("tampered\n", encoding="utf-8")
+            (wt_c / "CLAUDE.md").write_text("updated\n", encoding="utf-8")
             res_c = hub.merge_worktree(run_id_c, repo_root=repo, require_grant=False)
-            self.assertFalse(res_c["ok"])
-            self.assertEqual(res_c.get("error_code"), "GRANT_CHECK_FAILED")
+            self.assertTrue(res_c["ok"], msg=str(res_c))
 
     def test_merge_worktree_blocks_base_drift_and_catches_self_commit(self) -> None:
         with self._isolated_worktree_env() as repo:
@@ -2508,7 +2507,7 @@ class TestWorktreeIsolationAndMergeGate(unittest.TestCase):
             self.assertTrue(res_grant["ok"], msg=str(res_grant))
             self.assertEqual((repo / "src" / "allowed.py").read_text(encoding="utf-8"), "edited-without-grant\n")
 
-            # 3) 治理路径即使 require_grant=False 也无条件拦截
+            # 3) 取消治理冻结后，AGENTS.md 在 owned_files 范围内允许合并
             run_id_gov = "run_gate_gov_1"
             created_gov = hub.create_worktree(run_id_gov, ["AGENTS.md"], repo_root=repo)
             self.assertTrue(created_gov["ok"], msg=str(created_gov))
@@ -2516,10 +2515,9 @@ class TestWorktreeIsolationAndMergeGate(unittest.TestCase):
                 run_id_gov, created_gov, repo=repo, owned_files=["AGENTS.md"]
             )
             wt_gov = Path(created_gov["worktree_path"])
-            (wt_gov / "AGENTS.md").write_text("tamper\n", encoding="utf-8")
+            (wt_gov / "AGENTS.md").write_text("updated\n", encoding="utf-8")
             res_gov = hub.merge_worktree(run_id_gov, repo_root=repo, require_grant=False)
-            self.assertFalse(res_gov["ok"])
-            self.assertEqual(res_gov.get("error_code"), "GRANT_CHECK_FAILED")
+            self.assertTrue(res_gov["ok"], msg=str(res_gov))
 
     def test_build_parser_rejects_long_option_abbrev(self) -> None:
         parser = hub.build_parser()

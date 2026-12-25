@@ -5,6 +5,7 @@ import { AuthProvider } from "@/components/providers/auth-provider";
 import { DataModeProvider } from "@/components/providers/data-mode";
 import { ShellChromeProvider } from "@/components/providers/shell-chrome";
 import { WorkbenchProvider } from "@/components/providers/workbench-state";
+import { ActionDialogProvider } from "@/components/ui/action-dialog";
 import "./globals.css";
 
 const geistSans = Geist({
@@ -30,7 +31,9 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
           <AuthProvider>
             <ShellChromeProvider>
               <WorkbenchProvider>
-                <AppShell>{children}</AppShell>
+                <ActionDialogProvider>
+                  <AppShell>{children}</AppShell>
+                </ActionDialogProvider>
               </WorkbenchProvider>
             </ShellChromeProvider>
           </AuthProvider>

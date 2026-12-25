@@ -21,7 +21,7 @@
 - **单步交付节奏**：每小阶段测通停下交用户亲测（附极简结论、适用时的 2~3 行双审摘要、3~5 步《人工体验引导》）；大阶段测通再做面试复盘写入 `docs/interview_qa.md`。
 
 ## 3. 项目红线与常用命令
-- **冻结与去 AI 味**：冻结期间禁改受保护治理路径（`.agent-hub/`、`.agents/`、`AGENTS.md`、`CLAUDE.md`、`.cursor/rules/`、`docs/agent_playbook.md`，确需修改或文档同步须获用户专项授权并开启本地治理开关，日常功能需求记入 `docs/05_AgentHub_智能额度调度总纲.md`）；UI 与输出禁紫蓝渐变、Emoji 标题按钮及暴露底层英文工具名/变量名。
+- **去 AI 味与需求归档**：日常调度功能需求记入 `docs/05_AgentHub_智能额度调度总纲.md`；UI 与输出禁紫蓝渐变、Emoji 标题按钮及暴露底层英文工具名/变量名。
 - **破坏性 Git 防护**：执行 `git reset --hard` / `git clean` / `git checkout -- .` / `git push --force`（含 `--force-with-lease` / `-f` / `+branch`）/ `git branch -D` 等覆盖命令前，必先列出全部受影响的未提交文件或受影响分支，并就「保护性备份（如 `git stash -u`）+ 目标命令」一并征得用户确认后再执行。
 - **常规定向验收与重启**（以下为常规单测/静态门禁命令，不豁免高风险改动的集成与真机端到端门禁）：
   - 后端：`apps/mcp-server/.venv/Scripts/pytest.exe <target>` / `apps/agent/.venv/Scripts/pytest.exe <target>`

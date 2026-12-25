@@ -380,6 +380,7 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       <button type="button" class="sw" id="externalFirstBtn" role="switch" aria-pressed="true" aria-checked="true" aria-labelledby="efl" title="开启后优先派给外部 CLI，减少反重力消耗"></button>
     </div>
     <button type="button" class="btn" id="refreshBtn">重新探测</button>
+    <button type="button" class="btn sm ghost" id="logoutBtn" style="display:none">退出登录</button>
   </div>
 </header>
 
@@ -1216,7 +1217,12 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
         return;
       }
       if (LOCKS_BUSY[id]) return;
-      const okConfirm = window.confirm(`确认强制解锁该任务？\n\n${id}`);
+      const okConfirm = await openConfirmModal({
+        title: "强制解锁任务",
+        message: `确认强制解锁该任务？\n\n${id}`,
+        confirmText: "强制解锁",
+        danger: true,
+      });
       if (!okConfirm) return;
       LOCKS_BUSY[id] = true;
       renderLocksPanel();
@@ -1248,7 +1254,12 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
         return;
       }
       if (RUN_DELETE_BUSY[id] || RUNS_CLEAR_BUSY) return;
-      const okConfirm = window.confirm(`确认删除该任务记录？\n\n${id}`);
+      const okConfirm = await openConfirmModal({
+        title: "删除任务记录",
+        message: `确认删除该任务记录？\n\n${id}`,
+        confirmText: "删除",
+        danger: true,
+      });
       if (!okConfirm) return;
       RUN_DELETE_BUSY[id] = true;
       if (STATE) renderActiveRuns(STATE);
@@ -1279,7 +1290,12 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
       const clearMode = mode === "completed" ? "completed" : "stale";
       if (RUNS_CLEAR_BUSY) return;
       const label = clearMode === "completed" ? "清空历史（已完成/失败等）" : "清理无效/脏数据";
-      const okConfirm = window.confirm(`确认执行「${label}」？`);
+      const okConfirm = await openConfirmModal({
+        title: "确认批量清理",
+        message: `确认执行「${label}」？`,
+        confirmText: "确认执行",
+        danger: true,
+      });
       if (!okConfirm) return;
       RUNS_CLEAR_BUSY = true;
       const staleBtn = document.getElementById("clearStaleRunsBtn");
@@ -1817,7 +1833,15 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
 
     async function runTempBranchAction(action, runId) {
       if (tempBranchActionPending) return;
-      if (action === "discard" && !window.confirm("丢弃隔离区及其中的改动？")) return;
+      if (action === "discard") {
+        const okDiscard = await openConfirmModal({
+          title: "丢弃隔离区",
+          message: "丢弃隔离区及其中的改动？",
+          confirmText: "丢弃",
+          danger: true,
+        });
+        if (!okDiscard) return;
+      }
 
       const pruneButton = document.getElementById("pruneTempBranchBtn");
       tempBranchActionPending = true;
@@ -2950,7 +2974,108 @@ main{width:100%;max-width:1680px;margin:0 auto;padding:14px 20px 28px;display:fl
     ensureProgressTimer();
     fetchProgress({ silent: true });
     loadState();
+    initAuthLogout();
+
+    let HUB_CONFIRM_ACTIVE = false;
+
+    function openConfirmModal(opts) {
+      if (HUB_CONFIRM_ACTIVE) {
+        return Promise.resolve(false);
+      }
+      const modal = document.getElementById("hubConfirmModal");
+      const titleEl = document.getElementById("hubConfirmTitle");
+      const msgEl = document.getElementById("hubConfirmMsg");
+      const okBtn = document.getElementById("hubConfirmOk");
+      const cancelBtn = document.getElementById("hubConfirmCancel");
+      if (!modal || !titleEl || !msgEl || !okBtn || !cancelBtn) {
+        return Promise.resolve(false);
+      }
+      HUB_CONFIRM_ACTIVE = true;
+      const prevFocus = document.activeElement;
+      titleEl.textContent = (opts && opts.title) || "确认操作";
+      msgEl.textContent = (opts && opts.message) || "";
+      okBtn.textContent = (opts && opts.confirmText) || "确认";
+      okBtn.className = (opts && opts.danger) ? "btn danger" : "btn pri";
+      modal.style.display = "flex";
+
+      return new Promise(resolve => {
+        let settled = false;
+        const finish = (val) => {
+          if (settled) return;
+          settled = true;
+          HUB_CONFIRM_ACTIVE = false;
+          modal.style.display = "none";
+          document.removeEventListener("keydown", onKey);
+          okBtn.removeEventListener("click", onOk);
+          cancelBtn.removeEventListener("click", onCancel);
+          modal.removeEventListener("mousedown", onBackdrop);
+          if (prevFocus && typeof prevFocus.focus === "function") {
+            try { prevFocus.focus(); } catch (_e) {}
+          }
+          resolve(val);
+        };
+        const onOk = () => finish(true);
+        const onCancel = () => finish(false);
+        const onBackdrop = (e) => { if (e.target === modal) finish(false); };
+        const onKey = (e) => {
+          if (e.key === "Escape") {
+            e.preventDefault();
+            finish(false);
+          } else if (e.key === "Tab") {
+            e.preventDefault();
+            const next = document.activeElement === cancelBtn ? okBtn : cancelBtn;
+            next.focus();
+          }
+        };
+        okBtn.addEventListener("click", onOk);
+        cancelBtn.addEventListener("click", onCancel);
+        modal.addEventListener("mousedown", onBackdrop);
+        document.addEventListener("keydown", onKey);
+        setTimeout(() => ((opts && opts.danger) ? cancelBtn : okBtn).focus(), 0);
+      });
+    }
+
+    async function initAuthLogout() {
+      const btn = document.getElementById("logoutBtn");
+      if (!btn) return;
+      try {
+        const res = await fetch("/api/auth/me", { cache: "no-store" });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data && data.auth_enabled && data.authenticated) {
+          btn.style.display = "inline-flex";
+          btn.addEventListener("click", async () => {
+            if (btn.disabled) return;
+            btn.disabled = true;
+            try {
+              const outRes = await fetch("/api/auth/logout", { method: "POST" });
+              if (!outRes.ok) {
+                showToast("退出登录失败，请重试");
+                btn.disabled = false;
+                return;
+              }
+            } catch (_e) {
+              showToast("退出登录失败，请检查网络");
+              btn.disabled = false;
+              return;
+            }
+            window.location.replace("/");
+          });
+        }
+      } catch (_err) {
+        // 忽略探测异常，不影响本地无鉴权使用
+      }
+    }
   
   </script>
+  <div id="hubConfirmModal" role="dialog" aria-modal="true" aria-labelledby="hubConfirmTitle" style="display:none;position:fixed;inset:0;z-index:9999;background:rgba(15,23,42,0.38);align-items:center;justify-content:center;padding:16px;">
+    <div style="width:100%;max-width:400px;background:#ffffff;border:1px solid #d9dde3;border-radius:10px;padding:20px;box-shadow:0 12px 32px rgba(15,23,42,0.14);">
+      <h3 id="hubConfirmTitle" style="margin:0 0 8px;font-size:15px;font-weight:600;color:#181c23;">确认操作</h3>
+      <p id="hubConfirmMsg" style="margin:0 0 18px;font-size:13px;line-height:1.55;color:#5d6675;white-space:pre-wrap;word-break:break-word;"></p>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" class="btn ghost" id="hubConfirmCancel">取消</button>
+        <button type="button" class="btn pri" id="hubConfirmOk">确认</button>
+      </div>
+    </div>
+  </div>
 </body>
 </html>

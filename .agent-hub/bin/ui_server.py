@@ -9,12 +9,17 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
+import hmac
 import json
 import math
+import os
+import secrets
 import sys
 import threading
 import time
 import urllib.parse
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -27,6 +32,364 @@ import hub  # noqa: E402
 
 UI_INDEX_PATH = hub.HUB_DIR / "ui" / "index.html"
 _VALID_QUOTA_LEVELS = ("green", "yellow", "red")
+
+_SESSION_COOKIE_NAME = "hub_session"
+_SESSION_TTL_SECONDS = 7 * 24 * 3600
+_LOGIN_WINDOW_SECONDS = 300
+_LOGIN_MAX_FAILURES = 10
+_DEFAULT_MAX_BODY_BYTES = 1024 * 1024
+_LOGIN_MAX_BODY_BYTES = 4096
+
+
+class PayloadTooLargeError(ValueError):
+    """请求体超过允许上限。"""
+
+
+class AuthConfigError(ValueError):
+    """鉴权环境变量配置非法。"""
+
+
+def _parse_pbkdf2_hash(raw_hash: str) -> tuple[int, bytes, bytes]:
+    parts = raw_hash.split("$")
+    if len(parts) != 4 or parts[0] != "pbkdf2_sha256":
+        raise AuthConfigError("HUB_AUTH_PASS_HASH 格式必须为 pbkdf2_sha256$<iterations>$<salt_hex>$<dk_hex>")
+    try:
+        iterations = int(parts[1])
+    except ValueError as exc:
+        raise AuthConfigError("HUB_AUTH_PASS_HASH 迭代次数必须为整数") from exc
+    if iterations < 100000:
+        raise AuthConfigError("HUB_AUTH_PASS_HASH 迭代次数不能低于 100000")
+    salt_hex, dk_hex = parts[2].strip(), parts[3].strip()
+    if not salt_hex or not dk_hex:
+        raise AuthConfigError("HUB_AUTH_PASS_HASH 的 salt 与摘要不能为空")
+    try:
+        salt = bytes.fromhex(salt_hex)
+        dk = bytes.fromhex(dk_hex)
+    except ValueError as exc:
+        raise AuthConfigError("HUB_AUTH_PASS_HASH 的 salt 或摘要不是合法十六进制") from exc
+    if not salt or len(dk) != 32:
+        raise AuthConfigError("HUB_AUTH_PASS_HASH 的 salt 不能为空且摘要必须为 32 字节")
+    return iterations, salt, dk
+
+
+def load_auth_config() -> dict[str, Any]:
+    """Fail-closed 加载鉴权配置；仅当用户名与哈希均未设置时关闭鉴权。"""
+    user = (os.environ.get("HUB_AUTH_USER") or "").strip()
+    pass_hash = (os.environ.get("HUB_AUTH_PASS_HASH") or "").strip()
+    if not user and not pass_hash:
+        return {"enabled": False}
+    if not user or not pass_hash:
+        raise AuthConfigError("HUB_AUTH_USER 与 HUB_AUTH_PASS_HASH 必须同时设置或同时留空")
+    iterations, salt, dk = _parse_pbkdf2_hash(pass_hash)
+    return {
+        "enabled": True,
+        "user": user,
+        "iterations": iterations,
+        "salt": salt,
+        "dk": dk,
+        "trust_proxy": (os.environ.get("HUB_TRUST_PROXY") or "").strip() == "1",
+        "cookie_secure": (os.environ.get("HUB_COOKIE_SECURE") or "").strip() == "1",
+    }
+
+
+_AUTH_LOCK = threading.Lock()
+_SESSIONS: dict[str, dict[str, Any]] = {}
+_LOGIN_FAILURES: dict[str, list[float]] = {}
+_AUTH_CONFIG_CACHE: dict[str, Any] | None = None
+
+
+def _get_auth_config() -> dict[str, Any]:
+    global _AUTH_CONFIG_CACHE
+    if _AUTH_CONFIG_CACHE is None:
+        _AUTH_CONFIG_CACHE = load_auth_config()
+    return _AUTH_CONFIG_CACHE
+
+
+def _verify_password(password: str, cfg: dict[str, Any]) -> bool:
+    derived = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        cfg["salt"],
+        cfg["iterations"],
+    )
+    return hmac.compare_digest(derived, cfg["dk"])
+
+
+def _cleanup_expired_sessions_locked(now: float) -> None:
+    expired = [tok for tok, info in _SESSIONS.items() if float(info.get("exp") or 0) <= now]
+    for tok in expired:
+        _SESSIONS.pop(tok, None)
+
+
+def _create_session(user: str) -> str:
+    token = secrets.token_urlsafe(32)
+    now = time.time()
+    with _AUTH_LOCK:
+        _cleanup_expired_sessions_locked(now)
+        _SESSIONS[token] = {"user": user, "exp": now + _SESSION_TTL_SECONDS}
+    return token
+
+
+def _get_session_user(token: str) -> str | None:
+    if not token:
+        return None
+    now = time.time()
+    with _AUTH_LOCK:
+        info = _SESSIONS.get(token)
+        if not info:
+            return None
+        if float(info.get("exp") or 0) <= now:
+            _SESSIONS.pop(token, None)
+            return None
+        return str(info.get("user") or "")
+
+
+def _revoke_session(token: str) -> None:
+    if not token:
+        return
+    with _AUTH_LOCK:
+        _SESSIONS.pop(token, None)
+
+
+def _try_acquire_login_slot(client_ip: str) -> bool:
+    """原子检查并预占一次登录尝试，防止并发请求绕过限流。"""
+    now = time.time()
+    cutoff = now - _LOGIN_WINDOW_SECONDS
+    with _AUTH_LOCK:
+        if len(_LOGIN_FAILURES) > 256:
+            for ip in list(_LOGIN_FAILURES.keys()):
+                valid = [ts for ts in _LOGIN_FAILURES[ip] if ts > cutoff]
+                if valid:
+                    _LOGIN_FAILURES[ip] = valid
+                else:
+                    _LOGIN_FAILURES.pop(ip, None)
+        recent = [ts for ts in _LOGIN_FAILURES.get(client_ip, []) if ts > cutoff]
+        if len(recent) >= _LOGIN_MAX_FAILURES:
+            _LOGIN_FAILURES[client_ip] = recent
+            return False
+        recent.append(now)
+        _LOGIN_FAILURES[client_ip] = recent
+        return True
+
+
+def _clear_login_failures(client_ip: str) -> None:
+    with _AUTH_LOCK:
+        _LOGIN_FAILURES.pop(client_ip, None)
+
+
+def _parse_origin_tuple(raw_url: str) -> tuple[str, str, int] | None:
+    value = (raw_url or "").strip()
+    if not value or value.lower() == "null":
+        return None
+    try:
+        parsed = urllib.parse.urlparse(value)
+    except Exception:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    return scheme, parsed.hostname.lower(), effective_port
+
+
+def _parse_host_header(host_header: str, scheme: str) -> tuple[str, int] | None:
+    raw = (host_header or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = urllib.parse.urlparse(f"{scheme}://{raw}")
+    except Exception:
+        return None
+    if not parsed.hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    return parsed.hostname.lower(), effective_port
+
+
+def _render_login_html() -> str:
+    return """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Agent Hub 登录</title>
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --card: #ffffff;
+      --border: #d9dde3;
+      --text: #181c23;
+      --muted: #5d6675;
+      --accent: #1d4ed8;
+      --accent-hover: #1e40af;
+      --danger: #b91c1c;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    .card {
+      width: 100%;
+      max-width: 360px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 24px;
+    }
+    h1 { margin: 0 0 6px; font-size: 18px; font-weight: 600; }
+    p.sub { margin: 0 0 18px; font-size: 13px; color: var(--muted); }
+    label { display: block; margin-bottom: 6px; font-size: 13px; font-weight: 500; }
+    input {
+      width: 100%;
+      height: 38px;
+      padding: 0 11px;
+      margin-bottom: 14px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 14px;
+      color: var(--text);
+      background: #fff;
+      outline: none;
+    }
+    input:focus { border-color: var(--accent); }
+    button[type="submit"] {
+      width: 100%;
+      height: 38px;
+      border: 0;
+      border-radius: 6px;
+      background: var(--accent);
+      color: #fff;
+      font-size: 14px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    button[type="submit"]:hover:not(:disabled) { background: var(--accent-hover); }
+    button[type="submit"]:disabled { opacity: 0.65; cursor: not-allowed; }
+    .password-wrap {
+      position: relative;
+      margin-bottom: 14px;
+    }
+    .password-wrap input {
+      margin-bottom: 0;
+      padding-right: 40px;
+    }
+    .toggle-pw {
+      position: absolute;
+      right: 8px;
+      top: 50%;
+      transform: translateY(-50%);
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border: 0;
+      border-radius: 4px;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .toggle-pw:hover { color: var(--text); }
+    .err {
+      margin: 0 0 12px;
+      font-size: 13px;
+      color: var(--danger);
+      min-height: 18px;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>Agent Hub 调度面板</h1>
+    <p class="sub">请输入账号密码以继续访问</p>
+    <form id="login-form">
+      <label for="username">用户名</label>
+      <input id="username" name="username" type="text" autocomplete="username" required autofocus />
+      <label for="password">密码</label>
+      <div class="password-wrap">
+        <input id="password" name="password" type="password" autocomplete="current-password" required />
+        <button id="toggle-pw" class="toggle-pw" type="button" aria-label="显示密码" aria-pressed="false" title="显示密码">
+          <svg id="eye-open" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z" />
+            <circle cx="12" cy="12" r="3" />
+          </svg>
+          <svg id="eye-closed" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:none">
+            <path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-6.5 0-10-7-10-7a18.6 18.6 0 0 1 5.06-5.94" />
+            <path d="M9.9 4.24A10.94 10.94 0 0 1 12 5c6.5 0 10 7 10 7a18.6 18.6 0 0 1-2.16 3.19" />
+            <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24" />
+            <line x1="2" y1="2" x2="22" y2="22" />
+          </svg>
+        </button>
+      </div>
+      <div id="err" class="err" role="alert"></div>
+      <button id="submit-btn" type="submit">登录</button>
+    </form>
+  </main>
+  <script>
+    const form = document.getElementById("login-form");
+    const errEl = document.getElementById("err");
+    const btn = document.getElementById("submit-btn");
+    const pwInput = document.getElementById("password");
+    const togglePwBtn = document.getElementById("toggle-pw");
+    const eyeOpen = document.getElementById("eye-open");
+    const eyeClosed = document.getElementById("eye-closed");
+    togglePwBtn.addEventListener("click", () => {
+      const show = pwInput.type === "password";
+      pwInput.type = show ? "text" : "password";
+      eyeOpen.style.display = show ? "none" : "";
+      eyeClosed.style.display = show ? "" : "none";
+      togglePwBtn.setAttribute("aria-pressed", show ? "true" : "false");
+      togglePwBtn.setAttribute("aria-label", show ? "隐藏密码" : "显示密码");
+      togglePwBtn.setAttribute("title", show ? "隐藏密码" : "显示密码");
+    });
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (btn.disabled) return;
+      errEl.textContent = "";
+      btn.disabled = true;
+      btn.textContent = "登录中...";
+      try {
+        const res = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            username: document.getElementById("username").value.trim(),
+            password: document.getElementById("password").value,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          errEl.textContent = data.error || "登录失败，请检查账号或密码";
+          return;
+        }
+        window.location.replace("/");
+      } catch (_err) {
+        errEl.textContent = "网络异常，请稍后重试";
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "登录";
+      }
+    });
+  </script>
+</body>
+</html>"""
 
 
 def _update_override_section_entry(
@@ -915,29 +1278,111 @@ class HubUIHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:  # 精简终端日志
         sys.stdout.write(f"[agent-hub-ui] {self.address_string()} - {fmt % args}\n")
 
-    def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+    def _is_trusted_proxy_peer(self, cfg: dict[str, Any]) -> bool:
+        if not cfg.get("trust_proxy"):
+            return False
+        peer_ip = (self.client_address[0] or "").strip()
+        return peer_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+    def _get_client_ip(self, cfg: dict[str, Any]) -> str:
+        if self._is_trusted_proxy_peer(cfg):
+            real_ip = (self.headers.get("X-Real-IP") or "").strip()
+            if real_ip:
+                return real_ip
+        return (self.client_address[0] or "unknown").strip()
+
+    def _get_request_scheme(self, cfg: dict[str, Any]) -> str:
+        if self._is_trusted_proxy_peer(cfg):
+            proto = (self.headers.get("X-Forwarded-Proto") or "").strip().lower()
+            if proto in ("http", "https"):
+                return proto
+        return "http"
+
+    def _should_set_secure_cookie(self, cfg: dict[str, Any]) -> bool:
+        if cfg.get("cookie_secure"):
+            return True
+        return self._get_request_scheme(cfg) == "https"
+
+    def _get_session_token(self) -> str:
+        raw_cookie = self.headers.get("Cookie") or ""
+        if not raw_cookie:
+            return ""
+        cookie = SimpleCookie()
+        try:
+            cookie.load(raw_cookie)
+        except Exception:
+            return ""
+        morsel = cookie.get(_SESSION_COOKIE_NAME)
+        return morsel.value if morsel else ""
+
+    def _get_authenticated_user(self, cfg: dict[str, Any]) -> str | None:
+        if not cfg.get("enabled"):
+            return "local"
+        return _get_session_user(self._get_session_token())
+
+    def _build_session_cookie(self, token: str, *, max_age: int, secure: bool) -> str:
+        parts = [
+            f"{_SESSION_COOKIE_NAME}={token}",
+            "HttpOnly",
+            "SameSite=Lax",
+            "Path=/",
+            f"Max-Age={max_age}",
+        ]
+        if secure:
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def _verify_same_origin(self, cfg: dict[str, Any]) -> bool:
+        req_scheme = self._get_request_scheme(cfg)
+        host_tuple = _parse_host_header(self.headers.get("Host") or "", req_scheme)
+        if host_tuple is None:
+            return False
+        raw_source = self.headers.get("Origin")
+        if raw_source is None:
+            raw_source = self.headers.get("Referer")
+        if raw_source is None:
+            return False
+        origin_tuple = _parse_origin_tuple(raw_source)
+        if origin_tuple is None:
+            return False
+        return origin_tuple == (req_scheme, host_tuple[0], host_tuple[1])
+
+    def _send_json(
+        self,
+        status: int,
+        payload: dict[str, Any],
+        extra_headers: list[tuple[str, str]] | None = None,
+    ) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers:
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(raw)
 
-    def _send_html(self, html_text: str) -> None:
+    def _send_html(self, html_text: str, status: int = 200) -> None:
         raw = html_text.encode("utf-8")
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(raw)
 
-    def _read_json_body(self) -> dict[str, Any]:
+    def _read_json_body(self, max_bytes: int = _DEFAULT_MAX_BODY_BYTES) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length") or 0)
+        if length > max_bytes:
+            raise PayloadTooLargeError(f"请求体超过上限 ({max_bytes} 字节)")
         if length <= 0:
             return {}
-        raw = self.rfile.read(length).decode("utf-8", errors="replace")
+        raw_bytes = self.rfile.read(length)
+        if len(raw_bytes) > max_bytes:
+            raise PayloadTooLargeError(f"请求体超过上限 ({max_bytes} 字节)")
+        raw = raw_bytes.decode("utf-8", errors="replace")
         return json.loads(raw) if raw.strip() else {}
 
     def do_GET(self) -> None:
@@ -945,8 +1390,15 @@ class HubUIHandler(BaseHTTPRequestHandler):
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
 
+        cfg = _get_auth_config()
+        auth_enabled = bool(cfg.get("enabled"))
+        authed_user = self._get_authenticated_user(cfg)
+
         try:
             if path in ("/", "/index.html"):
+                if auth_enabled and not authed_user:
+                    self._send_html(_render_login_html(), status=200)
+                    return
                 if not UI_INDEX_PATH.exists():
                     self._send_json(500, {"ok": False, "error": f"UI 文件缺失: {UI_INDEX_PATH}"})
                     return
@@ -955,6 +1407,19 @@ class HubUIHandler(BaseHTTPRequestHandler):
 
             if path == "/api/health":
                 self._send_json(200, {"ok": True, "service": "agent-hub-ui"})
+                return
+
+            if path == "/api/auth/me":
+                self._send_json(200, {
+                    "ok": True,
+                    "auth_enabled": auth_enabled,
+                    "authenticated": bool(authed_user) if auth_enabled else True,
+                    "user": authed_user if auth_enabled else None,
+                })
+                return
+
+            if auth_enabled and not authed_user:
+                self._send_json(401, {"ok": False, "error": "未登录或会话已失效"})
                 return
 
             if path == "/api/status":
@@ -1008,13 +1473,85 @@ class HubUIHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        cfg = _get_auth_config()
+        auth_enabled = bool(cfg.get("enabled"))
+
+        if auth_enabled:
+            if not self._verify_same_origin(cfg):
+                self._send_json(403, {"ok": False, "error": "跨站请求已被拦截"})
+                return
+        elif self.headers.get("Origin") is not None or self.headers.get("Referer") is not None:
+            if not self._verify_same_origin(cfg):
+                self._send_json(403, {"ok": False, "error": "跨站请求已被拦截"})
+                return
+
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if int(self.headers.get("Content-Length") or 0) > 0 and ctype != "application/json":
+            self._send_json(415, {"ok": False, "error": "Content-Type 必须为 application/json"})
+            return
+
+        max_bytes = _LOGIN_MAX_BODY_BYTES if path == "/api/auth/login" else _DEFAULT_MAX_BODY_BYTES
         try:
-            body = self._read_json_body()
+            body = self._read_json_body(max_bytes=max_bytes)
+        except PayloadTooLargeError as exc:
+            self._send_json(413, {"ok": False, "error": str(exc)})
+            return
         except Exception as exc:
             self._send_json(400, {"ok": False, "error": f"JSON 解析失败: {exc}"})
             return
 
         try:
+            if path == "/api/auth/login":
+                if not auth_enabled:
+                    self._send_json(200, {"ok": True, "auth_enabled": False, "user": None})
+                    return
+                if not isinstance(body, dict):
+                    self._send_json(400, {"ok": False, "error": "请求体必须为 JSON 对象"})
+                    return
+                client_ip = self._get_client_ip(cfg)
+                if not _try_acquire_login_slot(client_ip):
+                    self._send_json(429, {"ok": False, "error": "登录尝试过于频繁，请稍后再试"})
+                    return
+                username = str(body.get("username") or "").strip()
+                password = str(body.get("password") or "")
+                user_ok = hmac.compare_digest(username.encode("utf-8"), str(cfg["user"]).encode("utf-8"))
+                pass_ok = _verify_password(password, cfg) if password else False
+                if not (user_ok and pass_ok):
+                    self._send_json(401, {"ok": False, "error": "用户名或密码错误"})
+                    return
+                _clear_login_failures(client_ip)
+                token = _create_session(username)
+                cookie_val = self._build_session_cookie(
+                    token,
+                    max_age=_SESSION_TTL_SECONDS,
+                    secure=self._should_set_secure_cookie(cfg),
+                )
+                self._send_json(
+                    200,
+                    {"ok": True, "auth_enabled": True, "user": username},
+                    extra_headers=[("Set-Cookie", cookie_val)],
+                )
+                return
+
+            if path == "/api/auth/logout":
+                token = self._get_session_token()
+                if token:
+                    _revoke_session(token)
+                clear_cookie = self._build_session_cookie(
+                    "",
+                    max_age=0,
+                    secure=self._should_set_secure_cookie(cfg),
+                )
+                self._send_json(
+                    200,
+                    {"ok": True},
+                    extra_headers=[("Set-Cookie", clear_cookie)],
+                )
+                return
+
+            if auth_enabled and not self._get_authenticated_user(cfg):
+                self._send_json(401, {"ok": False, "error": "未登录或会话已失效"})
+                return
             if path == "/api/external-first":
                 if not isinstance(body, dict):
                     self._send_json(400, {"ok": False, "error": "请求体必须为 JSON 对象"})
@@ -1463,6 +2000,13 @@ def main() -> int:
     parser.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
     parser.add_argument("--port", type=int, default=8200, help="监听端口（默认 8200）")
     args = parser.parse_args()
+
+    try:
+        global _AUTH_CONFIG_CACHE
+        _AUTH_CONFIG_CACHE = load_auth_config()
+    except AuthConfigError as exc:
+        print(f"[Agent Hub] 鉴权配置错误，拒绝启动: {exc}", file=sys.stderr)
+        return 1
 
     httpd = ThreadingHTTPServer((args.host, args.port), HubUIHandler)
     print(f"Agent Hub 中控面板已启动: http://{args.host}:{args.port}")

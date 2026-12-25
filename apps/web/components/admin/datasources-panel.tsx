@@ -23,6 +23,7 @@ import type {
 import { Button } from "@/components/ui/button";
 import { Input, Textarea } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
+import { useActionDialog } from "@/components/ui/action-dialog";
 
 /** 护栏试跑预置示例（脱敏业务表 orders） */
 const DRY_RUN_PRESETS: { label: string; sql: string }[] = [
@@ -1004,6 +1005,7 @@ function DryRunDrawer({
 }
 
 export function DatasourcesPanel() {
+  const dialog = useActionDialog();
   const [workspaces, setWorkspaces] = useState<WorkspaceOut[]>([]);
   const [workspaceId, setWorkspaceId] = useState<number | null>(null);
   const [datasources, setDatasources] = useState<WorkspaceDatasourceOut[]>([]);
@@ -1091,7 +1093,13 @@ export function DatasourcesPanel() {
 
   async function onDelete(ds: WorkspaceDatasourceOut) {
     if (workspaceId == null) return;
-    if (!window.confirm(`确认删除数据源「${ds.name}」？`)) return;
+    const ok = await dialog.confirm({
+      title: "删除数据源",
+      description: `确认删除数据源「${ds.name}」？`,
+      confirmText: "删除",
+      destructive: true,
+    });
+    if (!ok) return;
     setError(null);
     try {
       await adminDeleteDatasource(workspaceId, ds.id);

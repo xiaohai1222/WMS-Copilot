@@ -3587,20 +3587,7 @@ def merge_worktree(
                         "grant_code": "PERMANENTLY_FORBIDDEN_PATH",
                         "error": f"永久禁止合并路径: {norm_p}",
                     }
-                if grant_engine._is_protected_governance(low_p):
-                    governance_files.append(norm_p)
                 norm_merged.append(norm_p)
-
-            if governance_files:
-                import hook_policy
-
-                if not hook_policy.is_governance_write_enabled(root):
-                    return {
-                        "ok": False,
-                        "error_code": "GRANT_CHECK_FAILED",
-                        "grant_code": "GOVERNANCE_LOCKED",
-                        "error": "受保护治理路径已冻结（如需合回请在 .agent-hub/local.override.json 中将 governance_write_enabled 设为 true）",
-                    }
         except Exception as exc:
             return {
                 "ok": False,

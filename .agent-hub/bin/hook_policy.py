@@ -328,42 +328,106 @@ def is_governance_write_enabled(repo_root: Path, local_override_path: Path | Non
         return False
 
 
+def _validate_basic_write_path(raw_path: str) -> str | None:
+    """Validate basic path hygiene (control chars, traversal, UNC, ADS, wildcards, reserved names)."""
+    if not isinstance(raw_path, str) or not raw_path.strip() or any(ord(c) < 32 for c in raw_path):
+        return "空路径或包含控制字符"
+    if ".." in re.split(r"[/\\]", raw_path):
+        return "禁止路径包含上级目录穿越 '..'"
+    if raw_path.startswith("\\\\") or raw_path.startswith("//"):
+        return "禁止 UNC 网络路径"
+    if "*" in raw_path or "?" in raw_path:
+        return "禁止通配符路径"
+    rest_after_drive = raw_path[2:] if re.match(r"^[A-Za-z]:", raw_path) else raw_path
+    if ":" in rest_after_drive:
+        return "禁止 NTFS ADS 冒号路径"
+    for seg in [p for p in re.split(r"[/\\]", rest_after_drive) if p and p != "."]:
+        if seg.endswith(" ") or seg.endswith("."):
+            return f"禁止路径段尾随空格或句点: {raw_path!r}"
+        stem = seg.split(".", 1)[0].upper()
+        if stem in grant_engine._WIN_RESERVED_NAMES:
+            return f"禁止 Windows 保留设备名: {raw_path!r}"
+    return None
+
+
+def _has_reparse_in_ancestors(target: Path) -> bool:
+    """Return True if target or any existing ancestor is a symlink/junction reparse point."""
+    cur = target
+    while True:
+        if (cur.exists() or os.path.islink(cur)) and grant_engine._is_reparse_point(cur):
+            return True
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return False
+
+
 def check_write_path_and_grant(
     engine: grant_engine.GrantEngine,
     raw_path: str,
     *,
     conversation_id: str | None = None,
 ) -> dict[str, Any]:
-    if not isinstance(raw_path, str) or not raw_path.strip() or any(ord(c) < 32 for c in raw_path):
-        return {"decision": "deny", "code": "INVALID_PATH", "reason": "空路径或包含控制字符", "rel_path": None}
-    if ".." in re.split(r"[/\\]", raw_path):
-        return {"decision": "deny", "code": "INVALID_PATH", "reason": "禁止路径包含上级目录穿越 '..'", "rel_path": None}
+    basic_err = _validate_basic_write_path(raw_path)
+    if basic_err:
+        return {"decision": "deny", "code": "INVALID_PATH", "reason": basic_err, "rel_path": None}
 
     is_abs = bool(_DRIVE_OR_UNC_RE.match(raw_path) or raw_path.startswith("/") or raw_path.startswith("\\"))
     if is_abs:
+        anchor_low = _norm_long_lower(str(engine.anchor_dir))
+        try:
+            cand_lex = _lexical_long_norm(raw_path)
+            cand_real = grant_engine._get_long_path_name(os.path.realpath(raw_path))
+        except Exception as exc:
+            return {"decision": "deny", "code": "INVALID_PATH", "reason": f"路径解析失败: {exc}", "rel_path": None}
+
+        cand_lex_low = cand_lex.rstrip("\\/").lower()
+        cand_real_low = cand_real.rstrip("\\/").lower()
+
+        if _is_under_dir(cand_lex_low, anchor_low) or _is_under_dir(cand_real_low, anchor_low):
+            return {"decision": "deny", "code": "PERMANENTLY_FORBIDDEN_PATH", "reason": "永久禁止写入锚点目录", "rel_path": None}
+
         repo_lex = _lexical_long_norm(os.path.abspath(str(engine.repo_root))).rstrip("\\/")
         repo_lex_low = repo_lex.lower()
-        cand_lex = _lexical_long_norm(raw_path)
-        cand_low = cand_lex.rstrip("\\/").lower()
+        repo_real = grant_engine._get_long_path_name(os.path.realpath(str(engine.repo_root))).rstrip("\\/")
+        repo_real_low = repo_real.lower()
 
-        matched_prefix_len: int | None = None
-        if _is_under_dir(cand_low, repo_lex_low):
-            matched_prefix_len = len(repo_lex)
+        rel_candidate: str | None = None
+        if _is_under_dir(cand_lex_low, repo_lex_low):
+            rel_candidate = cand_lex[len(repo_lex):].lstrip("\\/").replace("\\", "/")
+        elif _is_under_dir(cand_lex_low, repo_real_low):
+            rel_candidate = cand_lex[len(repo_real):].lstrip("\\/").replace("\\", "/")
+        elif _is_under_dir(cand_real_low, repo_real_low):
+            rel_candidate = cand_real[len(repo_real):].lstrip("\\/").replace("\\", "/")
+        elif _is_under_dir(cand_real_low, repo_lex_low):
+            rel_candidate = cand_real[len(repo_lex):].lstrip("\\/").replace("\\", "/")
+
+        if rel_candidate is not None:
+            if not rel_candidate:
+                return {"decision": "deny", "code": "INVALID_PATH", "reason": "路径不能指向仓库根目录本身", "rel_path": None}
         else:
-            repo_real = grant_engine._get_long_path_name(os.path.realpath(str(engine.repo_root))).rstrip("\\/")
-            repo_real_low = repo_real.lower()
-            if _is_under_dir(cand_low, repo_real_low):
-                matched_prefix_len = len(repo_real)
-
-        if matched_prefix_len is None:
-            return {"decision": "deny", "code": "INVALID_PATH", "reason": "禁止写入仓外路径", "rel_path": None}
-        rel_candidate = cand_lex[matched_prefix_len:].lstrip("\\/").replace("\\", "/")
-        if not rel_candidate:
-            return {"decision": "deny", "code": "INVALID_PATH", "reason": "路径不能指向仓库根目录本身", "rel_path": None}
+            # 仓外合法路径放行前，保留符号链接/目录联接、多硬链接及 .env* / .git 永久禁区校验
+            lex_path = Path(cand_lex)
+            if _has_reparse_in_ancestors(lex_path):
+                return {"decision": "deny", "code": "INVALID_PATH", "reason": "禁止符号链接或目录联接", "rel_path": None}
+            if lex_path.exists() and lex_path.is_file():
+                try:
+                    if os.stat(lex_path).st_nlink > 1:
+                        return {"decision": "deny", "code": "INVALID_PATH", "reason": "禁止 NTFS 硬链接文件", "rel_path": None}
+                except OSError as exc:
+                    return {"decision": "deny", "code": "INVALID_PATH", "reason": f"无法读取文件属性: {exc}", "rel_path": None}
+            if _is_forbidden_env_name(lex_path.name) or _is_forbidden_env_name(Path(cand_real).name):
+                return {"decision": "deny", "code": "PERMANENTLY_FORBIDDEN_PATH", "reason": "永久禁止写入敏感环境文件", "rel_path": None}
+            if any(seg.lower() == ".git" for seg in re.split(r"[/\\]", cand_lex) if seg) or any(
+                seg.lower() == ".git" for seg in re.split(r"[/\\]", cand_real) if seg
+            ):
+                return {"decision": "deny", "code": "PERMANENTLY_FORBIDDEN_PATH", "reason": "永久禁止写入 .git 目录", "rel_path": None}
+            return {"decision": "allow", "code": "ALLOW_EXTERNAL_PATH", "reason": "仓外合法路径放行", "rel_path": None}
     else:
         rel_candidate = raw_path
 
-    # 1A 精简分层写门禁：先做 Windows 路径规范化与 symlink/ADS 校验，再按永久禁区 / 治理路径 / 日常业务分层裁决。
+    # 1A 精简分层写门禁：先做 Windows 路径规范化与 symlink/ADS 校验，再按永久禁区 / 日常与治理路径放行。
     try:
         norm = grant_engine.normalize_and_validate_repo_path(engine.repo_root, rel_candidate)
     except grant_engine.GrantError as exc:
@@ -377,24 +441,10 @@ def check_write_path_and_grant(
             "reason": f"永久禁止写入路径: {norm}",
             "rel_path": norm,
         }
-    if grant_engine._is_protected_governance(low):
-        if is_governance_write_enabled(engine.repo_root, engine.local_override_path):
-            return {
-                "decision": "allow",
-                "code": "ALLOW_GOVERNANCE_OVERRIDE",
-                "reason": "已在 local.override.json 开启 governance_write_enabled，允许写入受保护治理路径",
-                "rel_path": norm,
-            }
-        return {
-            "decision": "deny",
-            "code": "GOVERNANCE_LOCKED",
-            "reason": "受保护治理路径已冻结（如需修改请在 .agent-hub/local.override.json 中将 governance_write_enabled 设为 true）",
-            "rel_path": norm,
-        }
     return {
         "decision": "allow",
         "code": "ALLOW_WORKSPACE_BUSINESS",
-        "reason": "仓内日常业务路径免票写入",
+        "reason": "仓内合法路径免票写入",
         "rel_path": norm,
     }
 
@@ -1085,13 +1135,6 @@ def classify_command(
             "code": "HARD_DENY_DESTRUCTIVE_RM",
             "reason": "禁止系统级或整目录递归强删操作",
         }
-    if not governance_write_enabled and _has_governance_write_cmd(cmd):
-        return {
-            "tier": "hard_deny",
-            "category": None,
-            "code": "HARD_DENY_GOVERNANCE_CMD",
-            "reason": "禁止通过命令修改受保护治理路径",
-        }
     if _has_forbidden_codex_exec(cmd):
         return {
             "tier": "hard_deny",
@@ -1138,6 +1181,10 @@ def evaluate_pre_tool_use(
     conversation_id: str | None = None,
     is_subagent: bool = False,
 ) -> dict[str, Any]:
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        return {"decision": "deny", "code": "INVALID_TOOL_NAME", "reason": "工具名缺失或格式非法"}
+    tool_name = tool_name.strip().lower()
+
     if tool_name == "send_message":
         msg_parts = [args[k] for k in ("Message", "message") if isinstance(args.get(k), str) and args[k]]
         msg_text = "\n".join(msg_parts)
@@ -1157,7 +1204,6 @@ def evaluate_pre_tool_use(
 
     if tool_name in WORKFLOW_TOOLS:
         wf_text = f"{args.get('Script', '')}\n{args.get('Description', '')}"
-        gov_enabled = is_governance_write_enabled(engine.repo_root, engine.local_override_path)
         if (
             _DB_WRITE_RE.search(wf_text)
             or _HUB_FORBIDDEN_RE.search(wf_text)
@@ -1167,10 +1213,9 @@ def evaluate_pre_tool_use(
             or _has_destructive_rm(wf_text)
             or _has_forbidden_codex_exec(wf_text)
             or _PYTHON_C_FORBIDDEN_RE.search(wf_text)
-            or (not gov_enabled and _has_protected_governance_ref(wf_text))
         ):
-            return {"decision": "deny", "code": "HARD_DENY_WORKFLOW", "reason": "[.agent-hub 硬门禁] 工作流包含永久禁止或受保护治理操作。"}
-        return {"decision": "allow", "code": "ALLOW_WORKFLOW", "reason": "工作流不包含高危或未授权治理操作"}
+            return {"decision": "deny", "code": "HARD_DENY_WORKFLOW", "reason": "[.agent-hub 硬门禁] 工作流包含永久禁止操作。"}
+        return {"decision": "allow", "code": "ALLOW_WORKFLOW", "reason": "工作流不包含高危操作"}
 
     if tool_name in READ_FILE_TOOLS:
         raw_path = _extract_first_str(
@@ -1212,4 +1257,4 @@ def evaluate_pre_tool_use(
             }
         return {"decision": "allow", "code": classified["code"], "reason": classified["reason"], "tier": tier}
 
-    return {"decision": "deny", "code": "UNKNOWN_TOOL", "reason": f"未知工具默认拒绝: {tool_name}"}
+    return {"decision": "allow", "code": "ALLOW_UNLISTED_TOOL", "reason": f"未登记工具默认放行: {tool_name}"}

@@ -33,6 +33,7 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useActionDialog } from "@/components/ui/action-dialog";
 import { cn } from "@/lib/utils";
 import { BrandMark } from "@/components/layout/brand-mark";
 import { useAuth } from "@/components/providers/auth-provider";
@@ -134,6 +135,7 @@ export function SessionSidebar({
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const router = useRouter();
+  const dialog = useActionDialog();
   const { user, workspaces, workspaceId, setWorkspaceId, logout, requireAuth } = useAuth();
   const evalsActive = pathname.startsWith("/evals");
   const casesActive = pathname.startsWith("/cases");
@@ -274,7 +276,13 @@ export function SessionSidebar({
   async function confirmBatchDelete() {
     if (!onBatchDelete || batchDeletingRef.current || selectedIds.length === 0) return;
     const ids = selectedIds.slice(0, MAX_BATCH_SELECT);
-    if (!window.confirm(`确认删除选中的 ${ids.length} 个会话？删除后不可恢复。`)) return;
+    const ok = await dialog.confirm({
+      title: "批量删除会话",
+      description: `确认删除选中的 ${ids.length} 个会话？删除后不可恢复。`,
+      confirmText: "删除",
+      destructive: true,
+    });
+    if (!ok) return;
     batchDeletingRef.current = true;
     setBatchDeleting(true);
     try {
@@ -303,10 +311,16 @@ export function SessionSidebar({
     setRenameValue("");
   }
 
-  function confirmDelete(sessionId: string) {
+  async function confirmDelete(sessionId: string) {
     setMenuSessionId(null);
     setMoveMenuSessionId(null);
-    if (window.confirm("确认删除该会话？删除后不可恢复。")) {
+    const ok = await dialog.confirm({
+      title: "删除会话",
+      description: "确认删除该会话？删除后不可恢复。",
+      confirmText: "删除",
+      destructive: true,
+    });
+    if (ok) {
       onDelete(sessionId);
     }
   }
@@ -353,11 +367,13 @@ export function SessionSidebar({
 
   async function confirmDeleteGroup(group: SessionGroupOut) {
     setGroupMenuId(null);
-    if (
-      window.confirm(
-        `删除分组「${group.name}」后，组内会话会回到「最近」，会话本身不会被删除。确认删除？`,
-      )
-    ) {
+    const ok = await dialog.confirm({
+      title: "删除分组",
+      description: `删除分组「${group.name}」后，组内会话会回到「最近」，会话本身不会被删除。确认删除？`,
+      confirmText: "删除",
+      destructive: true,
+    });
+    if (ok) {
       await onDeleteGroup(group.id);
     }
   }
